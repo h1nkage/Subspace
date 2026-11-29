@@ -655,6 +655,12 @@ static int Run(const int argc, char* argv[], const Embed::Options& embed)
     if (logs->GetEffectiveLogLevel() < Common::Log::LogLevel::LINFO)
       logs->SetConfigLogLevel(Common::Log::LogLevel::LINFO);
   }
+  else if (Orca::SessionActive())
+  {
+    auto* const logs = Common::Log::LogManager::GetInstance();
+    logs->SetEnable(Common::Log::LogType::NETPLAY, true);
+    logs->SetEnable(Common::Log::LogType::ROLLBACK, true);
+  }
 #ifdef ORCA_MACOS_BUNDLE
   // Until the player has their own mapping, port 1 uses the keyboard and the first SDL gamepad
   // (Sys/Subspace/Input/GCPadNew.ini).

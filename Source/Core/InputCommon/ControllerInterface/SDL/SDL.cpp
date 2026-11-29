@@ -161,6 +161,8 @@ InputBackend::InputBackend(ControllerInterface* controller_interface)
   if (Config::Get(Config::MAIN_SDL_HINT_JOYSTICK_HIDAPI_VERTICAL_JOY_CONS) == "")
     Config::SetBase(Config::MAIN_SDL_HINT_JOYSTICK_HIDAPI_VERTICAL_JOY_CONS, "0");
 
+  SDL_SetHint(SDL_HINT_GAMECONTROLLER_SENSOR_FUSION, "0");
+
   // Load all the hints from the config file
   std::shared_ptr<Config::Layer> layer = Config::GetLayer(Config::LayerType::Base);
   const Config::Section& section = layer->GetSection(Config::System::Main, "SDL_Hints");
