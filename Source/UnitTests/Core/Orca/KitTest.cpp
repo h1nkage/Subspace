@@ -292,16 +292,13 @@ TEST(OrcaKitDraw, EveryPrimitiveDrawsWithoutTheGamesFont)
     EXPECT_GT(s.y, 0);
     const ImVec2 drawn = Kit::Text(dl, ImVec2(10, 10), look, "ada · 1532", 1, Kit::Align::Centre);
     EXPECT_FLOAT_EQ(drawn.x, s.x);
-    for (const Kit::Look look_now : {Kit::Look::Brawl, Kit::Look::ProjectPlus})
     {
-      Kit::SetLook(look_now);
       const int demo = dl->VtxBuffer.Size;
       Kit::DrawDemo(dl, ImVec2(0, 0), io.DisplaySize, u, 3.25);
       EXPECT_GT(dl->VtxBuffer.Size, demo);
       for (int bars = 0; bars <= 4; ++bars)
         Kit::Connection(dl, ImVec2(50, 50), 3 * u, u, bars);
     }
-    Kit::SetLook(Kit::Look::Brawl);
     EXPECT_GT(dl->VtxBuffer.Size, before);
     const std::string chat = "bo: that was close, one more? supercalifragilisticexpialidocious ok";
     const std::vector<std::string> lines = Kit::Wrap(look, chat, 20 * u);
@@ -363,9 +360,7 @@ TEST(OrcaKitDraw, DesignFPieces)
     Kit::BeginFrame();
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     const float u = h / 100;
-    for (const Kit::Look look : {Kit::Look::Brawl, Kit::Look::ProjectPlus})
     {
-      Kit::SetLook(look);
       const int a = dl->VtxBuffer.Size;
       Kit::Pointer(dl, ImVec2(100, 100), 3 * u, u, 1, "P2 BO", false, false, 3.4);
       const int idle = dl->VtxBuffer.Size - a;
@@ -434,7 +429,6 @@ TEST(OrcaKitDraw, DesignFPieces)
       const Kit::Box seventy = Kit::Guide(dl, 600, 100, 0.7f * u, long_hint);
       EXPECT_NEAR(floor.min.x, seventy.min.x, 0.5f);
     }
-    Kit::SetLook(Kit::Look::Brawl);
     const float width = 0.36f * io.DisplaySize.x;
     const std::string text = "gg, that last stock though. one more after this? rematch on Battlefield";
     const Kit::Box card = AppCard::ChatCard(dl, ImVec2(10, 10), u, "BO", text, width);
@@ -508,23 +502,6 @@ TEST(OrcaKit, GuideOfOrcasHints)
   EXPECT_EQ(Kit::GuideOf("Your turn: X on a stage strikes it \u00b7 A proposes a stage"),
             (std::vector<G>{{"X", "Strike"}, {"A", "Propose a stage"}}));
   EXPECT_TRUE(Kit::GuideOf("").empty());
-}
-
-TEST(OrcaKitDraw, TitlesFollowTheLook)
-{
-  Kit::SetLook(Kit::Look::Brawl);
-  EXPECT_EQ(Kit::CurrentLook(), Kit::Look::Brawl);
-  const Kit::TextLook brawl = Kit::TitleLook(7.2f);
-  Kit::SetLook(Kit::Look::ProjectPlus);
-  EXPECT_EQ(Kit::CurrentLook(), Kit::Look::ProjectPlus);
-  const Kit::TextLook pplus = Kit::TitleLook(7.2f);
-  Kit::SetLook(Kit::Look::Brawl);
-  const auto channel = [](ImU32 c, int shift) { return static_cast<int>((c >> shift) & 0xFF); };
-  EXPECT_GT(channel(brawl.bottom, IM_COL32_R_SHIFT), channel(brawl.bottom, IM_COL32_B_SHIFT) + 100);
-  EXPECT_GT(channel(pplus.bottom, IM_COL32_G_SHIFT), channel(pplus.bottom, IM_COL32_R_SHIFT) + 100);
-  EXPECT_GT(channel(pplus.bottom, IM_COL32_B_SHIFT), channel(pplus.bottom, IM_COL32_R_SHIFT) + 50);
-  EXPECT_EQ(brawl.px, pplus.px);
-  EXPECT_EQ(Kit::LabelLook(7.2f).top, IM_COL32_WHITE);
 }
 
 namespace

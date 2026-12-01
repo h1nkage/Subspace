@@ -1341,8 +1341,8 @@ def run(args):
                 input_path = role_inputs.get(str(role), args.input)
                 if input_path and not local:
                     environment["ORCA_INPUT"] = str(Path(input_path).resolve())
-                if args.profile or args.pplus:
-                    environment["ORCA_PROFILE"] = "PPLUS32" if args.pplus else args.profile
+                if args.profile:
+                    environment["ORCA_PROFILE"] = args.profile
                 if args.mod_dir:
                     environment["ORCA_MOD_DIR"] = str(Path(args.mod_dir).resolve())
                     environment["ORCA_SD_CACHE"] = str(Path(work) / "sd-cache")
@@ -1353,10 +1353,7 @@ def run(args):
                            "-C", "Dolphin.DSP.Backend=No Audio Output",
                            "-C", "Dolphin.Input.BackgroundInput=True", "-C", "Logger.Logs.ROLLBACK=True",
                            "-C", "Logger.Logs.NETPLAY=True", "-C", "Logger.Options.Verbosity=3"]
-                if args.pplus:
-                    command += ["-C", f"Dolphin.Core.DefaultISO={file_argument(args.disc)}", "-e", file_argument(args.pplus)]
-                else:
-                    command += ["-e", file_argument(args.disc)]
+                command += ["-e", file_argument(args.disc)]
                 process = subprocess.Popen(command, env=environment, cwd=user, stdin=subprocess.PIPE,
                                            stdout=subprocess.PIPE, stderr=stderr, text=True, bufsize=1)
                 lines = queue.Queue()
@@ -1675,8 +1672,7 @@ def main():
     parser.add_argument("--local", nargs="?", const="server", action="append", default=[], metavar="ROLE=2",
                         help="own a loopback server; optionally add and script a role's second local seat")
     game = parser.add_mutually_exclusive_group()
-    game.add_argument("--profile", help="launcher profile, e.g. PPLUS32")
-    game.add_argument("--pplus", help="legacy P+ launcher DOL with sd.raw beside it; --disc is Brawl")
+    game.add_argument("--profile", help="launcher profile")
     game.add_argument("--mod-dir", help="local prepared mod bundle; no download or install")
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--keep-logs")

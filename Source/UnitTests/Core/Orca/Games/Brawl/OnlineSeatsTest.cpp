@@ -191,7 +191,7 @@ FakeMemory Game(std::string_view scene = "scSelctCharacter", u32 pick = 0xCCCCCC
 FakeMemory QueueSelect(Mode mode, u8 flags, std::string_view scene = "scSelctCharacter")
 {
   FakeMemory m = Game(scene, mode == Mode::Ranked ? PICK_RANKED : PICK_CASUAL);
-  Rules::WriteHeader(m, mode, Ruleset::PPlus, 0, 0, flags);
+  Rules::WriteHeader(m, mode, Ruleset::Brawl, 0, 0, flags);
   m.writes = 0;
   return m;
 }
@@ -210,7 +210,7 @@ TEST(OrcaOnlineSeats, WhatIsOnline)
 {
   const Header none{};
   Header solo{true, Mode::Ranked, Ruleset::Brawl, SOLO};
-  Header room{true, Mode::Casual, Ruleset::PPlus, ROOM};
+  Header room{true, Mode::Casual, Ruleset::Brawl, ROOM};
   Header cleared{true, Mode::None, Ruleset::Brawl};
   EXPECT_TRUE(Online(solo, 0, 1));
   EXPECT_TRUE(Online(room, 0, 2));

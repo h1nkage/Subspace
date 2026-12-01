@@ -227,30 +227,6 @@ TEST(OrcaOnlineMenuGates, BrawlOpensTheOnlinePageWithNoConnection)
   ExpectOnlineGates(patches, 0);
 }
 
-TEST(OrcaOnlineMenuGates, ProjectPlusOpensTheOnlinePageWithNoConnection)
-{
-  const auto patches = Shipped("PPLUS32.patches");
-  for (const GamePatch& p : patches)
-    EXPECT_TRUE(p.original.has_value()) << std::hex << p.address;
-  EXPECT_FALSE(AnyLineIn(patches, 0x811A54FC, 0x811A5558));
-  ExpectOnlineGates(patches, 0x1480);
-}
-
-TEST(OrcaOnlineMenuGates, SceneGroupsAreTheSameInBothGames)
-{
-  const auto brawl = Shipped("RSBE01.patches");
-  const auto pplus = Shipped("PPLUS32.patches");
-  for (const u32 at : {0x80701A04u, 0x806DC8C8u, 0x806DCE34u})
-  {
-    SCOPED_TRACE(at);
-    const auto b = GroupAt(brawl, at);
-    const auto p = GroupAt(pplus, at);
-    ASSERT_FALSE(b.empty());
-    EXPECT_EQ(Originals(b), Originals(p));
-    EXPECT_EQ(Values(b), Values(p));
-  }
-}
-
 namespace
 {
 struct SliderLimits
@@ -311,47 +287,6 @@ std::pair<u16, u16> HoldBothWays(u16 start, int frames, const SliderLimits& limi
     seen->insert(value = SliderFrame(value, &pause, false, true, limits));
   return {after_left, value};
 }
-}
-
-TEST(OrcaOnlineMenuSound, TheBalanceSliderStaysInTheMiddleInBothGames)
-{
-  const auto brawl = Shipped("RSBE01.patches");
-  const auto pplus = Shipped("PPLUS32.patches");
-  for (const u32 at : {0x8117B43Cu, 0x8117B500u})
-  {
-    SCOPED_TRACE(at);
-    EXPECT_EQ(Values(GroupAt(brawl, at)), Values(GroupAt(pplus, at + 0x1480)));
-  }
-  for (const auto& [name, patches, module] :
-       {std::tuple{"RSBE01.patches", brawl, 0u}, std::tuple{"PPLUS32.patches", pplus, 0x1480u}})
-  {
-    SCOPED_TRACE(name);
-    const SliderLimits limits = SliderGroups(patches, module);
-    EXPECT_EQ(limits.left, 50u);
-    EXPECT_EQ(limits.right, 50);
-    std::set<u16> seen;
-    EXPECT_EQ(HoldBothWays(50, 600, limits, &seen), (std::pair<u16, u16>{50, 50}));
-    EXPECT_EQ(seen, std::set<u16>{50});
-    u16 both_pause = 0;
-    EXPECT_EQ(SliderFrame(50, &both_pause, true, true, limits), 50);
-    for (const u16 start : {u16{0}, u16{10}, u16{49}, u16{51}, u16{90}, u16{100}})
-    {
-      SCOPED_TRACE(start);
-      std::set<u16> way;
-      HoldBothWays(start, 600, limits, &way);
-      EXPECT_GE(*way.begin(), std::min<u16>(start, 50));
-      EXPECT_LE(*way.rbegin(), std::max<u16>(start, 50));
-      u16 pause = 20, value = start;
-      for (int i = 0; i < 600; ++i)
-        value = SliderFrame(value, &pause, false, true, limits);
-      EXPECT_EQ(value, std::min<u16>(start, 50));
-    }
-  }
-  std::set<u16> seen;
-  EXPECT_EQ(HoldBothWays(50, 600, SliderLimits{100, 0, false}, &seen),
-            (std::pair<u16, u16>{100, 0}));
-  EXPECT_EQ(HoldBothWays(50, 600, SliderLimits{0x5A, 0x0A, true}, &seen),
-            (std::pair<u16, u16>{90, 10}));
 }
 
 namespace
@@ -967,7 +902,6 @@ std::vector<std::string> Placeholders(size_t n)
 
 constexpr char BRAWL_COLOUR[] = "\x12\x02\x0c"
                                 "333\xff";
-constexpr char PPLUS_COLOUR[] = "\x12\x02\x0c\xbf\xc7\xc4\xff";
 
 constexpr const char* TAKEN_OUT[] = {
     "Nintendo WFC",   "(Discontinued)",   "(Project M not compatible!)",
@@ -1002,9 +936,8 @@ TEST(OrcaOnlineMenuText, EveryEditFitsItsSlotAndSaysNothingOfNintendo)
 
 TEST(OrcaOnlineMenuText, TheOnlinePagesWithFriendsPromisesNoRoster)
 {
-  for (const char* colour : {BRAWL_COLOUR, PPLUS_COLOUR})
+  for (const char* colour : {BRAWL_COLOUR})
   {
-    SCOPED_TRACE(colour == BRAWL_COLOUR ? "Brawl" : "Project+");
     const MenuTextEdit& e = Edit(5, 18, colour);
     EXPECT_EQ(e.original,
               std::string(colour) + "Play with people you've registered as Friends!\x13");
@@ -1021,9 +954,8 @@ TEST(OrcaOnlineMenuText, TheOnlinePagesWithFriendsPromisesNoRoster)
 
 TEST(OrcaOnlineMenuText, WithFriendsSaysWhereEachButtonGoes)
 {
-  for (const char* colour : {BRAWL_COLOUR, PPLUS_COLOUR})
+  for (const char* colour : {BRAWL_COLOUR})
   {
-    SCOPED_TRACE(colour == BRAWL_COLOUR ? "Brawl" : "Project+");
     std::vector<std::string> five = Placeholders(50);
     five[46] = std::string(colour) + "Take on your friends! (2-4 players)\x13";
     for (const u32 k : {45u, 47u, 48u, 49u})
@@ -1087,9 +1019,8 @@ const std::string BOX_PREFIX("\x17\xfe}\x00\x0c\x01\x83\xff\xf4\x18\x01\x03\x18\
 
 TEST(OrcaOnlineMenuText, RewritesTheDescriptionBoxsCopy)
 {
-  for (const char* colour : {BRAWL_COLOUR, PPLUS_COLOUR})
+  for (const char* colour : {BRAWL_COLOUR})
   {
-    SCOPED_TRACE(colour == BRAWL_COLOUR ? "Brawl" : "Project+");
     const MenuTextEdit& ranked = Edit(5, 52, colour);
     std::vector<std::string> five = Placeholders(53);
     five[52] = std::string(ranked.original);
@@ -1255,27 +1186,6 @@ TEST(OrcaOnlineMenuText, WritesNothingUnlessItIsTheMenusOwnText)
     n.Write32(IMAGE + 0x40 + 4, 0xFFFFFF00);
     EXPECT_EQ(FindArchiveFile(n, IMAGE, 5), 0u);
   }
-}
-
-TEST(OrcaOnlineMenuBoot, BothGamesBootToTheMainMenu)
-{
-  const auto brawl = Shipped("RSBE01.patches");
-  const auto pplus = Shipped("PPLUS32.patches");
-  for (const u32 at : {0x806CA1F8u, 0x806CA204u})
-  {
-    SCOPED_TRACE(at);
-    const auto b = GroupAt(brawl, at);
-    const auto p = GroupAt(pplus, at);
-    ASSERT_EQ(b.size(), 1u);
-    EXPECT_EQ(Originals(b), Originals(p));
-    EXPECT_EQ(Values(b), Values(p));
-    EXPECT_EQ(b[0].value, 0x38000010u);
-  }
-  const auto boot = GroupAt(pplus, 0x80559C20);
-  ASSERT_EQ(boot.size(), 4u);
-  EXPECT_EQ(Originals(boot), (std::vector<u32>{0x41A0FF84, 0x38951B54, 0x38A00000, 0x48000038}));
-  EXPECT_EQ(Values(boot), (std::vector<u32>{0x41A0FF84, 0x38951C94, 0x38A00014, 0x48000038}));
-  EXPECT_FALSE(AnyLineIn(brawl, 0x80550000, 0x80570000));
 }
 
 TEST(OrcaOnlineMenuDropIn, SingleTrackModesHoldAFriendsJoin)
@@ -2492,25 +2402,6 @@ TEST(OrcaFightHold, SpecialBrawlFinishAndPauseQuitReleaseAtItsSelect)
                    {"scMelee", "sqSpMelee"},
                    {"scMemoryChange", "sqSpMelee"},
                    {"scSelctCharacter", "sqSpMelee", false}});
-}
-
-TEST(OrcaFightHold, ProjectPlusResultsSkipReleasesWithoutAResultsScene)
-{
-  ExpectFightExit({{"scMelee"},
-                   {"scMemoryChange"},
-                   {"", "sqVsMelee"},
-                   {"scSelctCharacter", "sqVsMelee", false}});
-}
-
-TEST(OrcaFightHold, ProjectPlusRunbackKeepsTheFightHeldUntilTheHostExits)
-{
-  ExpectFightExit({{"scMelee"},
-                   {"scMemoryChange"},
-                   {"scMelee"},
-                   {"scMemoryChange"},
-                   {"scMelee"},
-                   {"scMemoryChange"},
-                   {"scSelctCharacter", "sqVsMelee", false}});
 }
 
 TEST(OrcaFightHold, TrainingExitReleasesTheSinglePlayerHoldAtMainMenu)

@@ -19,9 +19,6 @@ constexpr char BRAWL_2025[] = {
 constexpr char BRAWL_2026[] = {
 #include "brawl-supernova-2026.json.inc"
 };
-constexpr char PPLUS_2024[] = {
-#include "pplus-2024.json.inc"
-};
 
 Ranked::Ruleset Load(std::string_view name, std::string_view json)
 {
@@ -55,25 +52,15 @@ const Ranked::Ruleset& RulesFor(bool casual)
   return casual ? Brawl2025() : Brawl2026();
 }
 
-const Ranked::Ruleset& PPlus2024()
-{
-  static const Ranked::Ruleset r = Load("pplus-2024", std::string_view(PPLUS_2024, sizeof(PPLUS_2024)));
-  return r;
-}
-
 bool Loaded()
 {
-  static const bool loaded = Brawl2025().id != 0 && Brawl2026().id != 0 && PPlus2024().id != 0;
+  static const bool loaded = Brawl2025().id != 0 && Brawl2026().id != 0;
   return loaded;
 }
 
 const Ranked::Ruleset* ByBlock(u8 block)
 {
-  for (const Ranked::Ruleset* r : {&Brawl2026(), &PPlus2024()})
-  {
-    if (r->id != 0 && r->id == block)
-      return r;
-  }
-  return nullptr;
+  const Ranked::Ruleset& r = Brawl2026();
+  return r.id != 0 && r.id == block ? &r : nullptr;
 }
 }

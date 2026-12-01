@@ -65,24 +65,6 @@ constexpr u32 MENU_ITEM_SWITCH_LO = MENU_DATA + 0x0C;
 constexpr u32 MENU_STAGES_MELEE = MENU_DATA + 0x20;
 constexpr u32 MENU_STAGES_BRAWL = MENU_DATA + 0x24;
 
-constexpr u32 PPLUS_RSS = 0x8042C4E8;
-constexpr u32 PPLUS_STRIKES = 0x8042C822;
-constexpr u32 PPLUS_STRIKES_SIZE = 0x1E;
-
-constexpr std::array<u8, B::SAVED_RSS_SIZE> PPLUS_2024_RSS{
-    0x00, 0x00, 0x00, 0x03, 0x01, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x1C, 0x05, 0x0B,
-    0x23, 0x08, 0x1A, 0x00, 0x28, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x1B, 0x01, 0x38, 0x24, 0x3B, 0x04, 0x02, 0x2D, 0x31, 0x20, 0x0C, 0x39,
-    0x15, 0x06, 0x33, 0x07, 0x32, 0x21, 0x09, 0x1F, 0x3D, 0x2E, 0x27, 0x35, 0x0A, 0x18, 0x0D, 0x36,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x0F, 0x3C, 0x10,
-    0x34, 0x25, 0x3E, 0x0E, 0x22, 0x19, 0x14, 0x12, 0x26, 0x11, 0x13, 0x17, 0x16, 0x37, 0x2F, 0x1D,
-    0x3A, 0x2C, 0x1B, 0x1E, 0x30, 0x2B, 0x00, 0x00,
-};
-
 constexpr u32 SCENE_MANAGER = 0x805A0060;
 constexpr u32 MANAGER_SCENE = 0x04;
 constexpr u32 SCENE_SELCHAR_TASK = 0x400;
@@ -225,151 +207,6 @@ void ForceStages(Writer& w, const Header& h, const std::string& scene)
                           BRAWL_LEGAL_BRAWL_PAGE & ~(ice ? BRAWL_FINAL_DESTINATION_BIT : 0);
     w.U32(MENU_STAGES_BRAWL, stages);
     w.U32(MENU_STAGES_MELEE, BRAWL_LEGAL_MELEE_PAGE);
-    return;
-  }
-  if (h.ruleset == Ruleset::PPlus && scene == SCENE_CSS)
-  {
-    for (u32 i = 0; i < B::SAVED_RSS_SIZE; ++i)
-      w.U8(PPLUS_RSS + i, PPLUS_2024_RSS[i]);
-    if (h.mode == Mode::Casual)
-      w.Zero(PPLUS_STRIKES, PPLUS_STRIKES_SIZE);
-  }
-}
-
-constexpr std::array<CodeMenuWord, 73> CODE_MENU_DEFAULTS{{
-    {0x804E0910, 0},
-    {0x804E098C, 0},
-    {0x804E09E4, 0},
-    {0x804E0A38, 0},
-    {CODE_MENU_ACTIVATION, CODE_MENU_OFF},
-    {0x804E0D3C, 0},
-    {0x804E0D68, 0},
-    {0x804E0DB8, 0},
-    {0x804E0DEC, 0},
-    {0x804E0E40, 0},
-    {0x804E0E70, 0},
-    {0x804E0E9C, 0},
-    {0x804E0ECC, 1},
-    {0x804E0F08, 0},
-    {0x804E1198, 0},
-    {0x804E11D0, 0},
-    {0x804E1210, 0},
-    {0x804E1240, 0},
-    {0x804E12B4, 0},
-    {0x804E1308, 0x3F000000},
-    {0x804E1340, 0},
-    {0x804E13F0, 0},
-    {0x804E145C, 0},
-    {0x804E1494, 0},
-    {0x804E14D4, 0},
-    {0x804E1504, 0},
-    {0x804E1534, 0},
-    {0x804E156C, 0x3F000000},
-    {0x804E15A4, 0},
-    {0x804E1654, 0},
-    {0x804E16C0, 0},
-    {0x804E16F8, 0},
-    {0x804E1738, 0},
-    {0x804E1768, 0},
-    {0x804E1798, 0},
-    {0x804E17D0, 0x3F000000},
-    {0x804E1808, 0},
-    {0x804E18B8, 0},
-    {0x804E1924, 0},
-    {0x804E195C, 0},
-    {0x804E199C, 0},
-    {0x804E19CC, 0},
-    {0x804E19FC, 0},
-    {0x804E1A34, 0x3F000000},
-    {0x804E1A6C, 0},
-    {0x804E1B8C, 0},
-    {0x804E1BEC, 0},
-    {0x804E1C18, 0},
-    {0x804E1E28, 0x3ECCCCCD},
-    {0x804E1E64, 0x3EAAAAAB},
-    {0x804E1EA0, 0x41F00000},
-    {0x804E1ED8, 0x3FC00000},
-    {0x804E1F1C, 0x40C00000},
-    {0x804E1F50, 0x40400000},
-    {0x804E1F88, 0x3F666666},
-    {0x804E1FD0, 0x3E19999A},
-    {0x804E2014, 0x3F800000},
-    {0x804E2054, 0},
-    {0x804E2090, 0x3F800000},
-    {0x804E20D0, 0x3F000000},
-    {0x804E2110, 0x3F4CCCCD},
-    {0x804E2158, 0x3D50E560},
-    {0x804E2194, 0},
-    {0x804E21E0, 0},
-    {0x804E2228, 0},
-    {0x804E22D8, 3},
-    {0x804E2318, 1},
-    {0x804E2360, 0xE10},
-    {0x804E23BC, 0},
-    {0x804E23EC, 0x40000000},
-    {0x804E2428, 0x40000000},
-    {0x804E24A0, 0x3F800000},
-    {0x804E24E0, 0x3F800000},
-}};
-static_assert(std::ranges::all_of(CODE_MENU_DEFAULTS, [](const CodeMenuWord& word) {
-  return word.address >= CODE_MENU && word.address % 4 == 0 && word.address + 4 <= CODE_MENU_END;
-}));
-
-void ForceCodeMenu(Writer& w)
-{
-  if (!CodeMenuPresent(w.m))
-    return;
-  if (w.m.Read32(CODE_MENU_STATE) == CODE_MENU_OPEN)
-    w.U32(CODE_MENU_GAME_PAUSE, w.m.Read32(CODE_MENU_SAVED_PAUSE));
-  w.U32(CODE_MENU_STATE, 0);
-  for (const CodeMenuWord& word : CODE_MENU_DEFAULTS)
-  {
-    if (w.m.Read32(word.address) != word.value)
-      w.U32(word.address, word.value);
-  }
-}
-
-constexpr u32 RECORD_SLOTS = 0x0A;
-constexpr u32 RECORD_SLOT_SIZE = 4;
-constexpr u8 SLOT_BOWSER = 0x0C;
-constexpr u8 SLOT_WARIO = 0x15;
-constexpr u8 SLOT_GIGA_BOWSER = 0x38;
-constexpr u8 SLOT_WARIO_MAN = 0x36;
-
-u8 Swap(u8 v, u8 from, u8 to)
-{
-  return v == from ? to : v;
-}
-
-void ForceLegalFighters(Writer& w, const std::string& scene)
-{
-  if (scene != SCENE_CSS && scene != SCENE_SSS && scene != SCENE_BETWEEN)
-    return;
-  const auto legal = [](u8 c) {
-    return Swap(Swap(c, CHARACTER_GIGA_BOWSER, CHARACTER_BOWSER), CHARACTER_WARIO_MAN,
-                CHARACTER_WARIO);
-  };
-  if (const u32 melee = GlobalField(w.m, GLOBAL_MODE_MELEE);
-      melee && w.m.Valid(melee + MELEE_PLAYERS + 4 * MELEE_PLAYER_SIZE - 1))
-  {
-    for (u32 i = 0; i < 4; ++i)
-    {
-      const u32 p = melee + MELEE_PLAYERS + i * MELEE_PLAYER_SIZE;
-      w.U8(p, legal(w.m.Read8(p)));
-    }
-  }
-  namespace S = OnlineSeats;
-  if (const u32 record = GlobalField(w.m, S::GLOBAL_SEL_CHAR);
-      record && w.m.Valid(record + S::RECORD_PLAYERS + 4 * S::RECORD_PLAYER_SIZE - 1))
-  {
-    for (u32 i = 0; i < 4; ++i)
-    {
-      const u32 p = record + S::RECORD_PLAYERS + i * S::RECORD_PLAYER_SIZE;
-      w.U8(p, legal(w.m.Read8(p)));
-      const u32 slot = record + RECORD_SLOTS + i * RECORD_SLOT_SIZE;
-      w.U8(slot, Swap(Swap(w.m.Read8(slot), SLOT_GIGA_BOWSER, SLOT_BOWSER), SLOT_WARIO_MAN,
-                      SLOT_WARIO));
-    }
   }
 }
 
@@ -472,7 +309,7 @@ Header ReadHeader(const GuestMemory& m)
   const u8 mode = m.Read8(B::MODE);
   const u8 ruleset = m.Read8(B::RULESET);
   h.mode = mode <= 2 ? static_cast<Mode>(mode) : Mode::None;
-  h.ruleset = ruleset <= 2 ? static_cast<Ruleset>(ruleset) : Ruleset::None;
+  h.ruleset = ruleset <= 1 ? static_cast<Ruleset>(ruleset) : Ruleset::None;
   h.flags = m.Read8(B::FLAGS) & (B::FLAG_SOLO | B::FLAG_QUEUE2);
   h.coin = m.Read8(B::COIN);
   h.room = m.Read32(B::ROOM);
@@ -511,22 +348,6 @@ Ruleset ProfileRuleset()
 std::array<PlayerPick, 4> ReadPicks(const GuestMemory& m)
 {
   return Picks(m);
-}
-
-std::span<const CodeMenuWord> CodeMenuDefaults()
-{
-  return CODE_MENU_DEFAULTS;
-}
-
-bool CodeMenuPresent(const GuestMemory& m)
-{
-  if (!m.Valid(CODE_MENU) || !m.Valid(CODE_MENU_END - 1) || !Pointer(m, CODE_MENU_GAME_PAUSE))
-    return false;
-  const u32 page = m.Read32(CODE_MENU);
-  return page >= CODE_MENU_ROOT && page < CODE_MENU_END &&
-         m.Read32(CODE_MENU + 4) == CODE_MENU_ROOT && m.Read16(0x804E0C30) == 0x0058 &&
-         m.Read32(0x804E0C48) == 0x804E0C30 &&
-         m.Read16(0x804E23B4) == 0x0030 && m.Read32(0x804E23CC) == 0x804E0F00;
 }
 
 namespace
@@ -580,13 +401,6 @@ int WriteHeader(GuestMemory& m, Mode mode, Ruleset ruleset, u8 coin, u32 room, u
       w.U32(MENU_STAGES_MELEE, m.Read32(B::SAVED_STAGES));
       w.U32(MENU_STAGES_BRAWL, m.Read32(B::SAVED_STAGES + 4));
     }
-    if ((flags & 2) && m.Valid(PPLUS_RSS + B::SAVED_RSS_SIZE - 1))
-    {
-      for (u32 i = 0; i < B::SAVED_RSS_SIZE; ++i)
-        w.U8(PPLUS_RSS + i, m.Read8(B::SAVED_RSS + i));
-    }
-    if ((flags & 4) && CodeMenuPresent(m) && m.Read8(B::SAVED_CODE_MENU) <= CODE_MENU_OFF)
-      w.U32(CODE_MENU_ACTIVATION, m.Read8(B::SAVED_CODE_MENU));
     w.Zero(B::BASE, B::SIZE);
     w.Zero(B::CHAR_ORDER, B::FULL_SIZE - (B::CHAR_ORDER - B::BASE));
     w.U32(B::MAGIC, FreeSpace::kMatchBlockOriginalWord);
@@ -619,18 +433,6 @@ int WriteHeader(GuestMemory& m, Mode mode, Ruleset ruleset, u8 coin, u32 room, u
         flags |= 1;
       }
     }
-    if (ruleset == Ruleset::PPlus && m.Valid(PPLUS_RSS + B::SAVED_RSS_SIZE - 1))
-    {
-      for (u32 i = 0; i < B::SAVED_RSS_SIZE; ++i)
-        w.U8(B::SAVED_RSS + i, m.Read8(PPLUS_RSS + i));
-      flags |= 2;
-    }
-    if (ruleset == Ruleset::PPlus && CodeMenuPresent(m) &&
-        m.Read32(CODE_MENU_ACTIVATION) <= CODE_MENU_OFF)
-    {
-      w.U8(B::SAVED_CODE_MENU, static_cast<u8>(m.Read32(CODE_MENU_ACTIVATION)));
-      flags |= 4;
-    }
     w.U8(B::SAVED_FLAGS, flags);
   }
   w.U8(B::VERSION, B::VERSION_VALUE);
@@ -657,11 +459,6 @@ int ApplyLocks(GuestMemory& m, int frame)
   Writer w{m};
   const std::string scene = ReadSceneName(m);
   ForceRules(w, h, *rules);
-  if (h.ruleset == Ruleset::PPlus)
-  {
-    ForceCodeMenu(w);
-    ForceLegalFighters(w, scene);
-  }
   ForceStages(w, h, scene);
   ReadyTimer(w, h, *rules, scene, frame);
   return w.changed;
@@ -674,16 +471,9 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
   if (!h.Locked())
     return masks;
   const std::string scene = ReadSceneName(m);
-  if (h.ruleset == Ruleset::PPlus)
-  {
-    for (Rollback::InputGate::Mask& mask : masks)
-      mask.drop_with_lr = PAD_BUTTON_DOWN;
-  }
   u16 buttons = 0;
   if (scene == SCENE_CSS)
   {
-    if (h.ruleset == Ruleset::PPlus)
-      buttons |= PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT;
     const float a_bottom = h.ruleset == Ruleset::Brawl ? CSS_A_BOTTOM_BRAWL : CSS_A_BOTTOM;
     for (int port = 0; port < Rollback::InputGate::PORTS; ++port)
     {
@@ -714,8 +504,6 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
   else if (scene == SCENE_SSS)
   {
     buttons = PAD_BUTTON_B;
-    if (h.ruleset == Ruleset::PPlus)
-      buttons |= PAD_TRIGGER_L | PAD_TRIGGER_R | PAD_TRIGGER_Z;
   }
   else if (scene == SCENE_FIGHT)
   {

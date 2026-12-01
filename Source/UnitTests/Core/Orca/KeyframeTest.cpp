@@ -135,29 +135,6 @@ TEST(OrcaKeyframe, RoomTeamEventsRejectIncompleteMaps)
   }
 }
 
-TEST(OrcaKeyframe, AReplayNeverSetsAnotherGamesRules)
-{
-  constexpr u8 BRAWL = 1, PPLUS = 2;
-  ReplayArchive replay;
-  replay.first_frame = 100;
-  replay.frames.resize(40);
-  replay.frames[5].header = ReplayHeader{2, BRAWL, 0, 0, 1234};
-  replay.boundary.header = ReplayHeader{2, BRAWL, 0, 0, 1234};
-  EXPECT_TRUE(HeadersFitRuleset(replay, BRAWL));
-  replay.frames[9].header = ReplayHeader{};
-  EXPECT_TRUE(HeadersFitRuleset(replay, BRAWL));
-  for (int f = 10; f < 20; ++f)
-    replay.frames[static_cast<size_t>(f)].header = ReplayHeader{2, PPLUS, 0, 0, 1234};
-  EXPECT_FALSE(HeadersFitRuleset(replay, BRAWL));
-  EXPECT_FALSE(HeadersFitRuleset(replay, PPLUS));
-  ReplayArchive boundary_only;
-  boundary_only.first_frame = 100;
-  boundary_only.boundary.header = ReplayHeader{1, PPLUS, 0, 0, 0};
-  EXPECT_FALSE(HeadersFitRuleset(boundary_only, BRAWL));
-  EXPECT_TRUE(HeadersFitRuleset(boundary_only, PPLUS));
-  EXPECT_FALSE(HeadersFitRuleset(boundary_only, 0));
-}
-
 TEST(OrcaKeyframe, RejectsLegacyStatesTruncationAndTrailingData)
 {
   const auto blob = PackKeyframe(2, Replay(2));

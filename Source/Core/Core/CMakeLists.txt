@@ -564,6 +564,8 @@ add_library(core
   Orca/Mod.h
   Orca/Music.cpp
   Orca/Music.h
+  Orca/Voices.cpp
+  Orca/Voices.h
   Orca/PanicDiag.cpp
   Orca/PanicDiag.h
   Orca/Perf.cpp
@@ -656,8 +658,6 @@ add_library(core
   Orca/Games/Brawl/Queue.h
   Orca/Games/Brawl/RankedSet.cpp
   Orca/Games/Brawl/RankedSet.h
-  Orca/Games/Brawl/PPlus/RankedPPlus.cpp
-  Orca/Games/Brawl/PPlus/RankedPPlus.h
   Orca/UX/RankedSteps.cpp
   Orca/UX/RankedSteps.h
   Orca/Games/Brawl/Relabel.cpp
@@ -952,8 +952,7 @@ set(ORCA_EMBED_DIR "${CMAKE_CURRENT_BINARY_DIR}/OrcaEmbed")
 foreach(orca_embed_src
     "${CMAKE_SOURCE_DIR}/Tools/orca/mods/ruleset.schema.json"
     "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2025.json"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/pplus-2024.json")
+    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json")
   get_filename_component(orca_embed_name "${orca_embed_src}" NAME)
   file(READ "${orca_embed_src}" orca_embed_hex HEX)
   string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1'," orca_embed_list "${orca_embed_hex}")

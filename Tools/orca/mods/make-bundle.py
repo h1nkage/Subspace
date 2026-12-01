@@ -2,30 +2,19 @@
 """Turn one of Orca's legacy profiles into a mod bundle (service docs/ORCA_MODS.md, Phase 1).
 
   make-bundle.py RSBE01 <out> [--tree]
-  make-bundle.py PPLUS32|PPLUS321 <out> --pplus-user <Project+ release's user/ folder> [--tree]
   make-bundle.py --tree <folder>        (tree.json for an existing bundle folder)
   make-bundle.py RSBE01 <out> --flat --serial <n> [--listing <slug>] [--key <private key>]
-  make-bundle.py PPLUS32 <out> --flat --serial <n> (--pplus-user <user/> | --pplus-run <folder>)
-                 [--listing <slug>] [--key <private key>]
 
 --flat writes a flat bundle (Source/Core/Core/Orca/Bundle.h): mod.json format 2 and the files it
 names side by side, at most eight with mod.sig, which --key signs (sign-bundle.py). It is for one
-listing (--listing; open-brawl for RSBE01, project-rollback for PPLUS32) and carries --serial, which
-must go up with every bundle signed for that listing. Project+'s launcher keeps its official name and
-the official sd.raw is used as it is (both checked by their full SHA-256; --any-card takes another
-card), pinned by size and chunked SHA-256 (sdhash.py); on macOS big files are APFS clones.
---pplus-run takes a folder with the launcher and sd.raw side by side (the desktop app's run folder).
+listing (--listing; open-brawl for RSBE01) and carries --serial, which must go up with every
+bundle signed for that listing. On macOS big files are APFS clones.
 
 Reads Data/Sys/Subspace/<profile>.ini, .patches, .jitwarm and Textures/RSBE01/ from this checkout (or
---sys), and for Project+ the official release's files: Launcher/Project+ Netplay Launcher.dol and the
-files inside Wii/sd.raw (unpacked by fatread.py, standard library only; --7z <7-Zip> to
-unpack with 7-Zip instead), plus its license.txt. Writes the bundle to
-<out>/ (which must not exist yet): mod.json, launcher.dol, sd/..., orca/patches/<profile>.patches,
-orca/textures/..., orca/jitwarm. A bundle never holds tree.json (the app writes it into the run
+--sys). Writes the bundle to <out>/ (which must not exist yet): mod.json,
+orca/patches/<profile>.patches, orca/textures/..., orca/jitwarm. A bundle never holds tree.json (the app writes it into the run
 folder it lays out); --tree also writes one, making <out> a run folder for local mod-mode runs
 (ORCA_MOD_DIR, or the desktop app's SUBSPACE_DEV_MOD).
-
-None of Project+'s files belong in this repository: write P+ bundles outside it.
 """
 
 import argparse
@@ -44,25 +33,11 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 MAX_PATH_BYTES = 100
 DEVICES = {"con", "prn", "aux", "nul"}
 # What each legacy profile becomes.
-PPLUS_PROFILES = ("PPLUS32", "PPLUS321")
-BUILTIN = {"RSBE01": "brawl-rev2", **dict.fromkeys(PPLUS_PROFILES, "brawl-rev2-pplus")}
-RULESETS = {"RSBE01": ["brawl"], **{p: ["pplus-2024"] for p in PPLUS_PROFILES}}
+BUILTIN = {"RSBE01": "brawl-rev2"}
+RULESETS = {"RSBE01": ["brawl"]}
 OFFERS = ["results", "locks", "queue2"]
-# Project+'s official SD image: the card size the bundle pins.
-PPLUS_SD_BYTES = 2_097_152_000
-PPLUS_LAUNCHER = "Project+ Netplay Launcher.dol"
-# SHA-256 of Project+ v3.2's Netplay Launcher and of its sd.raw (PPLUS32.ini names their XXH3-128).
-PPLUS_LAUNCHER_SHA256 = "74a0decf1595725928c8830bddc17207669323883112640b0e25e9f2da95c0da"
-PPLUS_SD_SHA256 = "cfe5d86976092df50dfdcb21c627d19ba305aa5c9175827a18ca816fc1402d2d"
-PPLUS_SD_SHA256_BY_PROFILE = {
-    "PPLUS32": PPLUS_SD_SHA256,
-    "PPLUS321": "c0bb317ac40e50ab5fb30b0af42cfa292226088c7c8c016b330417dcf5c7043a",
-}
 # The listing each profile's flat bundle is for.
-LISTING = {"RSBE01": "open-brawl", **dict.fromkeys(PPLUS_PROFILES, "project-rollback")}
-
-sys.path.insert(0, HERE)
-import sdhash  # noqa: E402
+LISTING = {"RSBE01": "open-brawl"}
 
 
 def path_problem(path):
@@ -163,16 +138,11 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--tree", action="store_true", help="also write tree.json (a local run folder)")
     ap.add_argument("--sys", default=os.path.join(REPO, "Data", "Sys"), help="the Sys folder (default: this checkout's)")
-    ap.add_argument("--pplus-user", help="Project+ release's user/ folder (Launcher/, Wii/sd.raw)")
-    ap.add_argument("--7z", dest="sevenzip", default=None,
-                    help="unpack sd.raw with this 7-Zip (7zz or 7z.exe); default: fatread.py, no 7-Zip needed")
     ap.add_argument("--min-orca", default=None, help="engine.minOrca (default 0.3.35; Subspace refuses a pack above its own version)")
     ap.add_argument("--flat", action="store_true", help="a flat bundle (mod.json format 2)")
-    ap.add_argument("--pplus-run", help="--flat: a folder with Project+'s launcher and sd.raw side by side")
     ap.add_argument("--key", help="--flat: sign with this private key (sign-bundle.py keygen)")
     ap.add_argument("--listing", help="--flat: the listing's slug (default: the profile's)")
     ap.add_argument("--serial", type=int, help="--flat: the bundle's serial, above every one signed before")
-    ap.add_argument("--any-card", action="store_true", help="--flat: take an sd.raw that isn't Project+ v3.2's")
     args = ap.parse_args()
     if args.min_orca is None:
         args.min_orca = "0.3.35"
@@ -190,8 +160,6 @@ def main():
         return
     if os.path.exists(out):
         sys.exit(f"{out} exists; give a new folder")
-    if os.path.commonpath([out, REPO]) == REPO and args.profile in PPLUS_PROFILES:
-        sys.exit("Project+'s files are not ours to commit: write its bundle outside the repository")
     orca = os.path.join(args.sys, "Subspace")
     ini = read_profile(os.path.join(orca, args.profile + ".ini"))
     p = dict()
@@ -202,7 +170,6 @@ def main():
         else:
             p[key] = value
 
-    launcher = "Launcher" in p
     mod = {
         "format": 1,
         "engine": {"api": 1, "minOrca": args.min_orca},
@@ -210,12 +177,6 @@ def main():
     if "Title" in p:
         mod["title"] = p["Title"]
     mod["disc"] = {"id": p.get("Disc", args.profile), "revision": int(p["Revision"], 0)}
-    if launcher:
-        mod["launcher"] = "launcher.dol"
-    if "SDImage" in p:
-        # The official image's geometry (its boot sector: 2 KiB clusters, two FATs), so the game's
-        # SD reads take as many commands as on the official card.
-        mod["sd"] = {"bytes": PPLUS_SD_BYTES, "clusterBytes": 2048, "fats": 2}
     mod["frameHook"] = {"address": hex_word(p["FrameHook"]), "word": hex_word(p["FrameHookWord"])}
     if "BootNandFrame" in p:
         mod["bootNandFrame"] = int(p["BootNandFrame"], 0)
@@ -228,11 +189,6 @@ def main():
         mod["saveTitle"] = f"0x{int(p['SaveTitle'], 16):016X}"
     forced = {}
     for key, value in ini["Forced"]:
-        if key == "Dolphin.Core.WiiSDCard":
-            # In a mod the card follows "sd".
-            if value != "True" or "sd" not in mod:
-                sys.exit(f"{args.profile}: WiiSDCard={value} without an SD image")
-            continue
         if key != "Dolphin.Core.CustomRTCValue":
             sys.exit(f"{args.profile}: {key} is not on the engine's allowlist")
         forced[key] = int(value, 0)
@@ -241,8 +197,8 @@ def main():
     mod["builtin"] = BUILTIN[args.profile]
     mod["rulesets"] = RULESETS[args.profile]
     mod["offers"] = OFFERS
-    unknown = set(p) - {"Title", "Disc", "Revision", "Launcher", "SDImage", "SDImageHash", "SaveTitle", "FrameHook",
-                        "FrameHookWord", "BootNandFrame", "JitClearFrame"}
+    unknown = set(p) - {"Title", "Disc", "Revision", "SaveTitle", "FrameHook", "FrameHookWord",
+                        "BootNandFrame", "JitClearFrame"}
     if unknown:
         sys.exit(f"{args.profile}: keys this tool doesn't map: {sorted(unknown)}")
 
@@ -263,42 +219,12 @@ def main():
         jitwarm = os.path.join(orca, args.profile + ".jitwarm")
         if os.path.exists(jitwarm):
             put("orca/jitwarm", jitwarm)
-        # Orca's texture pack is for the disc's game (RSBE01), which Project+ runs too.
+        # Orca's texture pack is for the disc's game (RSBE01).
         textures = os.path.join(orca, "Textures", mod["disc"]["id"])
         if os.path.isdir(textures):
             for name in sorted(os.listdir(textures)):
                 if name.lower().endswith(".png"):
                     put(f"orca/textures/{name}", os.path.join(textures, name))
-
-        if launcher:
-            if not args.pplus_user:
-                sys.exit("Project+: give --pplus-user <release's user/ folder>")
-            dol = os.path.join(args.pplus_user, "Launcher", PPLUS_LAUNCHER)
-            if sha256_file(dol) != PPLUS_LAUNCHER_SHA256:
-                sys.exit(f"{dol} is not Project+ v3.2's Netplay Launcher")
-            put("launcher.dol", dol)
-            lic = os.path.join(os.path.dirname(os.path.abspath(args.pplus_user)), "license.txt")
-            if os.path.exists(lic):
-                put("license.txt", lic)
-        if "sd" in mod:
-            image = os.path.join(args.pplus_user, "Wii", p["SDImage"])
-            if os.path.getsize(image) != PPLUS_SD_BYTES:
-                sys.exit(f"{image} is not {PPLUS_SD_BYTES} bytes")
-            unpacked = os.path.join(tmp, ".sd-unpack")
-            if args.sevenzip:
-                subprocess.run([args.sevenzip, "x", "-y", "-bso0", "-bsp0", f"-o{unpacked}", image], check=True)
-            else:
-                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-                import fatread
-
-                fatread.extract(image, unpacked)
-            for root, dirs, names in os.walk(unpacked):
-                dirs.sort()
-                for name in sorted(names):
-                    src = os.path.join(root, name)
-                    rel = os.path.relpath(src, unpacked).replace(os.sep, "/")
-                    put("sd/" + rel, src, move=True)
-            shutil.rmtree(unpacked)
 
         put("mod.json", data=(json.dumps(mod, indent=2) + "\n").encode())
 
@@ -310,8 +236,7 @@ def main():
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-    sd = sum(1 for f in files if f["path"].startswith("sd/"))
-    print(f"{out}: {len(files)} files ({sd} on the SD card), tree {tree['tree']}")
+    print(f"{out}: {len(files)} files, tree {tree['tree']}")
 
 
 def clone(src, dst):
@@ -325,8 +250,6 @@ def make_flat(args):
     out = os.path.abspath(args.out)
     if os.path.exists(out):
         sys.exit(f"{out} exists; give a new folder")
-    if os.path.commonpath([out, REPO]) == REPO and args.profile in PPLUS_PROFILES:
-        sys.exit("Project+'s files are not ours to commit: write its bundle outside the repository")
     orca = os.path.join(args.sys, "Subspace")
     ini = read_profile(os.path.join(orca, args.profile + ".ini"))
     p, kept = {}, []
@@ -335,8 +258,8 @@ def make_flat(args):
             kept.append([hex_word(w) for w in value.split()])
         else:
             p[key] = value
-    unknown = set(p) - {"Title", "Disc", "Revision", "Launcher", "SDImage", "SDImageHash", "SaveTitle", "FrameHook",
-                        "FrameHookWord", "BootNandFrame", "JitClearFrame"}
+    unknown = set(p) - {"Title", "Disc", "Revision", "SaveTitle", "FrameHook", "FrameHookWord",
+                        "BootNandFrame", "JitClearFrame"}
     if unknown:
         sys.exit(f"{args.profile}: keys this tool doesn't map: {sorted(unknown)}")
 
@@ -351,30 +274,6 @@ def make_flat(args):
     if "Title" in p:
         mod["title"] = p["Title"]
     mod["disc"] = {"id": p.get("Disc", args.profile), "revision": int(p["Revision"], 0)}
-    if "Launcher" in p:
-        if args.pplus_run:
-            dol, image = (os.path.join(args.pplus_run, n) for n in (PPLUS_LAUNCHER, p.get("SDImage", "")))
-        elif args.pplus_user:
-            dol = os.path.join(args.pplus_user, "Launcher", PPLUS_LAUNCHER)
-            image = os.path.join(args.pplus_user, "Wii", p.get("SDImage", ""))
-        else:
-            sys.exit("Project+: give --pplus-user <release's user/ folder> or --pplus-run <folder>")
-        if sha256_file(dol) != PPLUS_LAUNCHER_SHA256:
-            sys.exit(f"{dol} is not Project+ v3.2's Netplay Launcher")
-        mod["launcher"] = PPLUS_LAUNCHER
-        sources[PPLUS_LAUNCHER] = dol
-        if "SDImage" in p:
-            size = os.path.getsize(image)
-            if size != PPLUS_SD_BYTES:
-                sys.exit(f"{image} is not {PPLUS_SD_BYTES} bytes")
-            if sdhash.sha256_file(image) != PPLUS_SD_SHA256_BY_PROFILE[args.profile]:
-                release = "Project+ v3.2" if args.profile == "PPLUS32" else "Project+ v3.2.1b"
-                if not args.any_card:
-                    sys.exit(f"{image} is not {release}'s sd.raw (--any-card takes it anyway)")
-                print(f"note: {image} is not {release}'s sd.raw")
-            mod["sdImage"] = {"file": p["SDImage"], "bytes": size,
-                              "sha256": sdhash.chunked_sha256(image, size)}
-            sources[p["SDImage"]] = image
     patches = f"{args.profile}.patches"
     mod["patches"] = [patches]
     sources[patches] = os.path.join(orca, patches)
@@ -395,10 +294,6 @@ def make_flat(args):
         mod["saveTitle"] = f"0x{int(p['SaveTitle'], 16):016X}"
     forced = {}
     for key, value in ini["Forced"]:
-        if key == "Dolphin.Core.WiiSDCard":
-            if value != "True" or "sdImage" not in mod:
-                sys.exit(f"{args.profile}: WiiSDCard={value} without an SD image")
-            continue
         if key != "Dolphin.Core.CustomRTCValue":
             sys.exit(f"{args.profile}: {key} is not on the engine's allowlist")
         forced[key] = int(value, 0)

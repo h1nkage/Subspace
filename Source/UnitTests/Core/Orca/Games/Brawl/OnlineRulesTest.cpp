@@ -82,8 +82,6 @@ constexpr u32 MELEE = 0x90180F20;
 constexpr u32 MENU_DATA = 0x9017BE50;
 constexpr u32 SCENE = 0x80910000;
 constexpr u32 SCENE_NAME = 0x80920000;
-constexpr u32 PPLUS_RSS = 0x8042C4E8;
-constexpr u32 PPLUS_STRIKES = 0x8042C822;
 
 void SetScene(FakeMemory& m, std::string_view scene)
 {
@@ -162,8 +160,6 @@ FakeMemory Game(std::string_view scene)
   m.Write32(MENU_DATA + 0x24, 0x7FFFFFFF);
   for (u32 i = 0; i < MB::FULL_SIZE; i += 4)
     m.Write32(MB::BASE + i, 0x3A200000 + i);
-  m.Fill(PPLUS_RSS, 0x320, 0x11);
-  m.Fill(PPLUS_STRIKES, 0x1E, 0x01);
   BuildHands(m);
   m.writes = 0;
   return m;
@@ -396,19 +392,6 @@ TEST(OrcaOnlineRules, BrawlsCasualRules)
   EXPECT_EQ(m.Read8(MENU_DATA), 0);
 }
 
-TEST(OrcaOnlineRules, RankedChoosesTheStageAndProjectPlusPlaysFourStocks)
-{
-  FakeMemory ranked = Locked(Mode::Ranked, Ruleset::Brawl);
-  ApplyLocks(ranked, NextFrame());
-  EXPECT_EQ(ranked.Read8(SET_RULE + 0x07), 0);
-  EXPECT_EQ(ranked.Read8(SET_RULE + 0x04), 3);
-  FakeMemory pplus = Locked(Mode::Casual, Ruleset::PPlus);
-  ApplyLocks(pplus, NextFrame());
-  EXPECT_EQ(pplus.Read8(SET_RULE + 0x04), 4);
-  EXPECT_EQ(pplus.Read8(SET_RULE + 0x07), 0);
-  EXPECT_EQ(pplus.Read32(MENU_DATA + 0x24), 0x7FFFFFFFu);
-}
-
 TEST(OrcaOnlineRules, IceClimbersTakeFinalDestinationOutOfTheRandomStages)
 {
   FakeMemory m = Locked(Mode::Casual, Ruleset::Brawl);
@@ -432,55 +415,9 @@ TEST(OrcaOnlineRules, IceClimbersTakeFinalDestinationOutOfTheRandomStages)
   EXPECT_EQ(m.Read32(MENU_DATA + 0x24), BRAWL_LEGAL_BRAWL_PAGE & ~BRAWL_FINAL_DESTINATION_BIT);
 }
 
-TEST(OrcaOnlineRules, ProjectPlusTakesThe2024ProposedListOnTheCharacterSelect)
-{
-  FakeMemory m = Locked(Mode::Casual, Ruleset::PPlus);
-  EXPECT_EQ(m.Read8(MB::SAVED_RSS), 0x11);
-  ApplyLocks(m, NextFrame());
-  EXPECT_EQ(m.Read32(PPLUS_RSS), 0x00000003u);
-  EXPECT_EQ(m.Read8(PPLUS_RSS + 0x3C), 9);
-  EXPECT_EQ(m.Read8(PPLUS_RSS + 0xA8), 0x11);
-  EXPECT_EQ(m.Read8(PPLUS_STRIKES), 0);
-  FakeMemory ranked = Locked(Mode::Ranked, Ruleset::PPlus);
-  ApplyLocks(ranked, NextFrame());
-  EXPECT_EQ(ranked.Read8(PPLUS_STRIKES), 0x01);
-  WriteHeader(m, Mode::None, Ruleset::PPlus);
-  EXPECT_EQ(m.Read8(PPLUS_RSS), 0x11);
-  EXPECT_EQ(m.Read8(PPLUS_RSS + 0x3C), 0x11);
-}
-
-TEST(OrcaOnlineRules, TheGateLocksTheMenusOnlyUnderAHeader)
-{
-  FakeMemory m = Game("scSelctCharacter");
-  for (const auto& mask : GateMasks(m))
-    EXPECT_TRUE(mask.Empty());
-  WriteHeader(m, Mode::Casual, Ruleset::Brawl);
-  for (const auto& mask : GateMasks(m))
-    EXPECT_EQ(mask.buttons, PAD_BUTTON_B);
-  SetScene(m, "scSelStage");
-  for (const auto& mask : GateMasks(m))
-    EXPECT_EQ(mask.buttons, PAD_BUTTON_B);
-  SetScene(m, "scMelee");
-  for (const auto& mask : GateMasks(m))
-    EXPECT_EQ(mask.buttons, PAD_BUTTON_START);
-  SetScene(m, "scVsResult");
-  for (const auto& mask : GateMasks(m))
-    EXPECT_TRUE(mask.Empty());
-  FakeMemory p = Locked(Mode::Ranked, Ruleset::PPlus);
-  for (const auto& mask : GateMasks(p))
-  {
-    EXPECT_EQ(mask.buttons, PAD_BUTTON_B | PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT |
-                                PAD_BUTTON_RIGHT);
-    EXPECT_FALSE(mask.main_stick);
-  }
-  SetScene(p, "scSelStage");
-  for (const auto& mask : GateMasks(p))
-    EXPECT_EQ(mask.buttons, PAD_BUTTON_B | PAD_TRIGGER_L | PAD_TRIGGER_R | PAD_TRIGGER_Z);
-}
-
 TEST(OrcaOnlineRules, RankedResultsNeverTakeB)
 {
-  for (Ruleset ruleset : {Ruleset::Brawl, Ruleset::PPlus})
+  for (Ruleset ruleset : {Ruleset::Brawl})
   {
     FakeMemory ranked = Locked(Mode::Ranked, ruleset, "scVsResult");
     for (const auto& mask : GateMasks(ranked))
@@ -518,7 +455,7 @@ TEST(OrcaOnlineRules, TheResultsScreenNeverTakesZ)
   }
   for (Mode mode : {Mode::Casual, Mode::Ranked})
   {
-    for (Ruleset ruleset : {Ruleset::Brawl, Ruleset::PPlus})
+    for (Ruleset ruleset : {Ruleset::Brawl})
     {
       FakeMemory locked = Locked(mode, ruleset, "scVsResult");
       for (const auto& mask : SessionMasks(locked))
@@ -532,144 +469,6 @@ TEST(OrcaOnlineRules, TheResultsScreenNeverTakesZ)
   FakeMemory empty;
   for (const auto& mask : SessionMasks(empty))
     EXPECT_TRUE(mask.Empty());
-}
-
-TEST(OrcaOnlineRules, TheCharacterSelectPassesAOnlyInTheGrid)
-{
-  constexpr u16 B = PAD_BUTTON_B, A = PAD_BUTTON_A;
-  FakeMemory m = Game("scSelctCharacter");
-  for (int port = 0; port < 4; ++port)
-    SetHand(m, port, CSS_HAND_BUTTON, -19.8f, CSS_BUTTON_PLAYER_TYPE, -22.5f + 15.0f * port);
-  for (const auto& mask : GateMasks(m))
-    EXPECT_TRUE(mask.Empty());
-  WriteHeader(m, Mode::Ranked, Ruleset::Brawl);
-  for (const auto& mask : GateMasks(m))
-    EXPECT_EQ(mask.buttons, B | A);
-  const struct
-  {
-    u32 target, button;
-  } blocked[] = {
-      {CSS_HAND_NOTHING, 0}, {CSS_HAND_BUTTON, 0x1C},
-      {CSS_HAND_BUTTON, 0x1B},
-      {CSS_HAND_BUTTON, 0x03},
-      {CSS_HAND_BUTTON, 0x05}, {CSS_HAND_BUTTON, 0x06}, {CSS_HAND_BUTTON, 0x07},
-      {CSS_HAND_EXIT, 0x02}, {CSS_HAND_EXIT, 0x04},
-      {5, 0x08},
-  };
-  for (const auto& b : blocked)
-  {
-    SetHand(m, 0, b.target, 5.0f, b.button);
-    EXPECT_EQ(GateMasks(m)[0].buttons, B | A) << b.target << " " << b.button;
-  }
-  for (const u32 target : {CSS_HAND_GRID, CSS_HAND_OWN_TOKEN, CSS_HAND_TAKING,
-                           CSS_HAND_GRID_HOLDING, CSS_HAND_PLACING})
-  {
-    SetHand(m, 0, target, 5.0f, target == CSS_HAND_OWN_TOKEN ? 1 : 0);
-    EXPECT_EQ(GateMasks(m)[0].buttons, B) << target;
-    EXPECT_EQ(GateMasks(m)[1].buttons, B | A);
-  }
-  SetHand(m, 0, CSS_HAND_GRID_HOLDING, 14.9f);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B);
-  SetHand(m, 0, CSS_HAND_GRID_HOLDING, CSS_A_TOP);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B | A);
-  SetHand(m, 0, CSS_HAND_GRID, 15.9f);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B | A);
-  SetHand(m, 0, CSS_HAND_GRID, -2.9f);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B);
-  SetHand(m, 0, CSS_HAND_GRID_HOLDING, -3.4f);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B);
-  SetHand(m, 0, CSS_HAND_GRID_HOLDING, -4.07f);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B);
-  SetHand(m, 0, CSS_HAND_GRID, -4.3f);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B | A);
-  SetHand(m, 0, CSS_HAND_GRID, CSS_A_BOTTOM_BRAWL);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B | A);
-  SetHand(m, 0, CSS_HAND_GRID, std::nanf(""));
-  EXPECT_EQ(GateMasks(m)[0].buttons, B | A);
-  SetHand(m, 0, CSS_HAND_GRID, 5.0f);
-  m.Write32(CSS_TASK + 0x44, 0);
-  EXPECT_FALSE(ReadCssHand(m, 0).valid);
-  EXPECT_EQ(GateMasks(m)[0].buttons, B | A);
-  SetScene(m, "scSelStage");
-  for (const auto& mask : GateMasks(m))
-    EXPECT_EQ(mask.buttons, B);
-  FakeMemory p = Locked(Mode::Casual, Ruleset::PPlus);
-  SetHand(p, 1, CSS_HAND_BUTTON, -19.8f, CSS_BUTTON_PLAYER_TYPE);
-  constexpr u16 DPAD = PAD_BUTTON_UP | PAD_BUTTON_DOWN | PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT;
-  EXPECT_EQ(GateMasks(p)[0].buttons, B | DPAD);
-  EXPECT_EQ(GateMasks(p)[1].buttons, B | DPAD | A);
-  SetHand(p, 0, CSS_HAND_GRID_HOLDING, 0.5f);
-  EXPECT_EQ(GateMasks(p)[0].buttons, B | DPAD);
-  SetHand(p, 0, CSS_HAND_GRID, -2.9f);
-  EXPECT_EQ(GateMasks(p)[0].buttons, B | DPAD);
-  SetHand(p, 0, CSS_HAND_GRID, -3.4f);
-  EXPECT_EQ(GateMasks(p)[0].buttons, B | DPAD | A);
-}
-
-TEST(OrcaOnlineRules, AOnBackBacksOutOfTheQueuesOwnCharacterSelectOnly)
-{
-  constexpr u16 A = PAD_BUTTON_A;
-  FakeMemory m = Game("scSelctCharacter");
-  m.Write16(Queue::RAW, 0);
-  m.Write16(Queue::RAW + 2, 0);
-  for (int port = 0; port < 4; ++port)
-    SetHand(m, port, CSS_HAND_EXIT, 19.5f, CSS_BUTTON_BACK, -28.0f);
-  for (const auto& mask : GateMasks(m))
-    EXPECT_TRUE(mask.Empty());
-  WriteHeader(m, Mode::Casual, Ruleset::Brawl, 0, 0, MB::FLAG_SOLO | MB::FLAG_QUEUE2);
-  Rollback::InputGate::Masks masks = GateMasks(m);
-  EXPECT_FALSE(masks[0].buttons & A);
-  EXPECT_TRUE(masks[0].a_centres_stick);
-  for (int port = 1; port < 4; ++port)
-  {
-    EXPECT_TRUE(masks[port].buttons & A) << port;
-    EXPECT_FALSE(masks[port].a_centres_stick) << port;
-  }
-  m.Write16(Queue::RAW, A);
-  EXPECT_TRUE(GateMasks(m)[0].buttons & A);
-  EXPECT_FALSE(GateMasks(m)[0].a_centres_stick);
-  m.Write16(Queue::RAW, PAD_BUTTON_B);
-  EXPECT_FALSE(GateMasks(m)[0].buttons & A);
-  m.Write16(Queue::RAW, 0);
-  WriteHeader(m, Mode::Ranked, Ruleset::Brawl, 0, 0, MB::FLAG_SOLO | MB::FLAG_QUEUE2);
-  EXPECT_FALSE(GateMasks(m)[0].buttons & A);
-  FakeMemory p = Game("scSelctCharacter");
-  p.Write16(Queue::RAW, 0);
-  p.Write16(Queue::RAW + 2, 0);
-  SetHand(p, 0, CSS_HAND_EXIT, 19.5f, CSS_BUTTON_BACK, -28.0f);
-  WriteHeader(p, Mode::Casual, Ruleset::PPlus, 0, 0, MB::FLAG_SOLO | MB::FLAG_QUEUE2);
-  EXPECT_FALSE(GateMasks(p)[0].buttons & A);
-  EXPECT_TRUE(GateMasks(p)[0].a_centres_stick);
-  WriteHeader(m, Mode::Casual, Ruleset::Brawl, 0, 0, MB::FLAG_SOLO | MB::FLAG_QUEUE2);
-  SetHand(m, 0, CSS_HAND_EXIT, 19.5f, 0x04, 20.0f);
-  EXPECT_TRUE(GateMasks(m)[0].buttons & A);
-  SetHand(m, 0, CSS_HAND_BUTTON, 19.5f, 0x03, -14.0f);
-  EXPECT_TRUE(GateMasks(m)[0].buttons & A);
-  SetHand(m, 0, CSS_HAND_NOTHING, 19.5f, 0, -22.0f);
-  EXPECT_TRUE(GateMasks(m)[0].buttons & A);
-  SetHand(m, 0, CSS_HAND_EXIT, 19.5f, CSS_BUTTON_BACK, -28.0f);
-  for (const Mode mode : {Mode::Casual, Mode::Ranked})
-  {
-    for (const u8 flags : {u8{0}, u8{MB::FLAG_QUEUE2}})
-    {
-      WriteHeader(m, mode, Ruleset::Brawl, 0, 0, flags);
-      EXPECT_TRUE(GateMasks(m)[0].buttons & A) << static_cast<int>(mode) << " " << int{flags};
-      EXPECT_FALSE(GateMasks(m)[0].a_centres_stick);
-    }
-  }
-  CssHand back;
-  back.valid = true;
-  back.target = CSS_HAND_EXIT;
-  back.button = CSS_BUTTON_BACK;
-  EXPECT_TRUE(CssBackTakesA(back, false));
-  EXPECT_FALSE(CssBackTakesA(back, true));
-  back.button = 0x04;
-  EXPECT_FALSE(CssBackTakesA(back, false));
-  back.button = CSS_BUTTON_BACK;
-  back.valid = false;
-  EXPECT_FALSE(CssBackTakesA(back, false));
-  EXPECT_TRUE(CssHandOnBack(CSS_HAND_EXIT, CSS_BUTTON_BACK));
-  EXPECT_FALSE(CssHandOnBack(CSS_HAND_BUTTON, CSS_BUTTON_BACK));
 }
 
 TEST(OrcaOnlineRules, TheQueuesOwnSelectLetsThePlayerPickTheirTagWhileNotSearching)
@@ -960,23 +759,23 @@ TEST(OrcaOnlineRules, TheQueuesFlagsAreTheHeaders)
 
 TEST(OrcaOnlineRules, TheRoomsHeaderComesFromItsCode)
 {
-  const Header room = HeaderFor(Mode::Casual, Ruleset::PPlus, "rfkyxp4s", MB::FLAG_QUEUE2);
+  const Header room = HeaderFor(Mode::Casual, Ruleset::Brawl, "rfkyxp4s", MB::FLAG_QUEUE2);
   EXPECT_TRUE(room.Locked());
   EXPECT_FALSE(room.Solo());
   EXPECT_TRUE(room.Queue2());
   EXPECT_EQ(room.coin, MB::CoinFromCode("rfkyxp4s"));
   EXPECT_EQ(room.room, MB::RoomHash("rfkyxp4s"));
-  const Header own = HeaderFor(Mode::Casual, Ruleset::PPlus, "rfkyxp4s",
+  const Header own = HeaderFor(Mode::Casual, Ruleset::Brawl, "rfkyxp4s",
                                MB::FLAG_SOLO | MB::FLAG_QUEUE2);
   EXPECT_TRUE(own.Solo());
   EXPECT_EQ(own.coin, 0);
   EXPECT_EQ(own.room, 0u);
-  EXPECT_FALSE(HeaderFor(Mode::None, Ruleset::PPlus, "rfkyxp4s", MB::FLAG_QUEUE2).present);
+  EXPECT_FALSE(HeaderFor(Mode::None, Ruleset::Brawl, "rfkyxp4s", MB::FLAG_QUEUE2).present);
   EXPECT_FALSE(HeaderFor(Mode::Casual, Ruleset::None, "rfkyxp4s", 0).present);
   for (const Header& h : {room, own})
   {
     FakeMemory m = Game("scSelctCharacter");
-    EXPECT_GT(WriteHeader(m, h.mode, Ruleset::PPlus, h.coin, h.room, h.flags), 0);
+    EXPECT_GT(WriteHeader(m, h.mode, Ruleset::Brawl, h.coin, h.room, h.flags), 0);
     EXPECT_EQ(ReadHeader(m), h);
     EXPECT_TRUE(HeaderIs(ReadHeader(m), h));
   }
@@ -1000,7 +799,7 @@ TEST(OrcaOnlineRules, AJoinerRefusesAHeaderThatIsNotItsRooms)
   h = ReadHeader(m);
   EXPECT_TRUE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, code, MB::FLAG_QUEUE2));
   EXPECT_FALSE(HeaderFitsRoom(h, Mode::Ranked, Ruleset::Brawl, code, MB::FLAG_QUEUE2));
-  EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::PPlus, code, MB::FLAG_QUEUE2));
+  EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, code, MB::FLAG_QUEUE2));
   EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, "zzzzzzzz", MB::FLAG_QUEUE2));
   EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, code, 0));
   WriteHeader(m, room.mode, Ruleset::Brawl, room.coin, room.room, 0);
@@ -1099,203 +898,6 @@ constexpr u32 P1_SHIELD = 0x804E0F08;
 constexpr u32 P2_ALC = 0x804E1534;
 constexpr u32 HITSTUN = 0x804E1E28;
 constexpr u32 DEBUG_MODE = 0x804E0D3C;
-
-void LoadCodeMenu(FakeMemory& m, u32 activation = 0)
-{
-  m.Fill(CODE_MENU, CODE_MENU_END - CODE_MENU);
-  m.Write32(CODE_MENU, CODE_MENU_ROOT);
-  m.Write32(CODE_MENU + 4, CODE_MENU_ROOT);
-  m.Write16(0x804E0C30, 0x0058);
-  m.Write32(0x804E0C48, 0x804E0C30);
-  m.Write16(0x804E23B4, 0x0030);
-  m.Write32(0x804E23CC, 0x804E0F00);
-  for (const CodeMenuWord& word : CodeMenuDefaults())
-    m.Write32(word.address, word.value);
-  m.Write32(CODE_MENU_ACTIVATION, activation);
-  for (int port = 0; port < 4; ++port)
-    m.Write32(CODE_MENU_CHARACTERS[port], 0x0C);
-  m.Fill(CODE_MENU_GAME_PAUSE, 4);
-  m.writes = 0;
-}
-
-void Cheat(FakeMemory& m)
-{
-  m.Write32(FLIGHT, 1);
-  m.Write32(P1_SHIELD, 1);
-  m.Write32(P2_ALC, 1);
-  m.Write32(HITSTUN, 0x3F800000);
-  m.Write32(DEBUG_MODE, 1);
-  m.Write32(CODE_MENU_ACTIVATION, 0);
-}
-
-FakeMemory PPlusWithCodeMenu(Mode mode, std::string_view scene, u8 flags = 0)
-{
-  FakeMemory m = Game(scene);
-  LoadCodeMenu(m);
-  WriteHeader(m, mode, Ruleset::PPlus, 0, 0, flags);
-  m.writes = 0;
-  return m;
-}
-
-std::map<u32, u8> CodeMenuBytes(const FakeMemory& m)
-{
-  std::map<u32, u8> out;
-  for (u32 a = CODE_MENU; a < CODE_MENU_END; ++a)
-    out[a] = m.Read8(a);
-  return out;
-}
-}
-
-TEST(OrcaOnlineRules, TheCodeMenuDefaultsAreTheFilesWords)
-{
-  const auto defaults = CodeMenuDefaults();
-  EXPECT_EQ(defaults.size(), 73u);
-  std::map<u32, u32> seen;
-  for (const CodeMenuWord& word : defaults)
-  {
-    EXPECT_GE(word.address, CODE_MENU_ROOT);
-    EXPECT_LT(word.address + 3, CODE_MENU_END);
-    EXPECT_EQ(word.address % 4, 0u);
-    EXPECT_TRUE(seen.emplace(word.address, word.value).second) << std::hex << word.address;
-    for (u32 character : CODE_MENU_CHARACTERS)
-      EXPECT_NE(word.address, character);
-  }
-  EXPECT_EQ(seen[CODE_MENU_ACTIVATION], CODE_MENU_OFF);
-  EXPECT_EQ(seen[FLIGHT], 0u);
-  EXPECT_EQ(seen[0x804E0ECC], 1u);
-}
-
-TEST(OrcaOnlineRules, TheCodeMenuIsOffAndAtItsDefaultsUnderAProjectPlusHeader)
-{
-  for (const u8 flags : {u8{0}, u8{MB::FLAG_QUEUE2}, u8(MB::FLAG_SOLO | MB::FLAG_QUEUE2)})
-  {
-    for (Mode mode : {Mode::Casual, Mode::Ranked})
-    {
-      for (const char* scene : {"scSelctCharacter", "scSelStage", "scMemoryChange", "scMelee",
-                                "scVsResult"})
-      {
-        FakeMemory m = PPlusWithCodeMenu(mode, scene, flags);
-        Cheat(m);
-        m.Write32(CODE_MENU_CHARACTERS[1], 0x2C);
-        EXPECT_GT(ApplyLocks(m, NextFrame()), 0) << scene;
-        EXPECT_EQ(m.Read32(CODE_MENU_ACTIVATION), CODE_MENU_OFF) << scene;
-        EXPECT_EQ(m.Read32(FLIGHT), 0u);
-        EXPECT_EQ(m.Read32(P1_SHIELD), 0u);
-        EXPECT_EQ(m.Read32(P2_ALC), 0u);
-        EXPECT_EQ(m.Read32(DEBUG_MODE), 0u);
-        EXPECT_EQ(m.Read32(HITSTUN), 0x3ECCCCCDu);
-        for (const CodeMenuWord& word : CodeMenuDefaults())
-          EXPECT_EQ(m.Read32(word.address), word.value) << std::hex << word.address;
-        EXPECT_EQ(m.Read32(CODE_MENU_CHARACTERS[0]), 0x0Cu);
-        EXPECT_EQ(m.Read32(CODE_MENU_CHARACTERS[1]), 0x2Cu);
-        m.writes = 0;
-        EXPECT_EQ(ApplyLocks(m, NextFrame()), 0) << scene;
-        EXPECT_EQ(m.writes, 0);
-      }
-    }
-  }
-}
-
-TEST(OrcaOnlineRules, AnOpenCodeMenuClosesAndTheGameRunsAgain)
-{
-  FakeMemory m = PPlusWithCodeMenu(Mode::Ranked, "scMelee");
-  m.Write32(CODE_MENU_STATE, CODE_MENU_OPEN);
-  m.Write32(CODE_MENU_SAVED_PAUSE, 0);
-  m.Write32(CODE_MENU_GAME_PAUSE, 1);
-  m.track_writes = true;
-  ApplyLocks(m, NextFrame());
-  m.track_writes = false;
-  const auto regions = BrawlGame::Regions();
-  ASSERT_FALSE(m.recorded.empty());
-  for (const u32 address : m.recorded)
-    EXPECT_TRUE(std::any_of(regions.begin(), regions.end(),
-                           [&](const auto& region) { return region.Contains(address, 1); }))
-        << std::hex << address;
-
-  EXPECT_EQ(m.Read32(CODE_MENU_STATE), 0u);
-  EXPECT_EQ(m.Read32(CODE_MENU_GAME_PAUSE), 0u);
-  m.writes = 0;
-  EXPECT_EQ(ApplyLocks(m, NextFrame()), 0);
-  for (u32 state : {1u, 2u, 3u})
-  {
-    m.Write32(CODE_MENU_STATE, state);
-    m.Write32(CODE_MENU_GAME_PAUSE, 1);
-    ApplyLocks(m, NextFrame());
-    EXPECT_EQ(m.Read32(CODE_MENU_STATE), 0u) << state;
-    EXPECT_EQ(m.Read32(CODE_MENU_GAME_PAUSE), 1u) << state;
-  }
-}
-
-TEST(OrcaOnlineRules, TheCodeMenuIsLeftAloneWithoutItsHeaderOrItsLayout)
-{
-  {
-    FakeMemory m = Game("scMelee");
-    LoadCodeMenu(m);
-    Cheat(m);
-    const auto before = CodeMenuBytes(m);
-    EXPECT_EQ(ApplyLocks(m, NextFrame()), 0);
-    EXPECT_EQ(CodeMenuBytes(m), before);
-  }
-  {
-    FakeMemory m = Game("scMelee");
-    LoadCodeMenu(m);
-    WriteHeader(m, Mode::Ranked, Ruleset::Brawl);
-    Cheat(m);
-    const auto before = CodeMenuBytes(m);
-    ApplyLocks(m, NextFrame());
-    EXPECT_EQ(CodeMenuBytes(m), before);
-  }
-  const struct
-  {
-    u32 address;
-    u32 value;
-  } breaks[] = {
-      {CODE_MENU, 0x804E0000},     {CODE_MENU, CODE_MENU_END}, {CODE_MENU + 4, 0x804E0800},
-      {0x804E0C30, 0x00540000},   {0x804E0C48, 0x804E0C34},   {0x804E23B4, 0x00340000},
-      {0x804E23CC, 0x804E0F40},
-  };
-  for (const auto& broken : breaks)
-  {
-    FakeMemory m = PPlusWithCodeMenu(Mode::Ranked, "scMelee");
-    m.Write32(broken.address, broken.value);
-    EXPECT_FALSE(CodeMenuPresent(m)) << std::hex << broken.address;
-    Cheat(m);
-    m.Write32(CODE_MENU_STATE, CODE_MENU_OPEN);
-    const auto before = CodeMenuBytes(m);
-    ApplyLocks(m, NextFrame());
-    EXPECT_EQ(CodeMenuBytes(m), before) << std::hex << broken.address;
-  }
-  FakeMemory empty = Locked(Mode::Ranked, Ruleset::PPlus, "scMelee");
-  EXPECT_FALSE(CodeMenuPresent(empty));
-}
-
-TEST(OrcaOnlineRules, ClearingGivesBackTheCodeMenusActivation)
-{
-  FakeMemory m = Game("scSelctCharacter");
-  LoadCodeMenu(m, 1);
-  m.Write32(FLIGHT, 1);
-  WriteHeader(m, Mode::Ranked, Ruleset::PPlus, 0, 0, MB::FLAG_SOLO | MB::FLAG_QUEUE2);
-  EXPECT_EQ(m.Read8(MB::SAVED_CODE_MENU), 1);
-  EXPECT_EQ(m.Read8(MB::SAVED_FLAGS) & 4, 4);
-  ApplyLocks(m, NextFrame());
-  EXPECT_EQ(m.Read32(CODE_MENU_ACTIVATION), CODE_MENU_OFF);
-  WriteHeader(m, Mode::Ranked, Ruleset::PPlus, 1, 0x1234, MB::FLAG_QUEUE2);
-  ApplyLocks(m, NextFrame());
-  EXPECT_EQ(m.Read8(MB::SAVED_CODE_MENU), 1);
-  EXPECT_GT(WriteHeader(m, Mode::None, Ruleset::PPlus), 0);
-  EXPECT_EQ(m.Read32(CODE_MENU_ACTIVATION), 1u);
-  EXPECT_EQ(m.Read32(FLIGHT), 0u);
-  FakeMemory late = Game("scSelctCharacter");
-  WriteHeader(late, Mode::Casual, Ruleset::PPlus);
-  EXPECT_EQ(late.Read8(MB::SAVED_FLAGS) & 4, 0);
-  LoadCodeMenu(late, 0);
-  ApplyLocks(late, NextFrame());
-  WriteHeader(late, Mode::None, Ruleset::PPlus);
-  EXPECT_EQ(late.Read32(CODE_MENU_ACTIVATION), CODE_MENU_OFF);
-  FakeMemory brawl = Game("scSelctCharacter");
-  LoadCodeMenu(brawl, 0);
-  WriteHeader(brawl, Mode::Casual, Ruleset::Brawl);
-  EXPECT_EQ(brawl.Read8(MB::SAVED_FLAGS) & 4, 0);
 }
 
 namespace
@@ -1319,87 +921,6 @@ void BuildRecord(FakeMemory& m)
     m.Write8(RecordSlot(port), 0x28);
   }
 }
-}
-
-TEST(OrcaOnlineRules, ProjectPlusBannedFightersPlayAsTheirBaseFighters)
-{
-  for (Mode mode : {Mode::Casual, Mode::Ranked})
-  {
-    for (const char* scene : {"scSelctCharacter", "scSelStage", "scMemoryChange"})
-    {
-      FakeMemory m = Locked(mode, Ruleset::PPlus, scene);
-      BuildRecord(m);
-      SetPick(m, 0, HUMAN, CHARACTER_GIGA_BOWSER);
-      SetPick(m, 1, HUMAN, CHARACTER_WARIO_MAN);
-      SetPick(m, 2, NOBODY, 0x11);
-      m.Write8(RecordCharacter(0), CHARACTER_GIGA_BOWSER);
-      m.Write8(RecordCharacter(1), CHARACTER_WARIO_MAN);
-      m.Write8(RecordCharacter(2), 0x11);
-      m.Write8(RecordSlot(0), 0x38);
-      m.Write8(RecordSlot(1), 0x36);
-      m.Write8(RecordSlot(2), 0x37);
-      ApplyLocks(m, NextFrame());
-      EXPECT_EQ(ReadPicks(m)[0].character, CHARACTER_BOWSER) << scene;
-      EXPECT_EQ(ReadPicks(m)[1].character, CHARACTER_WARIO) << scene;
-      EXPECT_EQ(m.Read8(MELEE + 0x98 + 2 * 0x5C), 0x11);
-      EXPECT_EQ(m.Read8(RecordCharacter(0)), CHARACTER_BOWSER) << scene;
-      EXPECT_EQ(m.Read8(RecordCharacter(1)), CHARACTER_WARIO) << scene;
-      EXPECT_EQ(m.Read8(RecordCharacter(2)), 0x11);
-      EXPECT_EQ(m.Read8(RecordSlot(0)), 0x0C) << scene;
-      EXPECT_EQ(m.Read8(RecordSlot(1)), 0x15) << scene;
-      EXPECT_EQ(m.Read8(RecordSlot(2)), 0x37);
-      m.writes = 0;
-      EXPECT_EQ(ApplyLocks(m, NextFrame()), 0);
-    }
-  }
-  FakeMemory fight = Locked(Mode::Ranked, Ruleset::PPlus, "scMelee");
-  BuildRecord(fight);
-  SetPick(fight, 0, HUMAN, CHARACTER_GIGA_BOWSER);
-  fight.Write8(RecordSlot(0), 0x38);
-  ApplyLocks(fight, NextFrame());
-  EXPECT_EQ(ReadPicks(fight)[0].character, CHARACTER_GIGA_BOWSER);
-  EXPECT_EQ(fight.Read8(RecordSlot(0)), 0x38);
-  FakeMemory brawl = Locked(Mode::Ranked, Ruleset::Brawl);
-  SetPick(brawl, 0, HUMAN, CHARACTER_GIGA_BOWSER);
-  ApplyLocks(brawl, NextFrame());
-  EXPECT_EQ(ReadPicks(brawl)[0].character, CHARACTER_GIGA_BOWSER);
-  FakeMemory friends = Game("scSelctCharacter");
-  SetPick(friends, 0, HUMAN, CHARACTER_WARIO_MAN);
-  ApplyLocks(friends, NextFrame());
-  EXPECT_EQ(ReadPicks(friends)[0].character, CHARACTER_WARIO_MAN);
-}
-
-TEST(OrcaOnlineRules, ProjectPlusNeverSeesTheCodeMenusChord)
-{
-  for (const char* scene : {"scSelctCharacter", "scSelStage", "scMemoryChange", "scMelee",
-                            "scVsResult", "muMenuMain"})
-  {
-    FakeMemory p = Locked(Mode::Ranked, Ruleset::PPlus, scene);
-    for (const auto& mask : GateMasks(p))
-      EXPECT_EQ(mask.drop_with_lr, PAD_BUTTON_DOWN) << scene;
-    FakeMemory b = Locked(Mode::Ranked, Ruleset::Brawl, scene);
-    for (const auto& mask : GateMasks(b))
-      EXPECT_EQ(mask.drop_with_lr, 0) << scene;
-    FakeMemory friends = Game(scene);
-    for (const auto& mask : GateMasks(friends))
-      EXPECT_TRUE(mask.Empty()) << scene;
-  }
-  FakeMemory fight = Locked(Mode::Casual, Ruleset::PPlus, "scMelee");
-  for (const auto& mask : GateMasks(fight))
-    EXPECT_EQ(mask.buttons, PAD_BUTTON_START);
-}
-
-TEST(OrcaOnlineRules, TheCodeMenuLockIsAPureFunctionOfMemory)
-{
-  FakeMemory a = PPlusWithCodeMenu(Mode::Ranked, "scSelStage");
-  Cheat(a);
-  a.Write32(CODE_MENU_STATE, CODE_MENU_OPEN);
-  a.Write32(CODE_MENU_SAVED_PAUSE, 0);
-  a.Write32(CODE_MENU_GAME_PAUSE, 1);
-  SetPick(a, 0, HUMAN, CHARACTER_WARIO_MAN);
-  FakeMemory b = a;
-  EXPECT_EQ(ApplyLocks(a, 700), ApplyLocks(b, 700));
-  EXPECT_EQ(a.bytes, b.bytes);
 }
 
 TEST(OrcaOnlineRules, RankedBrawlKeepsFinalDestinationAndAddsFrigate)

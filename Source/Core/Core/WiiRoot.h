@@ -29,6 +29,8 @@ void ShutdownWiiRoot();
 bool WiiRootIsInitialized();
 bool WiiRootIsTemporary();
 
+void SeedStandardSave();
+
 void BackupWiiSettings();
 void RestoreWiiSettings(RestoreReason reason);
 

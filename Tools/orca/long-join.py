@@ -3,14 +3,13 @@
 # (ORCA.md "Fresh starts"), over a local rooms stack, headless and muted. Run it through
 # run-lock.py.
 #
-#   Tools/orca/long-join.py <dolphin-emu-nogui> <Brawl disc> --pplus-dol <launcher.dol>
-#       --site http://127.0.0.1:<port> --out <dir> --plan bf:fight:2,bf:menu:10,pp:fight:25,...
-#       [--pp-offset 180] [--host-env K=V,K=V] [--max-plug 10]
+#   Tools/orca/long-join.py <dolphin-emu-nogui> <Brawl disc>
+#       --site http://127.0.0.1:<port> --out <dir> --plan bf:fight:2,bf:menu:10,...
+#       [--host-env K=V,K=V] [--max-plug 10]
 #
 # Every plan entry (game:mode:minutes) is its own host Orca in its own friends room (dev game),
 # throttled like any online session. "fight": Group > Brawl against one CPU forever (port 1
-# fuzzed); "menu": to character select, then idle. Brawl hosts start at t=0, Project+ hosts at
-# --pp-offset seconds. When a host reaches its age, a new friend Orca that already sits on its own
+# fuzzed); "menu": to character select, then idle. Hosts start at t=0. When a host reaches its age, a new friend Orca that already sits on its own
 # character select sends "join <host's room>" (an in-play join, as a matched queue joiner's). Joins
 # run one at a time, so no two rebuilds share the machine. Each join's replay frame, rebuild and
 # plug-in times, or its error, go to <out>/results.jsonl.
@@ -41,11 +40,9 @@ import time
 ap = argparse.ArgumentParser()
 ap.add_argument("bin")
 ap.add_argument("disc")
-ap.add_argument("--pplus-dol", required=True)
 ap.add_argument("--site", default="http://127.0.0.1:8796")
 ap.add_argument("--out", required=True)
 ap.add_argument("--plan", required=True)
-ap.add_argument("--pp-offset", type=float, default=180)
 ap.add_argument("--join-timeout", type=float, default=420)
 ap.add_argument("--host-env", default="")
 ap.add_argument("--max-plug", type=float, default=10)
@@ -65,11 +62,10 @@ def log(text):
     LOG.write(line + "\n")
 
 
-# Each game's origin (ORCA.md "Fresh starts"): Brawl Rev 2's built main menu, Project+'s.
-ORIGIN = {"bf": 1524, "pp": 230}
+# Each game's origin (ORCA.md "Fresh starts"): Brawl Rev 2's built main menu.
+ORIGIN = {"bf": 1524}
 INPUTS = {
     ("bf", "fight"): "bf-cpu-loop.txt", ("bf", "menu"): "bf-menu-idle.txt",
-    ("pp", "fight"): "pplus-cpu-loop.txt", ("pp", "menu"): "pplus-menu-idle.txt",
 }
 
 
@@ -90,17 +86,12 @@ class Orca:
             "ORCA_SITE": A.site, "ORCA_NAME": name, "ORCA_INPUT": os.path.join(HERE, inp),
             "ORCA_SCENES": "1",
         }
-        if game == "pp":
-            env["ORCA_PROFILE"] = "PPLUS32"
         env.update(extra_env)
         args = [A.bin, "-p", "headless", "-u", user, "-v", "Null",
                 "-C", "Dolphin.DSP.Backend=No Audio Output",
                 "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Logs.NETPLAY=True",
                 "-C", "Logger.Logs.CORE=True", "-C", "Logger.Options.Verbosity=2"]
-        if game == "pp":
-            args += ["-C", f"Dolphin.Core.DefaultISO={A.disc}", "-e", A.pplus_dol]
-        else:
-            args += ["-e", A.disc]
+        args += ["-e", A.disc]
         self.err = open(self.logpath, "w")
         self.proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.err, text=True, bufsize=1)
@@ -181,15 +172,13 @@ failures = []
 plan = []
 for i, item in enumerate(A.plan.split(",")):
     game, mode, minutes = item.split(":")
-    start = 0 if game == "bf" else A.pp_offset
-    if A.fast_age:
-        start = 0
+    start = 0
     plan.append({"i": i, "game": game, "mode": mode, "minutes": float(minutes),
                  "host_start": start, "target": start + float(minutes) * 60,
                  "until": ORIGIN[game] + int(float(minutes) * 3600)})
 orcas = []
 try:
-    log(f"plan {A.plan}, pp offset {A.pp_offset} s, out {A.out}")
+    log(f"plan {A.plan}, out {A.out}")
     host_error = []
 
     def start_hosts():

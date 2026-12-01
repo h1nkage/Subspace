@@ -212,7 +212,7 @@ TEST(OrcaJitWarm, PacedTargetMeetsEveryDeadline)
 TEST(OrcaJitWarm, ShippedSeedListsRead)
 {
   const auto dir = std::filesystem::path(__FILE__).parent_path() / "../../../../Data/Sys/Subspace";
-  for (const char* name : {"RSBE01.jitwarm", "PPLUS32.jitwarm"})
+  for (const char* name : {"RSBE01.jitwarm"})
   {
     std::string bytes;
     ASSERT_TRUE(File::ReadFileToString((dir / name).string(), bytes)) << name;

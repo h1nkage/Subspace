@@ -233,12 +233,10 @@ SI_LINES = [
 ]
 # The profile's game id ProfileFromManifest gives a builtin (BrawlGame.h's games); any other pack's is
 # its disc id. Checked against Mod.cpp's switch (builtin_game_ids), case labels by their enum names.
-BUILTIN_GAME_IDS = {"brawl-rev2": "RSBE01", "brawl-rev2-pplus": "PPLUS32", "brawl-rev2-results": "RSBE01"}
-BUILTIN_ENUMS = {"brawl-rev2": "BrawlRev2", "brawl-rev2-pplus": "BrawlRev2PPlus",
-                 "brawl-rev2-results": "BrawlRev2Results"}
+BUILTIN_GAME_IDS = {"brawl-rev2": "RSBE01", "brawl-rev2-results": "RSBE01"}
+BUILTIN_ENUMS = {"brawl-rev2": "BrawlRev2", "brawl-rev2-results": "BrawlRev2Results"}
 # Each builtin's game compat constant in BrawlGame.h (Manifest::compat: the key's ux=<engine>.<compat>).
-BUILTIN_COMPATS = {"brawl-rev2": "BRAWL_REV2_COMPAT", "brawl-rev2-pplus": "BRAWL_REV2_PPLUS_COMPAT",
-                   "brawl-rev2-results": "BRAWL_REV2_RESULTS_COMPAT"}
+BUILTIN_COMPATS = {"brawl-rev2": "BRAWL_REV2_COMPAT", "brawl-rev2-results": "BRAWL_REV2_RESULTS_COMPAT"}
 # Config::System (Common/Config/Enums.h) by the name mod.json's forced keys use (Config.cpp
 # system_to_name). Only Main is reachable through FORCED_ALLOWLIST today.
 SYSTEMS = {"Dolphin": 0}
@@ -371,7 +369,7 @@ def make_template(source, sys_dir, commit, version, covers):
     engine_ux = _int_constant(source, "Source/Core/Core/Orca/UX/UX.h", "kCompatVersion")
     brawl = "Source/Core/Core/Orca/Games/Brawl/BrawlGame.h"
     # No builtin: a flat pack runs GenericModule (UX.cpp), whose game compat is GENERIC_COMPAT (GenericModule.h):
-    # the engine logs ux=<engine>.<GENERIC_COMPAT> for it (a 0.3.47 P+Ex run logged ux=31.1).
+    # the engine logs ux=<engine>.<GENERIC_COMPAT> for it.
     games = {"": _int_constant(source, "Source/Core/Core/Orca/Games/Generic/GenericModule.h", "GENERIC_COMPAT")}
     for builtin, constant in BUILTIN_COMPATS.items():
         games[builtin] = _int_constant(source, brawl, constant)
@@ -425,7 +423,7 @@ def make_template(source, sys_dir, commit, version, covers):
             "ux": {"engine": engine_ux, "games": games},
             "systems": SYSTEMS,
             "forced": forced_allow,
-            # A launcher pack's third INI game is the running one, the disc (proved by a real P+ run).
+            # A launcher pack's third INI game is the running one, the disc.
             "launcherRunning": "disc",
             "sysIni": {"covers": covers, "files": files},
         },
@@ -753,10 +751,8 @@ def _case(name, template, mod, tree, sd, t):
 def make_vectors(template_name, t, real, xxhsum):
     """Every derive case is built from the real packs' mod.json by one change each."""
     bf = next(r for r in real if "launcher" not in r["mod"])
-    pp = next(r for r in real if "launcher" in r["mod"])
-    # A second template: Project+'s own compat bumped to 3 (ux=29.3) and a revision INI shipped.
+    # A second template: a revision INI shipped.
     bumped = json.loads(json.dumps(t))
-    bumped["fill"]["ux"]["games"]["brawl-rev2-pplus"] = 3
     bumped["fill"]["sysIni"]["files"]["RSBE01r2.ini"] = "0123456789abcdef"
     bumped["orca"]["version"] = t["orca"]["version"] + "-vector"
     templates = {template_name: t, "bumped": bumped}
@@ -774,22 +770,12 @@ def make_vectors(template_name, t, real, xxhsum):
     sd2 = hashlib.sha256(b"compat-key vector sd").hexdigest()
     cases = [
         _case("bf-pack", template_name, bf["mod"], bf["tree"], bf["sd"], t),
-        _case("pp-pack", template_name, pp["mod"], pp["tree"], pp["sd"], t),
         _case("no builtin (disc RSBE01 rev 2)", template_name, edit(bf, builtin=None), tree2, None, t),
         _case("forced clock", template_name,
               edit(bf, forced={"Dolphin.Core.CustomRTCValue": 1700000000}), tree2, None, t),
         _case("an SD image without a launcher", template_name,
               edit(bf, sdImage={"file": "sd.raw", "bytes": 1048576, "sha256": sd2}), tree2, sd2, t),
-        _case("launcher with a 6-character boot id", template_name, edit(pp, launcher="abc.dol"),
-              tree2, pp["sd"], t),
-        _case("launcher with no dot", template_name, edit(pp, launcher="loader"), tree2, pp["sd"], t),
-        _case("P+ builtin without a launcher", template_name, edit(pp, launcher=None), tree2,
-              pp["sd"], t),
         _case("bumped: Brawl stays ux=29", "bumped", bf["mod"], bf["tree"], bf["sd"], bumped),
-        _case("bumped: P+ builtin without a launcher is ux=29.3", "bumped", edit(pp, launcher=None),
-              tree2, pp["sd"], bumped),
-        _case("bumped: refused, a launcher's running revision", "bumped", pp["mod"], pp["tree"],
-              pp["sd"], bumped),
         _case("refused: a disc the template does not cover", template_name,
               edit(bf, builtin=None, disc={"id": "GALE01", "revision": 2}), tree2, None, t),
         _case("refused: a forced key mods may not force", template_name,
@@ -797,12 +783,9 @@ def make_vectors(template_name, t, real, xxhsum):
         _case("refused: a forced value that is not an integer", template_name,
               edit(bf, forced={"Dolphin.Core.CustomRTCValue": True}), tree2, None, t),
         _case("refused: an SD hash without an sdImage", template_name, bf["mod"], tree2, sd2, t),
-        _case("refused: an sdImage without its hash", template_name, pp["mod"], tree2, None, t),
         _case("refused: a tree that is not 64 hex", template_name, bf["mod"], tree2.upper(), None, t),
         _case("refused: format 1", template_name, edit(bf, format=1), tree2, None, t),
         _case("refused: an unknown builtin", template_name, edit(bf, builtin="melee"), tree2, None, t),
-        _case("refused: a launcher path", template_name, edit(pp, launcher="a/b.dol"), tree2,
-              pp["sd"], t),
     ]
     xs = []
     for n in XXH3_LENGTHS:

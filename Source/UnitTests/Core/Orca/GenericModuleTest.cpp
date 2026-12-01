@@ -220,8 +220,7 @@ TEST(OrcaGenericModule, SelectionMatrixKeepsFlatPacksJailedInEveryBuild)
   EXPECT_FALSE(UX::GenericModuleEligible(nullptr, Mod::BundleKind::Flat, true, true));
   EXPECT_FALSE(UX::GenericModuleEligible(&profile, Mod::BundleKind::Flat, true, true));
   profile.mod.emplace();
-  for (const auto builtin : {Mod::Builtin::None, Mod::Builtin::BrawlRev2,
-                             Mod::Builtin::BrawlRev2PPlus})
+  for (const auto builtin : {Mod::Builtin::None, Mod::Builtin::BrawlRev2})
   {
     profile.mod->manifest.builtin = builtin;
     for (const auto kind : {Mod::BundleKind::None, Mod::BundleKind::Tree,

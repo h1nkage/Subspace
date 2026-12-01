@@ -989,6 +989,30 @@ void NetPlayDialog::SendOrcaVolume(bool force)
   m_orca_process->write(QStringLiteral("volume %1\n").arg(volume).toUtf8());
 }
 
+void NetPlayDialog::SendOrcaMusic(bool force)
+{
+  if (!m_orca_process || m_orca_process->state() == QProcess::NotRunning)
+    return;
+  const int music = Config::Get(Config::MAIN_DISABLE_MUSIC) ? 0 : 1;
+  if (!force && music == m_orca_music_sent)
+    return;
+  m_orca_music_sent = music;
+  m_orca_process->write(music ? QByteArrayLiteral("music on\n") :
+                               QByteArrayLiteral("music off\n"));
+}
+
+void NetPlayDialog::SendOrcaVoices(bool force)
+{
+  if (!m_orca_process || m_orca_process->state() == QProcess::NotRunning)
+    return;
+  const int voices = Config::Get(Config::MAIN_JP_VOICES) ? 1 : 0;
+  if (!force && voices == m_orca_voices_sent)
+    return;
+  m_orca_voices_sent = voices;
+  m_orca_process->write(voices ? QByteArrayLiteral("voices on\n") :
+                                QByteArrayLiteral("voices off\n"));
+}
+
 void NetPlayDialog::OrcaDelay(u32 frames, s32 at)
 {
   // The host's own game already switches on that frame.
@@ -1529,6 +1553,14 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
              QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
   // The lobby's Buffer is this player's rollback input delay, in frames (the game keeps it within
   // 1 to 12). The Buffer is never below 1; none yet leaves the game's default, 3.
+  env.insert(QStringLiteral("ORCA_MUSIC"), Config::Get(Config::MAIN_DISABLE_MUSIC) ?
+                                                QStringLiteral("off") :
+                                                QStringLiteral("on"));
+  env.insert(QStringLiteral("SUBSPACE_JP_VOICES"), Config::Get(Config::MAIN_JP_VOICES) ?
+                                                        QStringLiteral("on") :
+                                                        QStringLiteral("off"));
+  env.insert(QStringLiteral("SUBSPACE_JP_VOICES_FILE"),
+             QString::fromStdString(File::GetUserPath(D_USER_IDX) + "jp-voices.brsar"));
   if (m_buffer_size > 0)
     env.insert(QStringLiteral("ORCA_INPUT_DELAY"), QString::number(m_buffer_size));
   else
@@ -1638,10 +1670,15 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   // Audio, the volume hotkeys): the copied Dolphin.ini may not have the newest yet.
   connect(m_orca_process, &QProcess::started, this, [this] {
     SendOrcaVolume(true);
+    SendOrcaMusic(true);
+    SendOrcaVoices(true);
     SendOrcaShowPing(true);
   });
-  connect(&Settings::Instance(), &Settings::ConfigChanged, m_orca_process,
-          [this] { SendOrcaVolume(false); });
+  connect(&Settings::Instance(), &Settings::ConfigChanged, m_orca_process, [this] {
+    SendOrcaVolume(false);
+    SendOrcaMusic(false);
+    SendOrcaVoices(false);
+  });
   m_orca_process->start(engine, arguments);
   // The host already got the Start message (OnStart).
   if (launch.joining)

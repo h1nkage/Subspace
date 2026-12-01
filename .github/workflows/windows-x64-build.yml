@@ -237,8 +237,7 @@ jobs:
             'Tools/orca/mods/ruleset.schema.json',
             'Source/Core/DolphinNoGUI/Orca-Info.plist.in',
             'Source/Core/Core/Orca/Games/Brawl/Rulesets/brawl-supernova-2025.json',
-            'Source/Core/Core/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json',
-            'Source/Core/Core/Orca/Games/Brawl/Rulesets/pplus-2024.json'
+            'Source/Core/Core/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json'
           )
           foreach ($relative in $fixtures) {
             $destination = Join-Path $tests $relative

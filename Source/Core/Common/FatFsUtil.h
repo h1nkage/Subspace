@@ -26,7 +26,7 @@ struct SDImageFile
 };
 // A new image of `size` bytes (whole 32 KiB clusters) at `image_path`, written to a temporary file
 // and renamed into place: FAT32 as SyncSDFolderToSDImage formats it, each folder's files before its
-// folders, each by upper-cased name (Project+'s official image's order), and every FAT time zero,
+// folders, each by upper-cased name, and every FAT time zero,
 // so the same files and size give the same bytes on every machine.
 // `cluster_bytes` (a power of two, 512 to 32768; 0: FatFs's choice for the size) and `fats` (1 or 2;
 // 0: one) pin the volume's geometry.

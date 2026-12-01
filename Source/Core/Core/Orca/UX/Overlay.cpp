@@ -568,11 +568,10 @@ constexpr float NAME_TAB_Y = 0.575f;
 
 Kit::Box PortraitRect(int port, ImVec2 pic, ImVec2 pic_size)
 {
-  const bool pplus = Kit::CurrentLook() == Kit::Look::ProjectPlus;
   const float cx = pic.x + pic_size.x * PanelCentre(port);
   const float half = pic_size.x * 0.078f;
-  return {ImVec2(cx - half, pic.y + pic_size.y * (pplus ? 0.6f : 0.647f)),
-          ImVec2(cx + half, pic.y + pic_size.y * (pplus ? 0.872f : 0.864f))};
+  return {ImVec2(cx - half, pic.y + pic_size.y * 0.647f),
+          ImVec2(cx + half, pic.y + pic_size.y * 0.864f)};
 }
 
 constexpr float DOTS_Y = 1.9f;
@@ -583,9 +582,7 @@ struct GameTimerPlace
   float x, y, size;
 };
 constexpr GameTimerPlace BAND_TIMER_BRAWL{0.927f, 0.6125f, 5.2f};
-constexpr GameTimerPlace BAND_TIMER_PPLUS{0.922f, 0.567f, 5.2f};
 constexpr GameTimerPlace LINE_TIMER_BRAWL{0.371f, 0.935f, 4.4f};
-constexpr GameTimerPlace LINE_TIMER_PPLUS{0.414f, 0.064f, 5.4f};
 constexpr float GUIDE_RIGHT = 0.975f, GUIDE_Y = 0.969f;
 
 std::string Upper(std::string_view name)
@@ -1171,9 +1168,8 @@ std::pair<std::string, float> FitBanner(const std::string& title, const std::str
   return {fitted, Kit::BannerHeight(row, lines)};
 }
 
-Kit::Box DrawTopCentre(ImDrawList* dl, const Scene& s, ImVec2 pic, ImVec2 pic_size, ImVec2 vis,
-                       ImVec2 vis_size, float unit, double now_s, float first_top,
-                       std::string* guide, float right_edge)
+Kit::Box DrawTopCentre(ImDrawList* dl, const Scene& s, ImVec2 vis, ImVec2 vis_size, float unit,
+                       double now_s, float first_top, std::string* guide)
 {
   *guide = s.hint;
   Kit::Box drawn{ImVec2(vis.x + vis_size.x, vis.y), ImVec2(vis.x, vis.y)};
@@ -1197,33 +1193,6 @@ Kit::Box DrawTopCentre(ImDrawList* dl, const Scene& s, ImVec2 pic, ImVec2 pic_si
       seconds = TakeTimer(&title);
     if (seconds < 0)
       seconds = TakeTimer(&note);
-  }
-  if (Kit::CurrentLook() == Kit::Look::ProjectPlus && QueueApp::OnQueueCss() && !groups.empty())
-  {
-    std::string title = groups[0].first, note, hint = s.hint;
-    if (!s.search.empty())
-    {
-      note = s.rules;
-      const std::string& more = s.search_note.empty() ? s.rules_note : s.search_note;
-      hint = hint.empty() ? more : more.empty() ? hint : hint + " \u00b7 " + more;
-    }
-    else
-    {
-      note = s.rules_note;
-    }
-    TakeTimer(&note);
-    TakeTimer(&hint);
-    const float left = pic.x + pic_size.x * 0.4f;
-    const float right = std::min(pic.x + pic_size.x * 0.99f, right_edge);
-    const float top = pic.y + pic_size.y * 0.056f;
-    const auto [fitted, h] = FitBanner(title, note, pic_size.y * 0.092f, right - left, unit);
-    add(Kit::Banner(dl, left, right, top, h, unit, Kit::Tone::Panel, title, fitted));
-    const float x = right - 1.5f * unit;
-    const float y = top + h + 1.0f * unit;
-    if (seconds >= 0)
-      add(Kit::Timer(dl, ImVec2(x - 5.5f * unit, y + 2.4f * unit), unit, seconds, now_s));
-    *guide = hint;
-    return drawn;
   }
   const float cx = vis.x + vis_size.x / 2;
   float top = first_top;
@@ -1332,8 +1301,7 @@ void DrawScene()
     Kit::SetDots(dl, ImVec2(pic.x + pic_size.x / 2, pic.y + DOTS_Y * unit), unit, s.dots.games,
                  s.dots.current);
   }
-  if (f.show_signal && Kit::CurrentLook() != Kit::Look::ProjectPlus &&
-      Config::Get(Config::SYSCONF_WIDESCREEN))
+  if (f.show_signal && Config::Get(Config::SYSCONF_WIDESCREEN))
   {
     const u8 ports = s.display.hud_ports & 0x0F;
     const int count = std::popcount(static_cast<unsigned>(ports));
@@ -1442,20 +1410,19 @@ void DrawScene()
       corner_right ? vis.x + vis_size.x - margin - s_corner_w : vis.x + margin;
   std::string guide;
   const Kit::Box centre =
-      DrawTopCentre(dl, s, pic, pic_size, vis, vis_size, unit, now_s,
+      DrawTopCentre(dl, s, vis, vis_size, unit, now_s,
                     std::max(pic.y + (s.dots.on ? TOP_UNDER_DOTS : TOP_FIRST) * unit,
                              vis.y + TOP_FIRST * unit),
-                    &guide, corner_right ? corner_x - 1.0f * unit : pic.x + pic_size.x);
-  const bool pplus = Kit::CurrentLook() == Kit::Look::ProjectPlus;
+                    &guide);
   if (s.band_seconds >= 0)
   {
-    const GameTimerPlace& at = pplus ? BAND_TIMER_PPLUS : BAND_TIMER_BRAWL;
+    const GameTimerPlace& at = BAND_TIMER_BRAWL;
     Kit::GameTimer(dl, ImVec2(pic.x + pic_size.x * at.x, pic.y + pic_size.y * at.y), unit,
                    s.band_seconds, now_s, Kit::Lettering::Band, at.size);
   }
   if (s.line_seconds >= 0)
   {
-    const GameTimerPlace& at = pplus ? LINE_TIMER_PPLUS : LINE_TIMER_BRAWL;
+    const GameTimerPlace& at = LINE_TIMER_BRAWL;
     const float half = Kit::Measure(Kit::TitleLook(unit, at.size), "0:00").x / 2;
     Kit::GameTimer(dl, ImVec2(pic.x + pic_size.x * at.x + half, pic.y + pic_size.y * at.y), unit,
                    s.line_seconds, now_s, Kit::Lettering::Line, at.size);

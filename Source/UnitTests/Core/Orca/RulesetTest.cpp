@@ -283,12 +283,12 @@ TEST(OrcaRuleset, SchemaLintRefusesOutsideTheSubset)
 TEST(OrcaRuleset, MismatchesNameThePath)
 {
   const picojson::value schema = Json(Orca::Engine::RulesetSchemaText());
-  picojson::value doc = Json(ReadText("Source/Core/Core/Orca/Games/Brawl/Rulesets/pplus-2024.json"));
+  picojson::value doc = Json(ReadText("Source/Core/Core/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json"));
   EXPECT_EQ(SchemaMismatch(schema, doc), std::nullopt);
   doc.get<picojson::object>()["stages"].get<picojson::array>()[3].get<picojson::object>()["kind"] =
       picojson::value(300.0);
   EXPECT_EQ(SchemaMismatch(schema, doc), "/stages/3/kind: must be 0-255");
-  doc = Json(ReadText("Source/Core/Core/Orca/Games/Brawl/Rulesets/pplus-2024.json"));
+  doc = Json(ReadText("Source/Core/Core/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json"));
   doc.get<picojson::object>()["extra"] = picojson::value(1.0);
   EXPECT_EQ(SchemaMismatch(schema, doc), "(root): unknown key \"extra\"");
 }

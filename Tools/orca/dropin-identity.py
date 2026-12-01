@@ -3,7 +3,7 @@
 # session's value channel in Rollback/OnlineMatch.cpp "Ports"). Two Orcas over a real online room
 # (dev tickets, a local keyframe folder), headless and muted.
 #
-#   Tools/orca/dropin-identity.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>]
+#   Tools/orca/dropin-identity.py <dolphin-emu-nogui> <disc>
 #
 # 1. Host and Friend each boot their own game, solo in a room of their own, and join port 1 of
 #    their character select (each gets its player tag there). Each then sets its own tag's
@@ -30,11 +30,10 @@ import threading
 import time
 
 if len(sys.argv) < 3:
-    sys.exit("usage: dropin-identity.py <nogui> <disc> [--pplus <dol>]")
+    sys.exit("usage: dropin-identity.py <nogui> <disc>")
 BIN, DISC = sys.argv[1], sys.argv[2]
-PPLUS = sys.argv[sys.argv.index("--pplus") + 1] if "--pplus" in sys.argv else None
 HERE = os.path.dirname(os.path.abspath(__file__))
-INPUT = os.path.join(HERE, "inputs", "pplus-identity.txt" if PPLUS else "bf-identity.txt")
+INPUT = os.path.join(HERE, "inputs", "bf-identity.txt")
 ROOM = "idn" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))
 WORK = tempfile.mkdtemp(prefix="orca-identity-")
 T0 = time.time()
@@ -52,7 +51,7 @@ HOST_RUMBLE, FRIEND_RUMBLE = 0, 1
 # records + 0xE0 + 0 * 0x124.
 TAG = 0xE0 + 0 * 0x124
 # Just before P1 starts (the input file's START): the tags as both games hold them.
-RECORDS_AT = 1940 if PPLUS else 4380
+RECORDS_AT = 4380
 
 
 def log(text):
@@ -92,8 +91,6 @@ class Orca:
             "ORCA_SCENES": "1",
             "ORCA_HASHLOG": os.path.join(WORK, f"hash-{name}.txt"),
         }
-        if PPLUS:
-            env["ORCA_PROFILE"] = os.environ.get("ORCA_PROFILE", "PPLUS32")
         # A local rooms stack (ORCA_SITE) and the fresh start's knobs (ORCA.md "Fresh starts").
         for key in ("ORCA_SITE", "ORCA_TEST_FRESH", "ORCA_TEST_FRESH_AFTER"):
             if os.environ.get(key):
@@ -103,10 +100,7 @@ class Orca:
                 "-C", "Dolphin.DSP.Backend=No Audio Output",
                 "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Logs.NETPLAY=True",
                 "-C", "Logger.Logs.CORE=True", "-C", "Logger.Options.Verbosity=2"]
-        if PPLUS:
-            args += ["-C", f"Dolphin.Core.DefaultISO={DISC}", "-e", PPLUS]
-        else:
-            args += ["-e", DISC]
+        args += ["-e", DISC]
         self.err = open(os.path.join(WORK, f"{name}.log"), "w")
         while os.getloadavg()[0] >= 20:
             time.sleep(5)

@@ -154,7 +154,7 @@ TEST(OrcaSetBlock, HeaderRoundTripsAndStartsAFreshSet)
 TEST(OrcaSetBlock, SetRoundTripsAndWritesOnlyWhatChanged)
 {
   FakeMemory m = Block();
-  SetBlock::WriteHeader(m, {Mode::Ranked, Ruleset::PPlus});
+  SetBlock::WriteHeader(m, {Mode::Ranked, Ruleset::Brawl});
   SetState s;
   s.games = 3;
   s.wins = {2, 1};
@@ -363,22 +363,6 @@ TEST(OrcaRankedSet, BrawlTimeOutWithoutTheClockUsesTheGamesStocks)
   EXPECT_TRUE(s.records[0].timeout);
 }
 
-TEST(OrcaRankedSet, ProjectPlusKeepsItsOwnTimeOutRules)
-{
-  std::vector<RankedSet::Live> live = Grabs(0, 80);
-  live.push_back(LiveAt(true, 2, 2, 10, 90));
-  ResultBlock r = Result(0, 1, 2, 2);
-  r.decision = 1;
-  SetState s = Play({}, Ruleset::PPlus, 1000, r, live);
-  EXPECT_EQ(s.records[0].how, How::Results);
-  EXPECT_EQ(s.records[0].winner, 0);
-  EXPECT_FALSE(s.tiebreak);
-  EXPECT_EQ(s.records[0].ledge, (std::array<u8, 2>{0, 0}));
-  s = Play({}, Ruleset::PPlus, 1000, Result(0, 0, 1, 1));
-  EXPECT_EQ(s.records[0].how, How::Tie);
-  EXPECT_FALSE(s.tiebreak);
-}
-
 TEST(OrcaRankedSet, NoRulesetKeepsTheOldDefaults)
 {
   std::vector<RankedSet::Live> live = Grabs(0, 40);
@@ -404,7 +388,7 @@ TEST(OrcaRankedSet, NoRulesetKeepsTheOldDefaults)
 
 TEST(OrcaRankedSet, AGameBeginsWhenItsFightersAreIn)
 {
-  for (const Ruleset ruleset : {Ruleset::Brawl, Ruleset::PPlus})
+  for (const Ruleset ruleset : {Ruleset::Brawl})
   {
     SCOPED_TRACE(static_cast<int>(ruleset));
     SetState s;

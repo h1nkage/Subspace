@@ -21,7 +21,6 @@ enum class Ruleset : u8
 {
   None = 0,
   Brawl = 1,
-  PPlus = 2,
 };
 
 constexpr u8 FLAG_SOLO = 0x01;

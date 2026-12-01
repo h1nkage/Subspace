@@ -104,6 +104,8 @@ public:
   void LaunchOrca(const NetPlay::OrcaLaunch& launch) override;
   void OrcaDelay(u32 frames, s32 at) override;
   void SendOrcaVolume(bool force);
+  void SendOrcaMusic(bool force);
+  void SendOrcaVoices(bool force);
   void SendOrcaShowPing(bool force);
 
 signals:
@@ -195,6 +197,8 @@ private:
   StartGameCallback m_start_game_callback;
   QProcess* m_orca_process = nullptr;
   int m_orca_volume_sent = -1;
+  int m_orca_music_sent = -1;
+  int m_orca_voices_sent = -1;
   int m_orca_ping_sent = -1;
   int m_orca_names_sent = -1;
   int m_orca_corner_sprite_sent = -1;

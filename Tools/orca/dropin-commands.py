@@ -2,8 +2,7 @@
 # dropin-commands.py: two Orcas over a real online room, steered with the app's stdin commands
 # (ORCA.md "Embedding": caps, join, leave) the way the desktop app would, headless and muted.
 #
-#   Tools/orca/dropin-commands.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>]
-#                                 [--env NAME=VALUE ...]
+#   Tools/orca/dropin-commands.py <dolphin-emu-nogui> <disc> [--env NAME=VALUE ...]
 #
 # --env (repeatable) sets a variable in both Orcas, a test override such as ORCA_TEST_GATE, which
 # then marks both compatibility keys alike.
@@ -30,14 +29,13 @@ import threading
 import time
 
 if len(sys.argv) < 3:
-    sys.exit(__doc__ if __doc__ else "usage: dropin-commands.py <nogui> <disc> [--pplus <dol>]")
+    sys.exit(__doc__ if __doc__ else "usage: dropin-commands.py <nogui> <disc>")
 BIN, DISC = sys.argv[1], sys.argv[2]
-PPLUS = sys.argv[sys.argv.index("--pplus") + 1] if "--pplus" in sys.argv else None
 BOTH_ENV = dict(sys.argv[i + 1].split("=", 1) for i, a in enumerate(sys.argv) if a == "--env")
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Both games reach character select before the friend is there: the scripts act late there, so the
 # two start a match together that the friend's second join drops into.
-INPUT = os.path.join(HERE, "inputs", "pplus-dropin.txt" if PPLUS else "bf-dropin.txt")
+INPUT = os.path.join(HERE, "inputs", "bf-dropin.txt")
 ROOM = "cmd" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))
 WORK = tempfile.mkdtemp(prefix="orca-cmd-")
 T0 = time.time()
@@ -68,8 +66,6 @@ class Orca:
             "ORCA_INPUT": INPUT,
             "ORCA_SCENES": "1",
         }
-        if PPLUS:
-            env["ORCA_PROFILE"] = os.environ.get("ORCA_PROFILE", "PPLUS32")
         # A local rooms stack (ORCA_SITE) and the fresh start's knobs (ORCA.md "Fresh starts").
         for key in ("ORCA_SITE", "ORCA_TEST_FRESH", "ORCA_TEST_FRESH_AFTER"):
             if os.environ.get(key):
@@ -81,10 +77,7 @@ class Orca:
                 "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Logs.NETPLAY=True",
                 "-C", "Logger.Logs.CORE=True", "-C", "Logger.Logs.IOS_FS=True",
                 "-C", "Logger.Options.Verbosity=2"]
-        if PPLUS:
-            args += ["-C", f"Dolphin.Core.DefaultISO={DISC}", "-e", PPLUS]
-        else:
-            args += ["-e", DISC]
+        args += ["-e", DISC]
         self.err = open(os.path.join(WORK, f"{name}.log"), "w")
         while os.getloadavg()[0] >= 20:
             time.sleep(5)

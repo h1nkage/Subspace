@@ -6,7 +6,7 @@
 //   node Tools/orca/match-start.mjs [--from-frame N] <run folder> [...]
 //
 // --from-frame N also counts VIs from the match's frame N on, located by the "JIT warm-up: frame N:"
-// line (needs ORCA_JITWARM_LOG=1). The stage first appears at frame 28 in Project+ and ~170 in Brawl.
+// line (needs ORCA_JITWARM_LOG=1). The stage first appears at frame ~170.
 //
 // A run folder holds:
 //   stdout.log         the run's whole output, with ORCA_SCENES=1 (its "Scene frame" lines) and

@@ -2,7 +2,7 @@
 # dropin-delay.py: the input delay around a drop-in, over a real online room: two Orcas on this
 # machine, steered with the app's stdin commands as in dropin-commands.py, headless and muted.
 #
-#   Tools/orca/dropin-delay.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>]
+#   Tools/orca/dropin-delay.py <dolphin-emu-nogui> <disc>
 #       [--at css|match] [--minutes 5] [--host-env K=V ...] [--friend-env K=V ...]
 #       [--expect-max N] [--expect-raise S1-S2 [--raise-on host|friend|both]]
 #
@@ -46,7 +46,6 @@ import time
 p = argparse.ArgumentParser()
 p.add_argument("bin")
 p.add_argument("disc")
-p.add_argument("--pplus")
 p.add_argument("--at", choices=["css", "match"], default="css")
 p.add_argument("--minutes", type=float, default=5)
 p.add_argument("--host-env", action="append", default=[])
@@ -56,7 +55,7 @@ p.add_argument("--expect-raise")
 p.add_argument("--raise-on", choices=["host", "friend", "both"], default="both")
 a = p.parse_args()
 HERE = os.path.dirname(os.path.abspath(__file__))
-INPUT = os.path.join(HERE, "inputs", "pplus-dropin.txt" if a.pplus else "bf-dropin.txt")
+INPUT = os.path.join(HERE, "inputs", "bf-dropin.txt")
 ROOM = "dly" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))
 WORK = tempfile.mkdtemp(prefix="orca-delay-")
 T0 = time.time()
@@ -98,8 +97,6 @@ class Orca:
             "ORCA_INPUT": INPUT,
             "ORCA_SCENES": "1",
         }
-        if a.pplus:
-            env["ORCA_PROFILE"] = "PPLUS32"
         if RELAY_ONLY:
             env["ORCA_DIRECT"] = "0"
         env.update(env_extra)
@@ -107,10 +104,7 @@ class Orca:
                 "-C", "Dolphin.DSP.Backend=No Audio Output",
                 "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Logs.NETPLAY=True",
                 "-C", "Logger.Options.Verbosity=2"]
-        if a.pplus:
-            args += ["-C", f"Dolphin.Core.DefaultISO={a.disc}", "-e", a.pplus]
-        else:
-            args += ["-e", a.disc]
+        args += ["-e", a.disc]
         self.log_path = os.path.join(WORK, f"{name}.log")
         self.err = open(self.log_path, "w")
         self.proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

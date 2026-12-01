@@ -491,20 +491,6 @@ TEST(OrcaNativeText, TheQueuesOwnCharacterSelect)
   EXPECT_EQ(NT::Apply(m, ports, &shown), 0);
 }
 
-TEST(OrcaNativeText, ProjectPlusKeepsItsRulesBar)
-{
-  FakeMemory m = Css(0b0011);
-  PutHeader(m, MB::FLAG_QUEUE2, true);
-  const std::vector<Orca::Events::PortInfo> ports{Port(0, "ada"), Port(1, "bo", 1532, true)};
-  u8 shown = 0;
-  EXPECT_EQ(NT::Apply(m, ports, &shown, false), 2);
-  EXPECT_EQ(WordsOf(m, 0), "ADA");
-  EXPECT_EQ(WordsOf(m, 1), "BO");
-  EXPECT_EQ(WordsOf(m, RULES_BOX), "-man survival test!");
-  EXPECT_EQ(shown, 0b0011);
-  EXPECT_EQ(NT::Apply(m, ports, &shown, false), 0);
-}
-
 TEST(OrcaNativeText, TheCharacterOrderAndTheSetInTheThirdPerson)
 {
   const auto room = [](CharOrder::Step step, int elapsed) {

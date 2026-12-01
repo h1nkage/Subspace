@@ -4,7 +4,7 @@
 # (Tools/orca/queue-e2e.mjs --q2 --replay: character select, stage strikes, every game, results), over
 # a local rooms stack. Headless and muted; run it through run-lock.py.
 #
-#   Tools/orca/replay-set-check.py <dolphin-emu-nogui> <disc> --site <url> [--pplus <launcher.dol>]
+#   Tools/orca/replay-set-check.py <dolphin-emu-nogui> <disc> --site <url>
 #       [--queue ranked|casual] [--games N] [--late-watch S] [--relay [--watch-drop S]]
 #       [--scenario rejoin|kill|...] [--recorder ada|bo]
 #
@@ -38,7 +38,7 @@ import urllib.request
 import replay_stream
 
 if len(sys.argv) < 3 or "--site" not in sys.argv:
-    sys.exit("usage: replay-set-check.py <nogui> <disc> --site <url> [--pplus <dol>] [--queue Q] "
+    sys.exit("usage: replay-set-check.py <nogui> <disc> --site <url> [--queue Q] "
              "[--games N] [--late-watch S] [--relay]")
 BIN, DISC = os.path.abspath(sys.argv[1]), sys.argv[2]
 
@@ -48,7 +48,6 @@ def opt(name, fallback=None):
 
 
 SITE = opt("--site").rstrip("/")
-PPLUS = opt("--pplus")
 QUEUE = opt("--queue", "ranked")
 GAMES = opt("--games")
 SCENARIO = opt("--scenario")
@@ -85,8 +84,6 @@ def fields(done_line):
 def play(name, source, extra=(), timeout=900):
     """replay-play.py on `source` (a file or a ws:// URL); returns (done fields, output lines)."""
     cmd = [sys.executable, os.path.join(HERE, "replay-play.py"), BIN, DISC, source, *extra]
-    if PPLUS:
-        cmd += ["--pplus", PPLUS]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     lines = []
     done = None
@@ -121,8 +118,6 @@ def watch_url(dev, room):
 # 1. The set, through queue-e2e.
 cmd = ["node", os.path.join(HERE, "queue-e2e.mjs"), BIN, DISC, "--q2", "--queue", QUEUE, "--site", SITE,
        "--keep", "--replay", "--alarm", "1500"]
-if PPLUS:
-    cmd += ["--pplus", PPLUS]
 if GAMES:
     cmd += ["--games", GAMES]
 if SCENARIO:

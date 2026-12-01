@@ -31,14 +31,6 @@ enum class Align
   Right,
 };
 
-enum class Look
-{
-  Brawl,
-  ProjectPlus,
-};
-void SetLook(Look look);
-Look CurrentLook();
-
 enum class Tone
 {
   Panel,

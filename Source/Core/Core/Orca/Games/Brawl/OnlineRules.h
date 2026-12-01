@@ -104,28 +104,6 @@ constexpr u32 BRAWL_FINAL_DESTINATION_BIT = 0x00000002;
 
 constexpr int CHARACTER_ICE_CLIMBERS = 0x10;
 constexpr int CHARACTER_NONE = 0x3E;
-constexpr int CHARACTER_BOWSER = 0x0C;
-constexpr int CHARACTER_WARIO = 0x17;
-constexpr int CHARACTER_GIGA_BOWSER = 0x2C;
-constexpr int CHARACTER_WARIO_MAN = 0x2D;
-
-constexpr u32 CODE_MENU = 0x804E0000;
-constexpr u32 CODE_MENU_END = 0x804E2520;
-constexpr u32 CODE_MENU_ROOT = 0x804E07D8;
-constexpr u32 CODE_MENU_STATE = 0x804E0034;
-constexpr u32 CODE_MENU_OPEN = 4;
-constexpr u32 CODE_MENU_SAVED_PAUSE = 0x804E006C;
-constexpr u32 CODE_MENU_GAME_PAUSE = 0x805B8A08;
-constexpr u32 CODE_MENU_ACTIVATION = 0x804E0C38;
-constexpr u32 CODE_MENU_OFF = 2;
-constexpr std::array<u32, 4> CODE_MENU_CHARACTERS{0x804E0F48, 0x804E1424, 0x804E1688, 0x804E18EC};
-struct CodeMenuWord
-{
-  u32 address;
-  u32 value;
-};
-std::span<const CodeMenuWord> CodeMenuDefaults();
-bool CodeMenuPresent(const GuestMemory& memory);
 
 struct PlayerPick
 {

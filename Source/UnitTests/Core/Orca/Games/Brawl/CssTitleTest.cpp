@@ -81,7 +81,6 @@ struct Game
   u16 value;
 };
 constexpr Game kBrawl{96, 0, 0x0EEE};
-constexpr Game kPPlus{256, 7, 0x0000};
 
 void PutGroup(FakeMemory& m, u32 group, std::initializer_list<std::pair<std::string_view, u32>> e)
 {
@@ -200,65 +199,9 @@ TEST(OrcaCssTitle, ThePickIsReadOnlyFromARunningVersus)
   EXPECT_EQ(Wanted(other, 1), Title::Game);
 }
 
-TEST(OrcaCssTitle, TheSlotIsTheTitlePalettesBackgroundEntry)
-{
-  for (const Game& game : {kBrawl, kPPlus})
-  {
-    SCOPED_TRACE(game.count);
-    const Slot slot = FindSlot(CharacterSelect(game));
-    EXPECT_EQ(slot.address, PALETTE + 2 * game.entry);
-    EXPECT_EQ(slot.game, game.value);
-  }
-  FakeMemory menu = CharacterSelect(kBrawl);
-  menu.PutString(NAMES, "muMenuMain");
-  EXPECT_EQ(FindSlot(menu).address, 0u);
-  FakeMemory other = CharacterSelect(kBrawl);
-  other.PutString(IMAGE + 0x10, "sc_selcharacter2_en");
-  EXPECT_EQ(FindSlot(other).address, 0u);
-  FakeMemory modded = CharacterSelect(kBrawl);
-  modded.Put16(PALETTE, 0x1234);
-  EXPECT_EQ(FindSlot(modded).address, 0u);
-  FakeMemory sized = CharacterSelect(kBrawl);
-  sized.Put16(PLT0 + 0x1C, 80);
-  EXPECT_EQ(FindSlot(sized).address, 0u);
-  FakeMemory format = CharacterSelect(kPPlus);
-  format.Put32(PLT0 + 0x18, 1);
-  EXPECT_EQ(FindSlot(format).address, 0u);
-  FakeMemory renamed = CharacterSelect(kPPlus);
-  PutGroup(renamed, SUB_GROUP,
-           {{"MenSelchrPanelRule3.2", 0x60}, {"MenSelchrPanelRule3.9", PLT0 - SUB_GROUP}});
-  EXPECT_EQ(FindSlot(renamed).address, 0u);
-}
-
-TEST(OrcaCssTitle, EveryMarkIsATransparentColourOfItsOwn)
-{
-  for (const Game& game : {kBrawl, kPPlus})
-  {
-    const Slot slot = FindSlot(CharacterSelect(game));
-    ASSERT_NE(slot.address, 0u);
-    std::map<u16, Title> seen;
-    for (const Title t : {Title::Game, Title::Casual, Title::Ranked, Title::Friends})
-    {
-      const u16 v = slot.ValueFor(t);
-      EXPECT_EQ(v & 0xF000, 0) << std::hex << v;
-      EXPECT_EQ(v & 0x0FF0, game.value & 0x0FF0) << std::hex << v;
-      EXPECT_TRUE(seen.emplace(v, t).second);
-      EXPECT_EQ(slot.TitleOf(v), t);
-    }
-  }
-  const Slot brawl = FindSlot(CharacterSelect(kBrawl));
-  EXPECT_EQ(brawl.ValueFor(Title::Casual), 0x0EED);
-  EXPECT_EQ(brawl.ValueFor(Title::Ranked), 0x0EEC);
-  EXPECT_EQ(brawl.ValueFor(Title::Friends), 0x0EEB);
-  const Slot pplus = FindSlot(CharacterSelect(kPPlus));
-  EXPECT_EQ(pplus.ValueFor(Title::Casual), 0x0001);
-  EXPECT_EQ(pplus.ValueFor(Title::Ranked), 0x0002);
-  EXPECT_EQ(pplus.ValueFor(Title::Friends), 0x0003);
-}
-
 TEST(OrcaCssTitle, ApplyWritesTheMarkOnceAndGivesTheGamesTitleBack)
 {
-  for (const Game& game : {kBrawl, kPPlus})
+  for (const Game& game : {kBrawl})
   {
     SCOPED_TRACE(game.count);
     FakeMemory m = CharacterSelect(game, 30);

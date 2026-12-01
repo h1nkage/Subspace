@@ -236,7 +236,10 @@ static bool DownloadContent(std::span<const TodoList::DownloadOp> to_download,
 
     auto resp = req.Get(url);
     if (!resp)
+    {
+      LogToFile("Download failed: %s\n", url.c_str());
       return false;
+    }
 
     UI::SetCurrentMarquee(true);
     UI::SetDescription("Verifying " + download.filename + "...");

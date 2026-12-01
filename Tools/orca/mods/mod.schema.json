@@ -17,8 +17,7 @@
             { "required": ["sdImage"] },
             { "required": ["patches"] },
             { "required": ["jitwarm"] },
-            { "required": ["textures"] },
-            { "required": ["pplusGuards"] }
+            { "required": ["textures"] }
           ]
         }
       }
@@ -29,13 +28,6 @@
         "required": ["listing", "serial"],
         "not": { "required": ["sd"] },
         "properties": { "launcher": { "$ref": "#/$defs/flatName" } }
-      }
-    },
-    {
-      "if": { "required": ["pplusGuards"] },
-      "then": {
-        "required": ["builtin"],
-        "properties": { "format": { "const": 2 }, "builtin": { "const": "brawl-rev2-pplus" } }
       }
     },
     {
@@ -137,7 +129,7 @@
       }
     },
     "launcher": {
-      "description": "A loader program at the bundle's root that boots the disc from the drive (Project+'s Netplay Launcher). Must be in the tree.",
+      "description": "A loader program at the bundle's root that boots the disc from the drive. Must be in the tree.",
       "allOf": [{ "$ref": "#/$defs/path" }],
       "pattern": "^[^/]+\\.([dD][oO][lL]|[eE][lL][fF])$",
       "not": { "enum": ["mod.json", "tree.json"] }
@@ -212,19 +204,8 @@
       }
     },
     "builtin": {
-      "description": "Phase 1: the compiled UX modules the mod runs, each on only while its guard words hold. Only on RSBE01 revision 2. brawl-rev2-results (a Brawl-engine mod without Project+'s code) reads results only: no ruleset, and it may offer only results, with rankedRules.",
-      "enum": ["brawl-rev2", "brawl-rev2-pplus", "brawl-rev2-results"]
-    },
-    "pplusGuards": {
-      "description": "Format 2, owner-only, brawl-rev2-pplus only: where a Project+ fork's codeset holds the three instruction pairs Subspace checks, as the address of each pair's first word; the words stay the engine's. Absent: Project+ v3.2's addresses. The pairs must not overlap.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["rssExdata", "pageIndex", "currentPage"],
-      "properties": {
-        "rssExdata": { "$ref": "#/$defs/pplusGuardWord" },
-        "pageIndex": { "$ref": "#/$defs/pplusGuardWord" },
-        "currentPage": { "$ref": "#/$defs/pplusGuardWord" }
-      }
+      "description": "Phase 1: the compiled UX modules the mod runs, each on only while its guard words hold. Only on RSBE01 revision 2. brawl-rev2-results (a Brawl-engine mod) reads results only: no ruleset, and it may offer only results, with rankedRules.",
+      "enum": ["brawl-rev2", "brawl-rev2-results"]
     },
     "rankedRules": {
       "description": "Owner-only, brawl-rev2-results only, and required for it to offer results: the rules a game must have been played under to count, a stock match with these stocks and time limit and items off (the engine also requires handicap off and a damage ratio of 1.0). A game played under other rules, or whose rules can't be read, is reported void, never a win or a loss. Nothing is locked. Without it the pack reads no results and plays no Ranked.",
@@ -263,11 +244,6 @@
       "description": "A word address in MEM1 (0x80000000-0x817FFFFC, a multiple of 4).",
       "type": "string",
       "pattern": "^0[xX]8(0[0-9a-fA-F]|1[0-7])[0-9a-fA-F]{4}[048cC]$"
-    },
-    "pplusGuardWord": {
-      "description": "The first word of an 8-byte instruction pair inside Project+'s codeset window [0x80550010, 0x805A0000): 0x80550010-0x8059FFF8, a multiple of 4.",
-      "type": "string",
-      "pattern": "^0[xX](?!8055000[048cC]$)(?!8059[fF][fF][fF][cC]$)805[5-9][0-9a-fA-F]{3}[048cC]$"
     },
     "path": {
       "description": "A bundle path: printable ASCII without <>:\"\\|?*, '/' between components, none empty, '.', '..', starting with a dot, ending in a dot or a space, or a Windows device name; at most 100 bytes.",
@@ -313,7 +289,7 @@
     "maxFiles": 20000,
     "forcedAllowlist": ["Dolphin.Core.CustomRTCValue"],
     "offerableCaps": ["results", "locks", "queue2"],
-    "builtins": ["brawl-rev2", "brawl-rev2-pplus", "brawl-rev2-results"],
+    "builtins": ["brawl-rev2", "brawl-rev2-results"],
     "flatMaxFiles": 8,
     "flatMaxPatches": 4,
     "minFlatSerial": 1,
@@ -328,7 +304,6 @@
     "offers is empty unless builtin is set. brawl-rev2-results may offer only results, and only with rankedRules.",
     "rankedRules: builtin brawl-rev2-results only. The listing owner alone may change it, like builtin.",
     "engine.minOrca: a pack whose minOrca is above the running Subspace's version is refused before every other rule.",
-    "pplusGuards: format 2 and builtin brawl-rev2-pplus only; its three 8-byte pairs don't overlap. The listing owner alone may change it, like builtin.",
     "keepGameCode: no address twice; the game's word differs from the mod's.",
     "launcher, when set, names a file in the tree.",
     "Every orca/patches/<name>.patches file parses (Source/Core/Core/Orca/UX/GamePatches.h); they apply in path order.",

@@ -2,7 +2,7 @@
 # replay-play.py: plays one replay stream (a .ssr file, or a ws:// watch URL) in a headless Orca and
 # prints its verdict (Rollback/ReplayStream.h). For checks by hand and for demos.
 #
-#   Tools/orca/replay-play.py <dolphin-emu-nogui> <disc> <file.ssr|ws://...> [--pplus <dol>]
+#   Tools/orca/replay-play.py <dolphin-emu-nogui> <disc> <file.ssr|ws://...>
 #       [--realtime] [--follow] [--video Metal] [--shots MS] [--env K=V ...]
 #       [--product [--names "<port> <url-encoded name> ..."]]
 #
@@ -23,7 +23,6 @@ if len(sys.argv) < 4:
     sys.exit(__doc__ if __doc__ else "usage: replay-play.py <nogui> <disc> <file|ws-url> [options]")
 BIN, DISC, SOURCE = sys.argv[1], sys.argv[2], sys.argv[3]
 args = sys.argv[4:]
-PPLUS = args[args.index("--pplus") + 1] if "--pplus" in args else None
 VIDEO = args[args.index("--video") + 1] if "--video" in args else "Null"
 SHOTS = int(args[args.index("--shots") + 1]) if "--shots" in args else 0
 extra = {}
@@ -51,8 +50,6 @@ if "--realtime" in args:
     env["ORCA_TEST_REPLAY_REALTIME"] = "1"
 if "--follow" in args:
     env["ORCA_TEST_REPLAY_FOLLOW"] = "1"
-if PPLUS:
-    env["ORCA_PROFILE"] = "PPLUS32"
 for key in ("ORCA_SITE", "SDL_HIDAPI", "SDL_JOYSTICK_HIDAPI"):
     if os.environ.get(key):
         env[key] = os.environ[key]
@@ -60,7 +57,7 @@ env.update(extra)
 cmd = [BIN, "-p", "headless", "-u", os.path.join(WORK, "user"), "-v", VIDEO,
        "-C", "Dolphin.DSP.Backend=No Audio Output", "-C", "Logger.Logs.ROLLBACK=True",
        "-C", "Logger.Options.Verbosity=2"]
-cmd += ["-C", f"Dolphin.Core.DefaultISO={DISC}", "-e", PPLUS] if PPLUS else ["-e", DISC]
+cmd += ["-e", DISC]
 err = open(os.path.join(WORK, "orca.log"), "w")
 proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
                         text=True, bufsize=1)

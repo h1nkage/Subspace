@@ -50,7 +50,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True, type=Path)
     parser.add_argument("--disc", required=True, type=Path)
-    parser.add_argument("--pplus", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--warm", action="store_true", help="reuse the instrumented run's caches")
@@ -60,7 +59,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     stage = "parent" if args.baseline else "timers-warm" if args.warm else "timers"
-    for game, launcher in (("RSBE01", False), ("PPLUS32", True)):
+    for game, launcher in (("RSBE01", False),):
         name = f"{stage}-{game}"
         user = out / f"{'parent' if args.baseline else 'timers'}-{game}-user"
         user.mkdir(exist_ok=True)
@@ -73,17 +72,12 @@ def main():
                    SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT="0x0000/0x0000",
                    ORCA_SESSION="1", ORCA_SCENES="1", ORCA_EXIT_AFTER="600",
                    ORCA_HASHLOG=str(out / f"{name}.hashlog"),
-                   ORCA_INPUT=str(root / "Tools/orca/inputs" /
-                                ("pplus-1v1.txt" if launcher else "bf-mario-link-results.txt")))
-        if launcher:
-            env["ORCA_PROFILE"] = "PPLUS32"
+                   ORCA_INPUT=str(root / "Tools/orca/inputs" / "bf-mario-link-results.txt"))
         cmd = [str(args.engine.resolve()), "-p", "headless", "-u", str(user), "-v", "Null",
                "-C", "Dolphin.DSP.Backend=No Audio Output", "-C", f"Logger.Logs.BOOT={not args.warm}",
                "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Options.Verbosity=2",
                "-C", "Logger.Options.WriteToFile=True"]
-        if launcher:
-            cmd += ["-C", f"Dolphin.Core.DefaultISO={args.disc.resolve()}"]
-        cmd += ["-e", str((args.pplus if launcher else args.disc).resolve())]
+        cmd += ["-e", str(args.disc.resolve())]
         log = out / f"{name}.log"
         with log.open("w") as output:
             result = subprocess.run(cmd, env=env, stdout=output, stderr=subprocess.STDOUT,
@@ -96,9 +90,6 @@ def main():
         print(f"{name}: exit 0, frames 0-600 present")
         if not args.baseline:
             check_phases(text, launcher)
-            if launcher:
-                expected = "hash-cached" if args.warm else "hash-full"
-                assert f"orca boot phase {expected} " in text, f"{name}: expected {expected}"
             dolphin_log = (user / "Logs/dolphin.log").read_text()
             lines = [line for line in text.splitlines() if line.startswith("orca boot phase ")]
             assert all(line in dolphin_log for line in lines), f"{name}: missing NOTICE records"

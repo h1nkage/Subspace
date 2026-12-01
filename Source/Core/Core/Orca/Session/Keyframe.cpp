@@ -296,7 +296,7 @@ bool WriteReplayFrame(Writer& w, const ReplayFrame& frame)
       return false;
     seen |= 1u << port.port;
   }
-  if (frame.header && (frame.header->mode > 2 || frame.header->ruleset > 2 ||
+  if (frame.header && (frame.header->mode > 2 || frame.header->ruleset > 1 ||
                        frame.header->coin > 1 || (frame.header->flags & ~3u)))
     return false;
   if (frame.menu_exit != 0 && !ValidMenuExit(frame.menu_exit))
@@ -379,7 +379,7 @@ bool ReadReplayFrame(Reader& r, ReplayFrame* frame)
   if (header & 1)
   {
     u32 mode, ruleset, coin, flags, room;
-    if (!r.U32(&mode) || mode > 2 || !r.U32(&ruleset) || ruleset > 2 ||
+    if (!r.U32(&mode) || mode > 2 || !r.U32(&ruleset) || ruleset > 1 ||
         !r.U32(&coin) || coin > 1 || !r.U32(&flags) || (flags & ~3u) || !r.U32(&room))
       return false;
     frame->header = ReplayHeader{static_cast<u8>(mode), static_cast<u8>(ruleset),

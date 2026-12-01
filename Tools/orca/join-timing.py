@@ -22,11 +22,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('binary')
     p.add_argument('disc')
-    p.add_argument('--pplus')
-    p.add_argument('--profile', default='PPLUS321')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--plan', default='A,A,A,AL,B,C,C,D,E,GC,GD')
-    p.add_argument('--origin', type=int, default=230)
+    p.add_argument('--origin', type=int, default=1524)
     p.add_argument('--timeout', type=float, default=300)
     p.add_argument('--fast-offer-off', action='store_true')
     p.add_argument('--fight-hold-off', action='store_true')
@@ -86,7 +84,7 @@ def main():
             if scenario in ('E', 'EL'):
                 # Age on the main menu, then enter the first CPU fight near five minutes.
                 # This avoids repeated-match fuzz/JIT history contaminating a join measurement.
-                input_name = 'pplus-cpu-loop.txt' if a.pplus else 'bf-cpu-loop.txt'
+                input_name = 'bf-cpu-loop.txt'
                 lines = (Path(__file__).resolve().parent / 'inputs' / input_name).read_text().splitlines()
                 presses = []
                 for line in lines:
@@ -288,7 +286,7 @@ class Orca:
         environment = {'HOME': str(home), 'TMPDIR': str(tmp), 'PATH': '/usr/bin:/bin',
             'ORCA_SESSION': '1', 'ORCA_TEST_COMMANDS': '1', 'ORCA_TEST_DEV_GAME': 'orca-dropin-test',
             'ORCA_NAME': name,
-            'ORCA_PROFILE': a.profile if a.pplus else 'RSBE01', 'ORCA_INPUT': str(script), 'ORCA_SCENES': '1',
+            'ORCA_PROFILE': 'RSBE01', 'ORCA_INPUT': str(script), 'ORCA_SCENES': '1',
             'ORCA_THROTTLE': '1', 'SDL_JOYSTICK_HIDAPI': '0', 'SDL_HIDAPI_LIBUSB': '0'}
         environment.update(extra)
         args = ['nice', '-n', '10', a.binary, '-p', 'headless', '-u', str(user), '-v', 'Null',
@@ -296,8 +294,7 @@ class Orca:
             '-C', 'Logger.Logs.ROLLBACK=True', '-C', 'Logger.Logs.NETPLAY=True',
             '-C', 'Logger.Logs.CORE=True', '-C', 'Logger.Options.Verbosity=2',
             '-C', 'Logger.Options.WriteToConsole=True',
-            *(['-C', f'Dolphin.Core.DefaultISO={a.disc}', '-e', a.pplus]
-              if a.pplus else ['-e', a.disc])]
+            '-e', a.disc]
         (work / (name + '-command.json')).write_text(json.dumps({'argv': args,
             'environment': environment}, indent=2))
         while os.getloadavg()[0] >= 20:

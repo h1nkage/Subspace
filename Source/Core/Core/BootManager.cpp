@@ -325,6 +325,7 @@ bool BootCore(Core::System& system, std::unique_ptr<BootParameters> boot,
     // Ensure any new settings are written to the SYSCONF
     if (!Core::WantsDeterminism())
     {
+      Core::SeedStandardSave();
       Core::BackupWiiSettings();
       ConfigLoaders::SaveToSYSCONF(Config::LayerType::Meta,
                                    ConfigLoaders::SkipIfControlledByGuest::No);

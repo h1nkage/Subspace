@@ -14,7 +14,6 @@
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Games/Brawl/OnlineRules.h"
 #include "Core/Orca/Games/Brawl/Queue.h"
-#include "Core/Orca/Games/Brawl/PPlus/RankedPPlus.h"
 #include "Core/Orca/UX/RankedSteps.h"
 #include "Core/Orca/Games/Brawl/StageCursors.h"
 
@@ -347,9 +346,7 @@ Line WantedLine(const GuestMemory& m)
 {
   const Rules::Ruleset ruleset = Rules::ProfileRuleset();
   const std::optional<Ranked::Turn> turn =
-      ruleset == Rules::Ruleset::Brawl ? BrawlStages::CurrentTurn(m) :
-      ruleset == Rules::Ruleset::PPlus ? RankedPPlus::CurrentTurn(m) :
-                                         std::nullopt;
+      ruleset == Rules::Ruleset::Brawl ? BrawlStages::CurrentTurn(m) : std::nullopt;
   return turn ? LineFor(static_cast<u8>(turn->kind), turn->port, turn->left) : LINE_GAME;
 }
 

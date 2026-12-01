@@ -9,7 +9,7 @@
 #          game-data         Data a game bundle will carry: profiles, .patches, JIT seeds, label
 #                            textures, test inputs. Once bundles boot (S4) a change is a mod
 #                            version, not an Orca release.
-#          game-logic        C++ that knows one game's memory (Brawl rev 2, Project+): stage flows,
+#          game-logic        C++ that knows one game's memory (Brawl rev 2): stage flows,
 #                            rules, results, name tags, the match block layout. It moves into
 #                            Orca/Games/<game>/ (S2) and becomes a script, then a mod version (S7).
 #          engine            Game-agnostic: Dolphin, rollback, the session, host-only UI, tools.
@@ -119,7 +119,7 @@ engine-sensitive  Source/Core/Core/Orca/UX/AppOrb.*        # the app's orb and n
 engine-sensitive  Source/Core/Core/Orca/UX/GameFont.*     # RFNT reader (fonts from the disc)
 engine-sensitive  Source/Core/Core/Orca/UX/GamePatches.*  # .patches parser and applier
 engine-sensitive  Source/Core/Core/Orca/UX/QueueApp.*     # S2: the queue identity codec (peer bytes)
-# Game logic (hardcoded Brawl rev 2 / Project+ memory) moved to Orca/Games/Brawl/ in S2 commit 1
+# Game logic (hardcoded Brawl rev 2 memory) moved to Orca/Games/Brawl/ in S2 commit 1
 # (Tools/orca/split/s2-move.py) and is classed by the Games/** rule above: stage flows, rules, name
 # tags, the match block and set block layouts, free space, and the mixed text modules (an engine
 # mechanism carrying game data, classed by the data until S5 moves the mechanism to the engine).
@@ -195,7 +195,7 @@ engine-sensitive  Tools/orca/forbidden-calls*             dev
 engine-sensitive  Tools/orca/{firewall*,test_firewall.py}  dev     # S2: include firewall + float rule
 engine-sensitive  Tools/orca/test_layers.py               dev
 engine-sensitive  Tools/orca/mods/ruleset-vectors.json    dev     # S5: the cases Orca and the site must agree on
-game-data         Tools/orca/inputs/**                    dev     # scripted pads for bf-*/pplus-*
+game-data         Tools/orca/inputs/**                    dev     # scripted pads for bf-*
 game-data         Tools/orca/textures/**                  dev     # label art generator
 engine            Tools/orca/textures/*.py                dev     # its code
 game-logic        Tools/orca/free-space.py                dev

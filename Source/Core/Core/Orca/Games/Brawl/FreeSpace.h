@@ -63,8 +63,6 @@ constexpr std::array<u32, 25> kSoraMeleeRelocations{
     0x806F72CC, 0x806F72E8, 0x806F7308, 0x806F7324,
 };
 
-constexpr u32 kPPlusHandicapNop = 0x806F3DA4;
-
 constexpr Range kOnlineMenuBlock{0x806DC8C8, 0x806DC920};
 
 namespace Detail
@@ -73,7 +71,7 @@ constexpr bool Free(const Range& range)
 {
   if (range.begin % 4 != 0 || range.end % 4 != 0 || range.end <= range.begin ||
       !kSoraSceneText.Contains(range.begin) || !kSoraSceneText.Contains(range.end - 1) ||
-      range.Overlaps(kOnlineMenuBlock) || range.Contains(kPPlusHandicapNop))
+      range.Overlaps(kOnlineMenuBlock))
   {
     return false;
   }

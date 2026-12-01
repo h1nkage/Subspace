@@ -35,6 +35,8 @@
 #include "Core/Orca/Bridge.h"
 #include "Core/Orca/Bundle.h"
 #include "Core/Orca/Engine/Module.h"
+#include "Core/Orca/Music.h"
+#include "Core/Orca/Voices.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Status.h"
 #include "Core/HW/SI/SI_Device.h"
@@ -535,6 +537,18 @@ void TakeLobbyLine(const std::string& line)
     int mode = -1;
     if (in >> mode && mode >= 0 && mode <= 4)
       s_hud_names.store(mode, std::memory_order_relaxed);
+    return;
+  }
+  if (cmd == "music" || cmd == "voices")
+  {
+    std::string value;
+    if (in >> value && (value == "on" || value == "off"))
+    {
+      if (cmd == "music")
+        Orca::Music::SetOn(value == "on");
+      else
+        Orca::Voices::SetOn(value == "on");
+    }
     return;
   }
   if (cmd == "volume")

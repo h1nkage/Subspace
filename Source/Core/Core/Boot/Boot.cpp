@@ -51,6 +51,7 @@
 #include "Core/Orca/Disc.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Status.h"
+#include "Core/Orca/Voices.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
@@ -549,6 +550,7 @@ bool CBoot::BootUp(Core::System& system, const Core::CPUThreadGuard& guard,
     bool operator()(BootParameters::Disc& disc) const
     {
       NOTICE_LOG_FMT(BOOT, "Booting from disc: {}", disc.path);
+      Orca::Voices::OnDisc(disc.path);
       const DiscIO::VolumeDisc* volume =
           SetDisc(system.GetDVDInterface(), std::move(disc.volume), disc.auto_disc_change_paths);
       AchievementManager::GetInstance().LoadGame(volume);

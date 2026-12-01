@@ -1478,8 +1478,6 @@ TEST(OrcaUXGamePatches, BrawlInputLagFixIsTheMagusCodeInPlace)
     EXPECT_FALSE(first[WORDS].joins_previous);
   EXPECT_TRUE(GroupApplies(group, originals));
   EXPECT_FALSE(GroupApplies(group, landed));
-  for (const GamePatch& p : ShippedPatches("PPLUS32.patches"))
-    EXPECT_FALSE(p.address >= 0x8002AD8C && p.address <= 0x8002AE3C) << std::hex << p.address;
 }
 
 TEST(OrcaUXGamePatches, BrawlHasNoRandomTripping)
@@ -1516,13 +1514,11 @@ TEST(OrcaUXGamePatches, BrawlHasNoRandomTripping)
     EXPECT_FALSE(first[WORDS].joins_previous);
   EXPECT_TRUE(GroupApplies(group, originals));
   EXPECT_FALSE(GroupApplies(group, landed));
-  for (const GamePatch& p : ShippedPatches("PPLUS32.patches"))
-    EXPECT_FALSE(p.address >= 0x8089E820 && p.address <= 0x8089EC1C) << std::hex << p.address;
 }
 
-TEST(OrcaUXGamePatches, BrawlRunsProjectPlusVSyncMove)
+TEST(OrcaUXGamePatches, BrawlRunsTheVSyncMove)
 {
-  for (const char* file : {"RSBE01.patches", "PPLUS32.patches"})
+  for (const char* file : {"RSBE01.patches"})
   {
     SCOPED_TRACE(file);
     const auto patches = ShippedPatches(file);
@@ -1568,24 +1564,11 @@ TEST(OrcaUXGamePatches, BrawlRunsProjectPlusVSyncMove)
   EXPECT_EQ(0x80024028u + (0x481C4904u & 0x03FFFFFC), 0x801E892Cu);
 }
 
-TEST(OrcaUXGamePatches, TheShippedProjectPlusFileGuardsEveryLine)
-{
-  const auto patches = ShippedPatches("PPLUS32.patches");
-  ASSERT_FALSE(patches.empty());
-  for (const GamePatch& p : patches)
-    EXPECT_TRUE(p.original.has_value()) << std::hex << p.address;
-  ExpectBootSaveGroup(patches);
-}
-
 TEST(OrcaUXGamePatches, ItemsOffIsOneGroupThatLandsOnlyOnTheGamesDefaults)
 {
   {
     SCOPED_TRACE("RSBE01.patches");
     ExpectItemDefaultGroup(ShippedPatches("RSBE01.patches"), 0xFFFFFFFF);
-  }
-  {
-    SCOPED_TRACE("PPLUS32.patches");
-    ExpectItemDefaultGroup(ShippedPatches("PPLUS32.patches"), 0xFFE7FFFF);
   }
 }
 
@@ -1619,7 +1602,7 @@ TEST(OrcaUXFreeSpace, TheBlockAndTheCavesFitAndNoShippedPatchStraysIntoThem)
   EXPECT_TRUE(within_dead(kMatchBlock));
   for (const FreeSpace::Range& cave : kCodeCaves)
     EXPECT_TRUE(within_dead(cave)) << std::hex << cave.begin;
-  for (const char* name : {"RSBE01.patches", "PPLUS32.patches"})
+  for (const char* name : {"RSBE01.patches"})
   {
     SCOPED_TRACE(name);
     for (const GamePatch& p : ShippedPatches(name))

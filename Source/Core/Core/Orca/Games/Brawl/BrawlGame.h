@@ -16,12 +16,10 @@ struct Profile;
 namespace Orca::UX::BrawlGame
 {
 inline constexpr std::string_view BRAWL_REV2 = "brawl-rev2";
-inline constexpr std::string_view BRAWL_REV2_PPLUS = "brawl-rev2-pplus";
 inline constexpr std::string_view BRAWL_REV2_RESULTS = "brawl-rev2-results";
 inline constexpr std::string_view BRAWL_REV2_LAUNCHER = "brawl-rev2-launcher";
 
 inline constexpr int BRAWL_REV2_COMPAT = 2;
-inline constexpr int BRAWL_REV2_PPLUS_COMPAT = 2;
 inline constexpr int BRAWL_REV2_RESULTS_COMPAT = 1;
 inline constexpr int BRAWL_REV2_LAUNCHER_COMPAT = 0;
 

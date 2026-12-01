@@ -204,7 +204,7 @@ TEST(OrcaStatus, CoSeatsCapsAreAppendOnlyAndFitLegacyReaders)
   });
   SetEnv("ORCA_SESSION", "1");
   const auto sys = (std::filesystem::path(__FILE__).parent_path() / "../../../../Data/Sys/").string();
-  for (const char* game : {"RSBE01", "PPLUS32", "PPLUS321"})
+  for (const char* game : {"RSBE01"})
   {
     std::string error;
     const auto profile = Orca::LoadProfileFrom(sys, game, std::nullopt, &error);

@@ -630,7 +630,7 @@ bool SessionAllowsDevice(std::string_view path)
 {
   if (!path.starts_with("/dev/"))
     return true;
-  // Sorted for the binary search. What Brawl and Project+ open from boot to a match's results
+  // Sorted for the binary search. What Brawl opens from boot to a match's results
   // (IOS + IOS_ES logs), plus the crypto devices and the stub slots IOS always has.
   static constexpr std::string_view allowed[] = {
       "/dev/aes",

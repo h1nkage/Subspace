@@ -14,7 +14,6 @@ enum class Ruleset : u8
 {
   None = 0,
   Brawl = 1,
-  PPlus = 2,
 };
 
 enum class Order : u8

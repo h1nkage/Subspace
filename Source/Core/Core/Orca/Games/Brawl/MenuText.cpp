@@ -22,46 +22,27 @@ using namespace std::string_view_literals;
 // hex escape would swallow the following hex digits.
 // clang-format off
 #define BRAWL "\x12\x02\x0c" "333\xff"
-#define PPLUS "\x12\x02\x0c\xbf\xc7\xc4\xff"
 #define RECORD "\x12\x02\x0c\xc0\xc0\xc0\xff"
 #define END "\x13"
 // clang-format on
 
-constexpr std::array<MenuTextEdit, 19> EDITS{{
+constexpr std::array<MenuTextEdit, 10> EDITS{{
     {5, 2, BRAWL "Play different modes while connected to " BRAWL "Nintendo WFC." END END ""sv,
      BRAWL "Play different modes online." END ""sv},
-    {5, 2, PPLUS "Play different modes online. (Discontinued)" END ""sv,
-     PPLUS "Play different modes online." END ""sv},
     {5, 18, BRAWL "Play with people you've registered as Friends!" END ""sv,
      BRAWL "Play with friends you invite! (2-4 players)" END ""sv},
-    {5, 18, PPLUS "Play with people you've registered as Friends!" END ""sv,
-     PPLUS "Play with friends you invite! (2-4 players)" END ""sv},
-    {5, 19, PPLUS "Play against random people! (Project M not compatible!)" END ""sv,
-     PPLUS "Play against random people!" END ""sv},
     {5, 51, BRAWL "Go online for a quick brawl with someone, somewhere. (No names)" END ""sv,
      BRAWL "Go online for a quick brawl with someone, somewhere." END ""sv},
-    {5, 51, PPLUS "Go online for a quick fight with someone, somewhere. (No names)" END ""sv,
-     PPLUS "Go online for a quick fight with someone, somewhere." END ""sv},
     {5, 52, BRAWL "Form a team with someone, somewhere for a 2-on-2 battle!" END ""sv,
      BRAWL "Brawl someone at your level for a higher rank!" END ""sv},
-    {5, 52, PPLUS "Form a team with someone, somewhere for a 2-on-2 battle!" END ""sv,
-     PPLUS "Fight someone at your level for a higher rank!" END ""sv},
     {5, 45, BRAWL "Register friends here to simplify playing with them." END ""sv,
      BRAWL "Friends you invite join your brawl! (2-4 players)" END ""sv},
-    {5, 45, PPLUS "Register friends here to simplify playing with them." END ""sv,
-     PPLUS "Friends you invite join your fight! (2-4 players)" END ""sv},
     {5, 47, BRAWL "Join forces with a friend to defeat enemies! (2 players)" END ""sv,
      BRAWL "Brawl with the friends you invite! (2-4 players)" END ""sv},
-    {5, 47, PPLUS "Join forces with a friend to defeat enemies! (2 players)" END ""sv,
-     PPLUS "Fight the friends you invite! (2-4 players)" END ""sv},
     {5, 48, BRAWL "Have an online Home-Run Contest with a friend! (2 players)" END ""sv,
      BRAWL "Take on your friends in a brawl! (2-4 players)" END ""sv},
-    {5, 48, PPLUS "Have an online Home-Run Contest with a friend! (2 players)" END ""sv,
-     PPLUS "Take on your friends in a fight! (2-4 players)" END ""sv},
     {5, 49, BRAWL "Take on 10 bosses with the help of a friend! (2 players)" END ""sv,
      BRAWL "Take on your friends in a brawl! (2-4 players)" END ""sv},
-    {5, 49, PPLUS "Take on 10 bosses with the help of a friend! (2 players)" END ""sv,
-     PPLUS "Take on your friends in a fight! (2-4 players)" END ""sv},
     {5, 78,
      BRAWL "View" BRAWL " " END BRAWL "g" END BRAWL "roup " END BRAWL "r" END BRAWL
            "ecords (" END BRAWL "e" END BRAWL "xcludes " END BRAWL "Nintendo WFC" END BRAWL
@@ -72,7 +53,6 @@ constexpr std::array<MenuTextEdit, 19> EDITS{{
 }};
 
 #undef BRAWL
-#undef PPLUS
 #undef RECORD
 #undef END
 

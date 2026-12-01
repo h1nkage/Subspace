@@ -179,37 +179,12 @@ std::vector<u16> BrawlBand()
   e[14] = 0xFFFF;
   return e;
 }
-std::vector<u16> PPlusBand()
-{
-  std::vector<u16> e(16, 0x8421);
-  e[0] = 0x9084;
-  e[15] = 0x0000;
-  return e;
-}
 
 FakeMemory CharacterSelect(std::vector<u16> band)
 {
   return Screen("scSelctCharacter", 0x410, "sc_selcharacter_en", 30,
                 {{"MenSelchrReady01_2", 352, 36, 8, {0x11}}},
                 {{"MenSelchrReady01_2", std::move(band)}});
-}
-
-FakeMemory StageSelect(bool pplus, int line_first = -1, u32 slot = 0x450)
-{
-  if (line_first < 0)
-    line_first = pplus ? 0x0A : 0x1A;
-  std::vector<Texture> textures{{"MenSelchrRtitle.30", 120, 24, 0, {0x05}}};
-  if (pplus)
-  {
-    textures.push_back({"MenSelmapBack07", 189, 30, 0, {static_cast<u8>(line_first)}});
-    textures.push_back({"CornerInfo", 245, 53, 0, {0x07}});
-    textures.push_back({"CornerButtons", 150, 50, 3, {0x00, 0x00}});
-  }
-  else
-  {
-    textures.push_back({"MenSelmapBack07", 128, 16, 0, {static_cast<u8>(line_first)}});
-  }
-  return Screen("scSelStage", slot, "sc_selmap_en", 20, textures, {});
 }
 
 void PutHeader(FakeMemory& m, Block::Mode mode)
@@ -256,27 +231,6 @@ TEST(OrcaRelabel, StageTurnsAsTheLabelsNameThem)
   EXPECT_EQ(LineFor(0, 0, 1), LINE_GAME);
 }
 
-TEST(OrcaRelabel, ReadyToFightsMarkIsItsPalettesTransparentEntry)
-{
-  const FakeMemory brawl = CharacterSelect(BrawlBand());
-  const Slot b = FindBand(brawl);
-  ASSERT_EQ(b.kind, Slot::Kind::PaletteEntry);
-  EXPECT_EQ(brawl.Read16(b.address), 0x0222);
-  const FakeMemory pplus = CharacterSelect(PPlusBand());
-  const Slot p = FindBand(pplus);
-  ASSERT_EQ(p.kind, Slot::Kind::PaletteEntry);
-  EXPECT_EQ(p.address, b.address + 30);
-  std::vector<u16> other = BrawlBand();
-  other[0] = 0x1234;
-  EXPECT_EQ(FindBand(CharacterSelect(other)).kind, Slot::Kind::None);
-  other = BrawlBand();
-  other[1] = 0x0EEE;
-  EXPECT_EQ(FindBand(CharacterSelect(other)).kind, Slot::Kind::None);
-  FakeMemory off = CharacterSelect(BrawlBand());
-  off.PutString(NAMES, "scSelStage");
-  EXPECT_EQ(FindBand(off).kind, Slot::Kind::None);
-}
-
 TEST(OrcaRelabel, NothingCalledForPutsTheGamesWordsBack)
 {
   FakeMemory m = CharacterSelect(BrawlBand());
@@ -292,48 +246,4 @@ TEST(OrcaRelabel, NothingCalledForPutsTheGamesWordsBack)
   EXPECT_EQ(Apply(m, {}, &shown), 0);
   EXPECT_EQ(m.writes, writes);
   EXPECT_FALSE(ClockInBand(m, {}));
-}
-
-TEST(OrcaRelabel, TheStageSelectsTitleSaysTheMode)
-{
-  for (const bool pplus : {false, true})
-  {
-    SCOPED_TRACE(pplus);
-    FakeMemory m = StageSelect(pplus);
-    const Slot title = FindTitle(m);
-    ASSERT_EQ(title.kind, Slot::Kind::HighNibble);
-    ASSERT_EQ(FindLine(m).kind, Slot::Kind::HighNibble);
-    Shown shown;
-    EXPECT_EQ(Apply(m, {}, &shown), 0);
-    EXPECT_EQ(shown.title, Title::Game);
-    PutHeader(m, Block::Mode::Ranked);
-    EXPECT_EQ(Apply(m, {}, &shown), 1);
-    EXPECT_EQ(shown.title, Title::Ranked);
-    EXPECT_EQ(m.Read8(title.address), 0x15);
-    PutHeader(m, Block::Mode::Casual);
-    Apply(m, {}, &shown);
-    EXPECT_EQ(m.Read8(title.address), 0x25);
-    EXPECT_EQ(shown.title, Title::Casual);
-    EXPECT_EQ(shown.line, LINE_GAME);
-    EXPECT_FALSE(shown.legend);
-    EXPECT_EQ(Apply(m, {}, &shown), 0);
-  }
-}
-
-TEST(OrcaRelabel, StageSelectsStaleMarkGoesAndTheLegendIsProjectPlusOwn)
-{
-  FakeMemory brawl = StageSelect(false, 0x5A);
-  const Slot line = FindLine(brawl);
-  ASSERT_EQ(line.kind, Slot::Kind::HighNibble);
-  EXPECT_EQ(Apply(brawl, {}), 1);
-  EXPECT_EQ(brawl.Read8(line.address), 0x1A);
-  EXPECT_EQ(FindLegend(brawl)[0].kind, Slot::Kind::None);
-  const FakeMemory pplus = StageSelect(true, 0x0A);
-  EXPECT_EQ(FindLine(pplus).kind, Slot::Kind::HighNibble);
-  const std::array<Slot, 2> legend = FindLegend(pplus);
-  EXPECT_EQ(legend[0].kind, Slot::Kind::HighNibble);
-  EXPECT_EQ(legend[1].kind, Slot::Kind::Byte);
-  EXPECT_EQ(legend[1].address, legend[0].address + RESOURCE_SIZE + 1);
-  EXPECT_EQ(FindLine(StageSelect(false, 0x0A)).kind, Slot::Kind::None);
-  EXPECT_EQ(FindLine(StageSelect(false, -1, 0x1F0)).kind, Slot::Kind::HighNibble);
 }

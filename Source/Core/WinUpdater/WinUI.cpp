@@ -183,9 +183,9 @@ void Error(const std::string& text)
 {
   auto message = L"A fatal error occurred and the updater cannot continue:\n " +
                  UTF8ToWString(text) + L"\n" +
-                 L"If the issue persists, please manually download the latest version from "
-                 L"dolphin-emu.org/download and extract it overtop your existing installation.\n" +
-                 L"Also consider filing a bug at bugs.dolphin-emu.org/projects/emulator";
+                 L"If the issue persists, download the latest version from "
+                 L"github.com/h1nkage/Subspace/releases and extract it over your Subspace folder. "
+                 L"Your settings in the User folder are kept.";
 
   MessageBox(nullptr, message.c_str(), L"Error", MB_ICONERROR);
 

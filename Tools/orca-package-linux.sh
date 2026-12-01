@@ -225,7 +225,7 @@ find "$PKG/Sys/Resources" -maxdepth 1 -type f \
   \( -name 'Flag_*' -o -name 'Platform_*' -o -name 'achievements_*' -o -name 'dolphin_logo*' \
   -o -name 'isoproperties_*' -o -name 'nobanner*' \) -delete
 [ -z "$(find "$PKG" -type l)" ] || fail "a symbolic link is left in $PKG"
-for profile in RSBE01 PPLUS32; do
+for profile in RSBE01; do
   [ -s "$PKG/Sys/Subspace/$profile.ini" ] || fail "no Sys/Subspace/$profile.ini: the app refuses an Orca without it"
 done
 

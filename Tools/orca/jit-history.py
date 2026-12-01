@@ -6,8 +6,7 @@
 # and lists, at the frames --census names, every instruction word a live JIT block was compiled from
 # that RAM no longer holds (code rewritten without an icbi). Exit 0 when the hash logs match.
 #
-#   jit-history.py <nogui> <disc> [--pplus "<dir>/Project+ Netplay Launcher.dol"] [--input <script>]
-#                  [--profile PPLUS32|PPLUS321] [--frames 6000] [--clear 388,2000]
+#   jit-history.py <nogui> <disc> [--input <script>] [--frames 6000] [--clear 388,2000]
 #                  [--census 600,3000] [--out <dir>] [--x86]
 #
 # Census lines count every such word and name those below 0x80800000 (the DOL and the codes), which
@@ -19,9 +18,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("nogui")
 p.add_argument("disc")
-p.add_argument("--pplus")
-p.add_argument("--profile", choices=("PPLUS32", "PPLUS321"), default="PPLUS32",
-               help="launcher profile for --pplus (default: PPLUS32)")
 p.add_argument("--input")
 p.add_argument("--frames", type=int, default=6000)
 p.add_argument("--clear", default="388,2000")
@@ -31,8 +27,7 @@ p.add_argument("--x86", action="store_true", help="the binary is x86-64 under Ro
 a = p.parse_args()
 out = os.path.abspath(a.out or tempfile.mkdtemp(prefix="orca-jit-history-"))
 os.makedirs(out, exist_ok=True)
-script = a.input or os.path.join(HERE, "inputs", "pplus-1v1.txt" if a.pplus else
-                                 "bf-mario-link-results.txt")
+script = a.input or os.path.join(HERE, "inputs", "bf-mario-link-results.txt")
 census = a.census or ",".join(str(f) for f in (1, 3, a.frames // 2, a.frames - 10))
 
 
@@ -43,15 +38,12 @@ def run(name, extra):
     env.update(ORCA_SESSION="1", ORCA_SCENES="1", ORCA_INPUT=os.path.abspath(script),
                ORCA_EXIT_AFTER=str(a.frames), ORCA_HASHLOG=os.path.join(out, name + ".hashlog"),
                ORCA_JITCODE_LOG=os.path.join(out, name + ".jit"), ORCA_JITCODE_CENSUS=census, **extra)
-    if a.pplus:
-        env["ORCA_PROFILE"] = a.profile
     if a.x86:
         env["ROSETTA_ADVERTISE_AVX"] = "1"
     cmd = [os.path.abspath(a.nogui), "-p", "headless", "-v", "Null", "-u", user,
            "-C", "Dolphin.DSP.Backend=No Audio Output", "-C", "Logger.Logs.ROLLBACK=True",
            "-C", "Logger.Options.Verbosity=2", "-C", "Logger.Options.WriteToConsole=True"]
-    cmd += (["-C", f"Dolphin.Core.DefaultISO={os.path.abspath(a.disc)}", "-e",
-             os.path.abspath(a.pplus)] if a.pplus else ["-e", os.path.abspath(a.disc)])
+    cmd += ["-e", os.path.abspath(a.disc)]
     t0 = time.time()
     with open(os.path.join(out, name + ".log"), "w") as log:
         code = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT).returncode

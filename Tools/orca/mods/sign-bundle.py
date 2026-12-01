@@ -222,7 +222,7 @@ def main():
         sys.stdout.write(message(lines).decode())
     elif args.cmd == "vector":
         seed = hashlib.sha256(b"orca flat bundle signature test vector (not a real key)").digest()
-        lines = [("PPLUS32.patches", hashlib.sha256(b"# none\n").hexdigest(), 7),
+        lines = [("RSBE01.patches", hashlib.sha256(b"# none\n").hexdigest(), 7),
                  ("mod.json", hashlib.sha256(b"{}").hexdigest(), 2)]
         msg = message(lines)
         vector = {

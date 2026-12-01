@@ -68,6 +68,8 @@
 #include "Core/NetPlayClient.h"
 #include "Core/NetPlayProto.h"
 #include "Core/NetPlayServer.h"
+#include "Core/Orca/Music.h"
+#include "Core/Orca/Voices.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "Core/WiiUtils.h"
@@ -323,6 +325,13 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
     ModalMessageBox::critical(this, tr("Error"),
                               tr("Error occurred while loading some texture packs"));
   }
+
+  Orca::Music::SetOn(!Config::Get(Config::MAIN_DISABLE_MUSIC));
+  Orca::Voices::SetOn(Config::Get(Config::MAIN_JP_VOICES));
+  connect(&Settings::Instance(), &Settings::ConfigChanged, this, [] {
+    Orca::Music::SetOn(!Config::Get(Config::MAIN_DISABLE_MUSIC));
+    Orca::Voices::SetOn(Config::Get(Config::MAIN_JP_VOICES));
+  });
 
   for (auto& pack : ResourcePack::GetPacks())
   {

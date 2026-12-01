@@ -137,6 +137,8 @@ public:
   ~HLEAccelerator() override = default;
 
   PB_TYPE* acc_pb = nullptr;
+  const u8* host_data = nullptr;
+  std::size_t host_size = 0;
 
 protected:
   void OnRawReadEndException() override {}
@@ -170,7 +172,12 @@ protected:
     }
   }
 
-  u8 ReadMemory(u32 address) override { return m_dsp.ReadARAM(address); }
+  u8 ReadMemory(u32 address) override
+  {
+    if (host_data)
+      return address < host_size ? host_data[address] : 0;
+    return m_dsp.ReadARAM(address);
+  }
 
   void WriteMemory(u32 address, u8 value) override { m_dsp.WriteARAM(value, address); }
 

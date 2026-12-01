@@ -2,8 +2,8 @@
 # online-menu-dropin.py: a friend drops into a host who sits on the game's own ONLINE page
 # (ORCA.md "Online menu", "Drop-in"), over a real service dev room, headless and muted.
 #
-#   Tools/orca/online-menu-dropin.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>] [--invite]
-#                                    [--hold] [--disc2 <disc>]
+#   Tools/orca/online-menu-dropin.py <dolphin-emu-nogui> <disc> [--invite] [--hold]
+#                                    [--disc2 <disc>]
 #
 # --disc2: the friend boots this disc instead (Brawl Rev 1 against a Rev 2 host, or the reverse).
 #
@@ -47,10 +47,9 @@ import threading
 import time
 
 if len(sys.argv) < 3:
-    sys.exit("usage: online-menu-dropin.py <nogui> <disc> [--pplus <dol>] [--invite] "
+    sys.exit("usage: online-menu-dropin.py <nogui> <disc> [--invite] "
              "[--disc2 <disc>]")
 BIN, DISC = sys.argv[1], sys.argv[2]
-PPLUS = sys.argv[sys.argv.index("--pplus") + 1] if "--pplus" in sys.argv else None
 DISC2 = sys.argv[sys.argv.index("--disc2") + 1] if "--disc2" in sys.argv else DISC
 INVITE = "--invite" in sys.argv
 HOLD = "--hold" in sys.argv
@@ -68,8 +67,6 @@ PICK_AT = 7200
 # after the menu shows, and taken about 800 frames into the menu).
 INVITE_PICKS = {"fresh": 1500, "stale": 3600}
 
-# Both games boot to the main menu (Project+ through its title, PPLUS32.patches); the boot screens'
-# presses do nothing in Project+.
 HOST_INPUT = ["@scStrap mash 30 99999 1 40 A", "@scBoot mash 30 99999 1 40 A",
               "@scTitle mash 30 99999 1 40 A",
               "@muMenuMain 120 123 1 DOWN", "@muMenuMain 170 173 1 A"]
@@ -112,8 +109,6 @@ class Orca:
             "ORCA_INPUT": input_path,
             "ORCA_SCENES": "1",
         }
-        if PPLUS:
-            env["ORCA_PROFILE"] = os.environ.get("ORCA_PROFILE", "PPLUS32")
         # A local rooms stack (ORCA_SITE), and the fresh start's knobs: by default the friend joins
         # in place and FriendsMove moves both games.
         if not os.environ.get("ORCA_TEST_FRESH") and not os.environ.get("ORCA_TEST_FRESH_AFTER"):
@@ -125,10 +120,7 @@ class Orca:
         args = ["nice", "-n", "10", BIN, "-p", "headless", "-u", user, "-v", "Null",
                 "-C", "Dolphin.DSP.Backend=No Audio Output",
                 "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Options.Verbosity=2"]
-        if PPLUS:
-            args += ["-C", f"Dolphin.Core.DefaultISO={disc}", "-e", PPLUS]
-        else:
-            args += ["-e", disc]
+        args += ["-e", disc]
         self.log_path = os.path.join(WORK, f"{name}.log")
         self.err = open(self.log_path, "w")
         while os.getloadavg()[0] >= 20:
@@ -226,7 +218,6 @@ def invite(case):
     room = ROOM + case[0]
     log(f"--invite {case}: room {room}")
     host = start_host(room, INVITE_PICKS[case], f"Host-{case}")
-    # Project+ boots into its character select: the one that counts is the next.
     css_before = len(host.log_lines("-> scSelctCharacter"))
     host.send("prepare-join")
     css = host.wait_log("-> scSelctCharacter", 180, after=css_before)

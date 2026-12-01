@@ -58,9 +58,8 @@ class CompatKeyTemplate(unittest.TestCase):
         b = ck.make_template(ROOT, sys_dir, commit, "9.9.9", [])
         self.assertEqual(json.dumps(a, sort_keys=True), json.dumps(b, sort_keys=True))
         self.assertTrue(a["parts"].startswith(f"orca2|{commit}|api="))
-        # The Brawl and Project+ games are always covered, whatever --cover says.
+        # The Brawl game is always covered, whatever --cover says.
         self.assertIn("RSBE01", a["fill"]["sysIni"]["covers"])
-        self.assertIn("PPLUS32", a["fill"]["sysIni"]["covers"])
 
     def test_a_changed_key_function_refuses(self):
         tmp = tempfile.mkdtemp(prefix="ck-")
@@ -99,14 +98,12 @@ class CompatKeyTemplate(unittest.TestCase):
             return (ck.PROFILE_FROM_MANIFEST + " Mod::BundleKind kind)\n{\n  Profile profile;\n"
                     "  switch (manifest.builtin)\n  {\n" + cases + "  }\n  return profile;\n}\n")
         old = ('  case Mod::Builtin::BrawlRev2:\n    profile.game_id = "RSBE01";\n    break;\n'
-               '  case Mod::Builtin::BrawlRev2PPlus:\n    profile.game_id = "PPLUS32";\n    break;\n'
                '  default:\n    profile.game_id = manifest.disc_id;\n    break;\n')
-        self.assertEqual(ck.builtin_game_ids(mod_cpp(old)),
-                         {"BrawlRev2": "RSBE01", "BrawlRev2PPlus": "PPLUS32"})
+        self.assertEqual(ck.builtin_game_ids(mod_cpp(old)), {"BrawlRev2": "RSBE01"})
         both = old.replace('  case Mod::Builtin::BrawlRev2:\n',
                            '  case Mod::Builtin::BrawlRev2:\n  case Mod::Builtin::BrawlRev2Results:\n')
         self.assertEqual(ck.builtin_game_ids(mod_cpp(both)),
-                         {"BrawlRev2": "RSBE01", "BrawlRev2Results": "RSBE01", "BrawlRev2PPlus": "PPLUS32"})
+                         {"BrawlRev2": "RSBE01", "BrawlRev2Results": "RSBE01"})
         # A label that falls into the default gets no builtin game id; anything else in the switch refuses.
         into_default = old.replace("  default:\n", "  case Mod::Builtin::BrawlRev2Results:\n  default:\n")
         self.assertNotIn("BrawlRev2Results", ck.builtin_game_ids(mod_cpp(into_default)))

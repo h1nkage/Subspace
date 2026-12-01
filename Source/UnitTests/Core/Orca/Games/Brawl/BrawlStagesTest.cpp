@@ -1255,8 +1255,7 @@ TEST(OrcaStageCursors, EdgesAreSeenOnceAndTilesAreTheLayouts)
   s.cursors[0].now = StageCursors::BTN_A | StageCursors::BTN_B;
   EXPECT_EQ(StageCursors::TakePresses(&s, 0), StageCursors::BTN_B);
   for (const StageCursors::Layout* l : {&StageCursors::BrawlLayout(),
-                                       &StageCursors::BrawlRankedLayout(),
-                                       &StageCursors::PPlusLayout()})
+                                       &StageCursors::BrawlRankedLayout()})
   {
     for (const StageCursors::Tile& t : l->tiles)
     {
@@ -1277,10 +1276,8 @@ TEST(OrcaStageCursors, EdgesAreSeenOnceAndTilesAreTheLayouts)
   }
   EXPECT_EQ(StageCursors::BrawlLayout().tiles.size(), 7u);
   EXPECT_EQ(StageCursors::BrawlRankedLayout().tiles.size(), 8u);
-  EXPECT_EQ(StageCursors::PPlusLayout().tiles.size(), 9u);
   for (const StageCursors::Layout* l : {&StageCursors::BrawlLayout(),
-                                       &StageCursors::BrawlRankedLayout(),
-                                       &StageCursors::PPlusLayout()})
+                                       &StageCursors::BrawlRankedLayout()})
   {
     const StageCursors::Rect& r = l->random_button;
     ASSERT_LT(r.x0, r.x1);
@@ -1298,8 +1295,7 @@ TEST(OrcaStageCursors, EdgesAreSeenOnceAndTilesAreTheLayouts)
       EXPECT_TRUE(apart(r, l->page_button));
   }
   for (const StageCursors::Layout* l : {&StageCursors::BrawlLayout(),
-                                       &StageCursors::BrawlRankedLayout(),
-                                       &StageCursors::PPlusLayout()})
+                                       &StageCursors::BrawlRankedLayout()})
   {
     for (const StageCursors::Point& p : l->start)
     {

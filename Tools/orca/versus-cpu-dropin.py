@@ -3,7 +3,7 @@
 # that has CPUs (ORCA.md "No CPUs online"), over a real service dev room. Runs two Orca processes,
 # headless and muted.
 #
-#   Tools/orca/versus-cpu-dropin.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>]
+#   Tools/orca/versus-cpu-dropin.py <dolphin-emu-nogui> <disc>
 #
 # 1. The host goes to Group > Brawl's character select, makes CPUs of panels 2 and 3, picks, and
 #    waits there.
@@ -32,28 +32,20 @@ import threading
 import time
 
 if len(sys.argv) < 3:
-    sys.exit("usage: versus-cpu-dropin.py <nogui> <disc> [--pplus <dol>]")
+    sys.exit("usage: versus-cpu-dropin.py <nogui> <disc>")
 BIN, DISC = sys.argv[1], sys.argv[2]
-PPLUS = sys.argv[sys.argv.index("--pplus") + 1] if "--pplus" in sys.argv else None
 ROOM = "vcd" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))
 WORK = tempfile.mkdtemp(prefix="orca-versus-cpu-dropin-")
 T0 = time.time()
 
 # The host's presses: Group > Brawl, A on panel 2's and panel 3's player-type buttons (two CPUs),
-# then up into the grid and a pick. The hand takes 18 frames a panel in Brawl, 15 in Project+.
-if PPLUS:
-    HOST_INPUT = ["@scBoot mash 30 99999 1 40 A",
-                  "@muMenuMain:1 120 123 1 A", "@muMenuMain:1 170 173 1 A",
-                  "@scSelctCharacter:1 60 74 1 SX=255", "@scSelctCharacter:1 100 103 1 A",
-                  "@scSelctCharacter:1 110 124 1 SX=255", "@scSelctCharacter:1 150 153 1 A",
-                  "@scSelctCharacter:1 170 194 1 SY=255", "@scSelctCharacter:1 220 223 1 A"]
-else:
-    HOST_INPUT = ["@scStrap mash 30 99999 1 40 A", "@scBoot mash 30 99999 1 40 A",
-                  "@scTitle mash 30 99999 1 40 A",
-                  "@muMenuMain:1 120 123 1 A", "@muMenuMain:1 170 173 1 A",
-                  "@scSelctCharacter:1 60 77 1 SX=255", "@scSelctCharacter:1 100 103 1 A",
-                  "@scSelctCharacter:1 110 127 1 SX=255", "@scSelctCharacter:1 150 153 1 A",
-                  "@scSelctCharacter:1 170 210 1 SY=255", "@scSelctCharacter:1 230 233 1 A"]
+# then up into the grid and a pick. The hand takes 18 frames a panel.
+HOST_INPUT = ["@scStrap mash 30 99999 1 40 A", "@scBoot mash 30 99999 1 40 A",
+              "@scTitle mash 30 99999 1 40 A",
+              "@muMenuMain:1 120 123 1 A", "@muMenuMain:1 170 173 1 A",
+              "@scSelctCharacter:1 60 77 1 SX=255", "@scSelctCharacter:1 100 103 1 A",
+              "@scSelctCharacter:1 110 127 1 SX=255", "@scSelctCharacter:1 150 153 1 A",
+              "@scSelctCharacter:1 170 210 1 SY=255", "@scSelctCharacter:1 230 233 1 A"]
 # Both Orcas log each panel's kind (an ORCA_UX_PROBE watch; ORCA_TEST_DEV_GAME allows it).
 WATCH = os.path.join(WORK, "watch.txt")
 with open(WATCH, "w") as f:
@@ -93,8 +85,6 @@ class Orca:
             "ORCA_INPUT": input_path,
             "ORCA_SCENES": "1",
         }
-        if PPLUS:
-            env["ORCA_PROFILE"] = os.environ.get("ORCA_PROFILE", "PPLUS32")
         # A local rooms stack (ORCA_SITE) and the fresh start's knobs (ORCA.md "Fresh starts"). By
         # default the friend joins in place: a fresh start would leave the host's Versus select,
         # CPUs and all, for With Friends'.
@@ -107,10 +97,7 @@ class Orca:
         args = ["nice", "-n", "10", BIN, "-p", "headless", "-u", user, "-v", "Null",
                 "-C", "Dolphin.DSP.Backend=No Audio Output",
                 "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Options.Verbosity=2"]
-        if PPLUS:
-            args += ["-C", f"Dolphin.Core.DefaultISO={DISC}", "-e", PPLUS]
-        else:
-            args += ["-e", DISC]
+        args += ["-e", DISC]
         self.log_path = os.path.join(WORK, f"{name}.log")
         self.err = open(self.log_path, "w")
         while os.getloadavg()[0] >= 20:

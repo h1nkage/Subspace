@@ -63,7 +63,6 @@ struct GpuFace
 };
 std::array<GpuFace, FACES> s_gpu;
 std::atomic<int> s_faces_ready{0};
-std::atomic<Look> s_look{Look::Brawl};
 
 constexpr const char* SIGNAL_FILE = "menu/wifi/wifi_friend_list_en.brres";
 constexpr int SIGNALS = 5;
@@ -455,11 +454,6 @@ Paint PaintOf(Tone tone)
             white_bottom, Rgb(0, 60, 10)};
   case Tone::Panel:
   default:
-    if (CurrentLook() == Look::ProjectPlus)
-    {
-      return {Rgb(28, 174, 128, 0.97f), Rgb(8, 122, 88, 0.97f), Rgb(22, 30, 30),
-              Rgb(4, 8, 8), Rgb(0, 0, 0), white, Rgb(222, 244, 236), Rgb(0, 30, 22), 0.1f};
-    }
     return {Rgb(182, 104, 110, 0.96f), Rgb(120, 56, 62, 0.96f), Rgb(252, 250, 250),
             Rgb(194, 188, 188), Rgb(18, 8, 8), Rgb(255, 252, 240), Rgb(246, 224, 168),
             Rgb(30, 10, 10)};
@@ -610,34 +604,15 @@ TextLook TitleLook(float unit, float size)
   TextLook look;
   look.face = Face::Heavy;
   look.px = std::max(1.0f, size * unit);
-  if (CurrentLook() == Look::ProjectPlus)
-  {
-    look.top = Rgb(240, 248, 248);
-    look.bottom = Rgb(96, 226, 196);
-    look.outline_colour = Rgb(0, 0, 0);
-  }
-  else
-  {
-    look.top = Rgb(255, 250, 226);
-    look.bottom = Rgb(238, 186, 72);
-    look.outline_colour = Rgb(22, 8, 8);
-  }
+  look.top = Rgb(255, 250, 226);
+  look.bottom = Rgb(238, 186, 72);
+  look.outline_colour = Rgb(22, 8, 8);
   look.outline = std::max(1.0f, look.px * 0.085f);
   look.shadow = ImVec2(look.px * 0.03f, look.px * 0.07f);
   look.shadow_colour = IM_COL32(0, 0, 0, 120);
   look.italic = 0.1f;
   look.tracking = look.px * 0.01f;
   return look;
-}
-
-void SetLook(Look look)
-{
-  s_look.store(look, std::memory_order_relaxed);
-}
-
-Look CurrentLook()
-{
-  return s_look.load(std::memory_order_relaxed);
 }
 
 void SetGameDisc(std::string path)
@@ -1423,22 +1398,20 @@ Box GameTimer(ImDrawList* dl, ImVec2 centre, float unit, int seconds, double now
   const std::string text = fmt::format("{}:{:02}", seconds / 60, seconds % 60);
   TextLook look = TitleLook(unit, size);
   look.shadow = ImVec2(0, 0);
-  const bool pplus = CurrentLook() == Look::ProjectPlus;
   ImU32 edge = 0;
   if (lettering == Lettering::Band)
   {
     look.italic = 0.2f;
-    look.top = pplus ? Rgb(210, 255, 238) : Rgb(255, 150, 80);
-    look.bottom = pplus ? Rgb(14, 140, 108) : Rgb(240, 70, 36);
-    look.outline_colour = pplus ? Rgb(6, 30, 28) : Rgb(255, 255, 255);
-    if (!pplus)
-      edge = Rgb(70, 20, 10);
+    look.top = Rgb(255, 150, 80);
+    look.bottom = Rgb(240, 70, 36);
+    look.outline_colour = Rgb(255, 255, 255);
+    edge = Rgb(70, 20, 10);
   }
   else
   {
     look.italic = 0.25f;
-    look.top = pplus ? Rgb(150, 162, 164) : Rgb(176, 112, 104);
-    look.bottom = pplus ? Rgb(118, 132, 134) : Rgb(156, 94, 88);
+    look.top = Rgb(176, 112, 104);
+    look.bottom = Rgb(156, 94, 88);
     look.outline = 0;
   }
   if (seconds <= 5)
@@ -1817,7 +1790,7 @@ void NameStroke(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 colour)
 
 ImU32 Accent()
 {
-  return CurrentLook() == Look::ProjectPlus ? Rgb(110, 236, 204) : Rgb(250, 204, 92);
+  return Rgb(250, 204, 92);
 }
 
 TextLook InkLook(float unit, float size, Tone tone)

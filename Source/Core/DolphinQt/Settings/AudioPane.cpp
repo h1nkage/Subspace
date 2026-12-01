@@ -195,6 +195,10 @@ void AudioPane::CreateWidgets()
   m_speed_up_mute_enable = new ConfigBool(tr("Mute When Disabling Speed Limit"),
                                           Config::MAIN_AUDIO_MUTE_ON_DISABLED_SPEED_LIMIT);
 
+  m_disable_music = new ConfigBool(tr("Disable Music"), Config::MAIN_DISABLE_MUSIC);
+
+  m_jp_voices = new ConfigBool(tr("Use JP Voices"), Config::MAIN_JP_VOICES);
+
   // Create a horizontal layout for the slider + value label
   auto* buffer_layout = new QHBoxLayout;
   buffer_layout->addWidget(new ConfigSliderLabel(tr("Audio Buffer Size:"), audio_buffer_size));
@@ -205,7 +209,9 @@ void AudioPane::CreateWidgets()
   playback_layout->addWidget(m_audio_fill_gaps, 1, 0);
   playback_layout->addWidget(m_audio_preserve_pitch, 2, 0);
   playback_layout->addWidget(m_speed_up_mute_enable, 3, 0);
-  playback_layout->setRowStretch(4, 1);
+  playback_layout->addWidget(m_disable_music, 4, 0);
+  playback_layout->addWidget(m_jp_voices, 5, 0);
+  playback_layout->setRowStretch(6, 1);
   playback_box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
   // Wiimote Audio Routing
@@ -426,6 +432,13 @@ void AudioPane::AddDescriptions()
   static const char TR_SPEED_UP_MUTE_DESCRIPTION[] =
       QT_TR_NOOP("Mutes the audio when overriding the emulation speed limit (default hotkey: Tab). "
                  "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
+  static const char TR_DISABLE_MUSIC_DESCRIPTION[] = QT_TR_NOOP(
+      "Disables music on this computer only.<br><br><dolphin_emphasis>Requires the HLE DSP "
+      "engine when playing offline.</dolphin_emphasis>");
+  static const char TR_JP_VOICES_DESCRIPTION[] = QT_TR_NOOP(
+      "Japanese voice clips will be used on this computer only.<br><br><dolphin_emphasis>Requires "
+      "jp-voices.brsar. Ensure the file is in the User folder and named correctly.<br>Requires "
+      "the HLE DSP engine when playing offline.</dolphin_emphasis>");
 
   m_dsp_combo->SetTitle(tr("DSP Emulation Engine"));
   m_dsp_combo->SetDescription(tr(TR_DSP_DESCRIPTION));
@@ -460,6 +473,12 @@ void AudioPane::AddDescriptions()
 
   m_speed_up_mute_enable->SetTitle(tr("Mute When Disabling Speed Limit"));
   m_speed_up_mute_enable->SetDescription(tr(TR_SPEED_UP_MUTE_DESCRIPTION));
+
+  m_disable_music->SetTitle(tr("Disable Music"));
+  m_disable_music->SetDescription(tr(TR_DISABLE_MUSIC_DESCRIPTION));
+
+  m_jp_voices->SetTitle(tr("Use JP Voices"));
+  m_jp_voices->SetDescription(tr(TR_JP_VOICES_DESCRIPTION));
 
   m_audio_fill_gaps->SetTitle(tr("Fill Audio Gaps"));
   m_audio_fill_gaps->SetDescription(tr(TR_FILL_AUDIO_GAPS_DESCRIPTION));

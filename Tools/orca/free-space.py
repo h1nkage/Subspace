@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # free-space.py: proves the match block and the code caves of Core/Orca/Games/Brawl/FreeSpace.h free in Brawl
-# or Project+ (ORCA.md "Free space"), headless and muted, one Orca at a time.
+# (ORCA.md "Free space"), headless and muted, one Orca at a time.
 #
-#   Tools/orca/free-space.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>] [--keep]
+#   Tools/orca/free-space.py <dolphin-emu-nogui> <disc> [--keep]
 #
 # Two runs of one scripted loop through every scene Orca's online play visits: boot, PLAY ONLINE >
 # With Anyone > Casual, B out of the character select (Orca's back out), Ranked, two whole matches
 # with their results, B out, the top page, Group > Brawl, B out.
 #   observe  watches every word of the block and every 64th byte of the caves at every frame
-#            boundary, and dumps MEM1 at 16 points and MEM2 at 5 (6 in Project+);
+#            boundary, and dumps MEM1 at 16 points and MEM2 at 5;
 #   trap     the same, after filling the block and every cave with illegal instructions (primary
 #            opcode 0, each word different) 5 frames into the first scene, once sora_scene is
 #            loaded; with a drop-in keyframe test (ORCA_KEYFRAME_TEST) in the first match.
@@ -30,11 +30,10 @@ import tempfile
 import time
 
 if len(sys.argv) < 3:
-    sys.exit("usage: free-space.py <nogui> <disc> [--pplus <dol>] [--keep]")
+    sys.exit("usage: free-space.py <nogui> <disc> [--keep]")
 BIN, DISC = sys.argv[1], sys.argv[2]
-PPLUS = sys.argv[sys.argv.index("--pplus") + 1] if "--pplus" in sys.argv else None
 KEEP = "--keep" in sys.argv
-GAME = "pplus" if PPLUS else "brawl"
+GAME = "brawl"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WORK = tempfile.mkdtemp(prefix="orca-free-space-")
 T0 = time.time()
@@ -70,31 +69,18 @@ def sentinel(address):
 
 # ---- The loop ----
 
-if PPLUS:
-    # Project+ boots to its main menu's top page, as Brawl (PPLUS32.patches).
-    CSS = ["scSelctCharacter:2", "scSelctCharacter:3", "scSelctCharacter:4", "scSelctCharacter:5"]
-    BOOT = []
-    FIRST = 120
-    PICK = [(60, 1, "A"), (70, 2, "A"), (140, 1, "A"), (150, 2, "A"), (200, 1, "START")]
-    UP_FRAMES = (90, 116)
-    SSS1 = ["@scSelStage:1 40 44 1 SY=255", "@scSelStage:1 60 63 1 A"]
-    FUZZ_FROM = 300
-    EXIT_AFTER = 13000
-    KEYFRAME_AT = 4000
-    CSS_POINTS = ["scSelctCharacter:1 100 css-casual mem2"]
-else:
-    CSS = ["scSelctCharacter:2", "scSelctCharacter:3", "scSelctCharacter:4", "scSelctCharacter:5"]
-    BOOT = ["@scStrap mash 30 99999 1 40 A", "@scBoot mash 30 99999 1 40 A",
-            "@scTitle mash 30 99999 1 40 A"]
-    FIRST = 120
-    PICK = [(53, 1, "A"), (83, 2, "A"), (173, 1, "A"), (193, 2, "A"), (233, 1, "START")]
-    UP_FRAMES = (113, 153)
-    # Up to the top row, one step left onto Battlefield (1, not 0: 0 reads as neutral), A.
-    SSS1 = ["@scSelStage:1 35 73 1 SY=255", "@scSelStage:1 75 78 1 SX=1", "@scSelStage:1 95 98 1 A"]
-    FUZZ_FROM = 400
-    EXIT_AFTER = 22000
-    KEYFRAME_AT = 5000
-    CSS_POINTS = ["scSelctCharacter:1 100 css-casual"]
+CSS = ["scSelctCharacter:2", "scSelctCharacter:3", "scSelctCharacter:4", "scSelctCharacter:5"]
+BOOT = ["@scStrap mash 30 99999 1 40 A", "@scBoot mash 30 99999 1 40 A",
+        "@scTitle mash 30 99999 1 40 A"]
+FIRST = 120
+PICK = [(53, 1, "A"), (83, 2, "A"), (173, 1, "A"), (193, 2, "A"), (233, 1, "START")]
+UP_FRAMES = (113, 153)
+# Up to the top row, one step left onto Battlefield (1, not 0: 0 reads as neutral), A.
+SSS1 = ["@scSelStage:1 35 73 1 SY=255", "@scSelStage:1 75 78 1 SX=1", "@scSelStage:1 95 98 1 A"]
+FUZZ_FROM = 400
+EXIT_AFTER = 22000
+KEYFRAME_AT = 5000
+CSS_POINTS = ["scSelctCharacter:1 100 css-casual"]
 CASUAL_CSS = "scSelctCharacter:1"
 RANKED_CSS, NEXT_CSS, OUT_CSS, VERSUS_CSS = CSS
 
@@ -168,13 +154,11 @@ def run(mode):
     }
     if trap:
         env["ORCA_KEYFRAME_TEST"] = str(KEYFRAME_AT)
-    if PPLUS:
-        env["ORCA_PROFILE"] = "PPLUS32"
     args = [BIN, "-p", "headless", "-u", user, "-v", "Null",
             "-C", "Dolphin.DSP.Backend=No Audio Output", "-C", "Dolphin.DSP.Volume=0",
             "-C", "Logger.Options.Verbosity=4", "-C", "Logger.Options.WriteToConsole=True",
             "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Logs.POWERPC=True"]
-    args += (["-C", f"Dolphin.Core.DefaultISO={DISC}", "-e", PPLUS] if PPLUS else ["-e", DISC])
+    args += ["-e", DISC]
     log_path = os.path.join(WORK, f"{mode}.log")
     with open(log_path, "w") as out:
         try:
@@ -212,7 +196,7 @@ def main():
     # The same game in both runs.
     if scenes(observe_log) != scenes(trap_log):
         failures.append("the scene timelines differ")
-    want = len(CSS) + (2 if PPLUS else 1)
+    want = len(CSS) + 1
     if sum(1 for s in scenes(observe_log) if s[2] == "scSelctCharacter") < want:
         failures.append("the loop did not reach every character select")
     for log_text, mode in ((observe_log, "observe"), (trap_log, "trap")):

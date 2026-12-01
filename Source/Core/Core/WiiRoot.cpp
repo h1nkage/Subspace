@@ -270,6 +270,24 @@ bool WiiRootIsTemporary()
   return !s_temp_wii_root.empty();
 }
 
+void SeedStandardSave()
+{
+  const SConfig& config = SConfig::GetInstance();
+  const u64 title_id = config.GetTitleID();
+  const std::string standard =
+      File::GetSysDirectory() + "Subspace/Saves/" + config.GetGameID();
+  if (title_id == 0 || !File::IsDirectory(standard + "/data"))
+    return;
+  const std::string data = Common::GetTitleDataPath(title_id, Common::FromWhichRoot::Configured);
+  if (File::IsDirectory(data) && !File::ScanDirectoryTree(data, false).children.empty())
+    return;
+  const std::string title = Common::GetTitlePath(title_id, Common::FromWhichRoot::Configured);
+  if (File::CreateDirs(title) && File::Copy(standard, title, true))
+    NOTICE_LOG_FMT(CORE, "Copied the standard save {} into {}", standard, title);
+  else
+    WARN_LOG_FMT(CORE, "Couldn't copy the standard save {} into {}", standard, title);
+}
+
 void BackupWiiSettings()
 {
   // Back up files which Dolphin can modify at boot, so that we can preserve the original contents.

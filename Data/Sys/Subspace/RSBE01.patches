@@ -57,8 +57,7 @@
 # hides them without a connection: nteGlobal's button flags) and nothing here shows them.
 #
 # Found under the harness (ORCA_UX_PROBE watches, RAM dumps and Dolphin's disassembler) with
-# sora_menu_main.rel loaded at 0x81163780 (text at 0x8116384C); Project+'s own copy of the module
-# sits 0x1480 higher (PPLUS32.patches).
+# sora_menu_main.rel loaded at 0x81163780 (text at 0x8116384C).
 #
 # The cursor table of muProcTop (the top page's six buttons: 0 Group, 1 Solo, 2 Wi-Fi, 3 Vault,
 # 4 Options, 5 Data) is the game's own again: Group moves down onto the button.
@@ -196,8 +195,7 @@
 # 31 its Team Battle (sqNetAnyTeamMelee): none of them is ever entered, so no online scene, no
 # network thread, no DWC. The code itself stays as the menu wrote it: Orca reads it (30 Casual, 31
 # Ranked, 24-27 Friends). 28 is a guard; 24-27 already point at the block's address (the friend
-# list's entry, which the block replaces). Project+ keeps Brawl's sora_scene, so its file has the
-# same groups.
+# list's entry, which the block replaces).
 80701A04 806DC8C8 806DC8C8    # code 24 (guard: the block below)
 80701A08 806DC8C8 806DC8C8    # code 25 (guard)
 80701A0C 806DC8C8 806DC8C8    # code 26 (guard)
@@ -281,12 +279,11 @@ end
 
 # "Controller Input Lag Fix" [Magus], the line `C202AD8C 00000002 7C630214 3863FBFC` of the
 # community "Global Brawl Netplay Settings" code in Dolphin's GameSettings/RSBE01.ini ("disables
-# ... controller input lag"), which Project+ also ships in its codeset (so PPLUS32.patches doesn't
-# carry it). The code at 0x8002AD88 copies one pad's 0x40-byte status out for the game (r4 the
+# ... controller input lag"). The code at 0x8002AD88 copies one pad's 0x40-byte status out for the game (r4 the
 # port, r5 the destination, r0 = port * 0x40) from the array at r3 + 0x444; the Gecko code inserts
 # `subi r3, r3, 0x404` after its `add`, so it copies from the array at r3 + 0x40, which is a frame
-# newer: vanilla Brawl answers a press a frame sooner, as Project+ does (its first changed image is
-# the copy of press+3 instead of press+4). Here the same addresses come from the copy's own
+# newer: vanilla Brawl answers a press a frame sooner (its first changed image is the copy of
+# press+3 instead of press+4). Here the same addresses come from the copy's own
 # displacements (0x444.. -> 0x40..), in place, with no code cave: nothing else reads r3 before
 # `li r3, 1; blr`. The stores between the loads are guard words, so the group is one run of 45 and
 # lands once, at boot, whole. Emulated code: both players run it (the file is in the lobby key), and
@@ -337,8 +334,7 @@ end
 8002AE38 80030480 8003007C    # lwz   r0, 0x480(r3) -> 0x7C(r3)
 8002AE3C 9005003C 9005003C    # stw   r0, 0x3C(r5) (guard only)
 
-# Project+'s "Move v-sync call for Brawl/PM" [hannesmann, Dan Salvato, Achilles], the same two words
-# (Source/Extras/Netplay.asm on Project+'s SD card). Brawl's frame function (0x80023AE4) waits for a
+# "Move v-sync call for Brawl/PM" [hannesmann, Dan Salvato, Achilles], the same two words. Brawl's frame function (0x80023AE4) waits for a
 # retrace before it draws: the beq at 0x80023B88 goes back to VIWaitForRetrace (0x801E892C) while no
 # XFB slot is free. Moved, it never waits there and waits once at the end instead, so each frame is
 # drawn and copied right after the game's logic, about 13 ms sooner (ORCA.md "Input latency"). Both
@@ -474,11 +470,11 @@ end
 # leaving the page stores what was there. Menu code only, run while the page is open: nothing per
 # frame, nothing in a match. Left's limit is `cmplwi r0, 100; bge` (stop at or over it); right's
 # was `cmpwi r0, 0; beq`, now `ble`, so a value under the limit only ever comes up to it (never
-# below 0 into the u16's top). The words checked in RAM on the Sound page, Brawl and Project+,
+# below 0 into the u16's top). The words checked in RAM on the Sound page,
 # 2026-10-07. The game's only other calls to 0x80076F30 are its init, its reset to the defaults and
-# a save's load (0x8004C7F0, 0x8004E294, 0x8004ECB8), and Project+'s codeset makes none.
+# a save's load (0x8004C7F0, 0x8004E294, 0x8004ECB8).
 # To clamp instead of lock (10 to 90, so some balance stays but no end mutes anyone): 2800005A for
-# left's limit and 2C00000A for right's, in both files (the Project+ lines are these + 0x1480).
+# left's limit and 2C00000A for right's.
 8117B43C A003066C A003066C    # lhz    r0, 0x66C(r3) (the slider's value; guard)
 8117B440 28000064 28000032    # cmplwi r0, 100 -> 50: left stops at 50
 8117B444 408000B4 408000B4    # bge    0x8117B4F8 (to the right check; guard)
@@ -492,8 +488,7 @@ end
 # "No Tripping" [Phantom Wings], the line `0489E910 FFE0F090` of the community "Global Brawl Netplay
 # Settings" code in Dolphin's GameSettings/RSBE01.ini ("disables tripping"), the competitive and
 # netplay standard. A session runs no Gecko codes (Profile.cpp: MAIN_ENABLE_CHEATS off), so through
-# 0.3.39 Brawl in Orca tripped at random. Project+ has no tripping of its own, so PPLUS32.patches
-# doesn't carry it. The trip check (0x8089E820, in sora_melee, which stays loaded from boot) fetches
+# 0.3.39 Brawl in Orca tripped at random. The trip check (0x8089E820, in sora_melee, which stays loaded from boot) fetches
 # the trip rate param (0xDB3) into f31 and returns true when rate * (chance + f30) beats a random
 # number (0x8003FB64), and false without drawing one when that product is 0. The Gecko word makes
 # the rate f30, the call's own float argument, which is 0: with it the fight never draws there (a

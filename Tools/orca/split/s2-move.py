@@ -44,7 +44,7 @@ app state or file I/O back in Games/Brawl).
 
 What is rewritten (tracked files only; docs (*.md), ORCA_NOTES and the forbidden-calls baseline are
 left alone: the baseline is reviewed by a person, and notes are history):
-  - `Orca/UX/<Module>.<ext>` -> `Orca/Games/Brawl/<Module>.<ext>` (RankedPPlus: Games/Brawl/PPlus/)
+  - `Orca/UX/<Module>.<ext>` -> `Orca/Games/Brawl/<Module>.<ext>`
     in Source/** and Tools/orca/** (includes, CMake lists, layer tests, free-space.py);
   - `Orca/<Game>Test.cpp` -> `Orca/Games/Brawl/<Game>Test.cpp` (tests' CMake list, layer tests);
   - `Orca/Game/<file>` -> `Orca/Engine/<file>` (the engine folder's first name; git mv too);
@@ -71,7 +71,7 @@ GAME_TESTS_DIR = TESTS + "Games/Brawl/"
 # relative to Orca/Games/Brawl/.
 MODULES = {
     "BrawlStages": "", "CharOrder": "", "CssTitle": "", "NameTags": "", "OnlineMenu": "",
-    "OnlineRules": "", "OnlineSeats": "", "RankedPPlus": "PPlus/", "StageCursors": "",
+    "OnlineRules": "", "OnlineSeats": "", "StageCursors": "",
     "Queue": "", "RankedSet": "", "Results": "", "FreeSpace": "", "MatchBlock": "",
     "SetBlock": "", "MenuText": "", "NativeText": "", "Relabel": "",
 }
@@ -110,9 +110,9 @@ MOVED_STATE_RE = re.compile(r"\b(s_solo_ready|s_on_solo_css|s_on_queue_css|s_cle
                             r"s_last_timeout_mine|TimeoutTracker|File::\w+|OwnControlsPath)\b")
 
 LAYERS_OLD = """\
-# Game logic: hardcoded Brawl rev 2 / Project+ memory.
+# Game logic: hardcoded Brawl rev 2 memory.
 game-logic        Source/Core/Core/Orca/UX/{BrawlStages,CharOrder,CssTitle,NameTags,OnlineMenu}.*
-game-logic        Source/Core/Core/Orca/UX/{OnlineRules,OnlineSeats,RankedPPlus,StageCursors}.*
+game-logic        Source/Core/Core/Orca/UX/{OnlineRules,OnlineSeats,StageCursors}.*
 # ...carrying competitive policy until S2 splits it out: the queue's ready/timer/skip machine,
 # ranked stocks and minutes (RankedSet), and the winner and set result the room rates (Results).
 game-logic        Source/Core/Core/Orca/UX/{Queue,RankedSet,Results}.* review
@@ -123,7 +123,7 @@ game-logic        Source/Core/Core/Orca/UX/{FreeSpace,MatchBlock,SetBlock}.*
 game-logic        Source/Core/Core/Orca/UX/{MenuText,NativeText,Relabel}.*
 """
 LAYERS_NEW = """\
-# Game logic (hardcoded Brawl rev 2 / Project+ memory) moved to Orca/Games/Brawl/ in S2 commit 1
+# Game logic (hardcoded Brawl rev 2 memory) moved to Orca/Games/Brawl/ in S2 commit 1
 # (Tools/orca/split/s2-move.py) and is classed by the Games/** rule above: stage flows, rules, name
 # tags, the match block and set block layouts, free space, and the mixed text modules (an engine
 # mechanism carrying game data, classed by the data until S5 moves the mechanism to the engine).

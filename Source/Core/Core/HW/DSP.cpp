@@ -38,6 +38,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/HW/ProcessorInterface.h"
 #include "Core/Orca/Music.h"
+#include "Core/Orca/Voices.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
 
@@ -433,7 +434,7 @@ void DSPManager::UpdateAudioDMA()
     auto& memory = m_system.GetMemory();
     const u32 source = m_audio_dma.current_source_address;
     const void* address = memory.GetPointerForRange(source, 32);
-    if (address && !Orca::Music::On())
+    if (address && (!Orca::Music::On() || Orca::Voices::Active()))
     {
       if (const u8* quiet = Orca::Music::GetShadow().Find(source, static_cast<const u8*>(address)))
         address = quiet;

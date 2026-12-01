@@ -19,7 +19,6 @@
 #include "Core/Orca/Games/Brawl/OnlineMenu.h"
 #include "Core/Orca/Games/Brawl/OnlineRules.h"
 #include "Core/Orca/Games/Brawl/OnlineSeats.h"
-#include "Core/Orca/Games/Brawl/PPlus/RankedPPlus.h"
 #include "Core/Orca/Games/Brawl/Queue.h"
 #include "Core/Orca/Games/Brawl/RankedSet.h"
 #include "Core/Orca/Games/Brawl/Relabel.h"
@@ -120,15 +119,11 @@ void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool 
   RankedSet::Frame(guard, frame, resimulating);
   RankedSet::HudFrame(guard, resimulating);
   ReadResultsFrame(guard, frame);
-  RankedPPlus::Frame(guard, frame, resimulating, ports, alone);
   BrawlStages::FrameHook(guard, resimulating, ports);
   if (!resimulating && Rules::ProfileRuleset() != Rules::Ruleset::None)
   {
     GuardMemory memory(guard);
-    StageCursors::View view = Rules::ProfileRuleset() == Rules::Ruleset::Brawl ?
-                                  BrawlStages::CursorView(memory, ports) :
-                                  RankedPPlus::CursorView(memory, ports, frame);
-    StageCursors::Publish(std::move(view));
+    StageCursors::Publish(BrawlStages::CursorView(memory, ports));
   }
   ProbeFrame(guard, frame);
   if (!resimulating)
@@ -141,8 +136,6 @@ void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool 
         Rumble::Frame(guard, p.port);
     }
   }
-  Kit::SetLook(Rules::ProfileRuleset() == Rules::Ruleset::PPlus ? Kit::Look::ProjectPlus :
-                                                                  Kit::Look::Brawl);
   static const int s_late = [] {
     const char* v = std::getenv("ORCA_UX_TEST_LATE_NAME");
     return v ? std::atoi(v) : -1;
@@ -188,7 +181,6 @@ Rollback::InputGate::Masks BrawlModule::Masks(const Core::CPUThreadGuard& guard)
   Orca::Engine::MergeMasks(masks, Rules::SessionMasks(memory));
   Orca::Engine::MergeMasks(masks, Rules::GateMasks(memory));
   Orca::Engine::MergeMasks(masks, OnlineSeats::GateMasks(memory));
-  Orca::Engine::MergeMasks(masks, RankedPPlus::Masks(memory));
   BrawlStages::GateMasks(guard, &masks);
   Rollback::InputGate::Masks order = CharOrder::GateFrame(guard);
   if (Queue::OwnsStart(guard))
@@ -246,9 +238,6 @@ Orca::Engine::Display BrawlModule::Show()
   d.line_relabelled = words.line != Relabel::LINE_GAME;
   d.legend = words.legend;
   d.tip = Queue::Tip();
-  const RankedPPlus::Lines ranked = RankedPPlus::CurrentLines();
-  d.ranked_set = ranked.set;
-  d.ranked_turn = ranked.turn;
   d.score_line = RankedSet::CurrentScoreLine();
   d.cursors = StageCursors::Current();
   const StageCursors::View& v = d.cursors;

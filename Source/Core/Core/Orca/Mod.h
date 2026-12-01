@@ -73,20 +73,10 @@ enum class Builtin : u8
 {
   None,
   BrawlRev2,
-  BrawlRev2PPlus,
-  BrawlRev2Results,
+  BrawlRev2Results = 3,
 };
 std::optional<Builtin> BuiltinFromName(std::string_view name);
 std::string_view BuiltinName(Builtin builtin);
-
-inline constexpr std::pair<u32, u32> PPLUS_CODESET_REGION{0x80550010, 0x805A0000};
-struct PPlusGuardAddresses
-{
-  u32 rss_exdata = 0x80553594;
-  u32 page_index = 0x80554320;
-  u32 current_page = 0x805518D0;
-  bool operator==(const PPlusGuardAddresses&) const = default;
-};
 
 struct RankedRules
 {
@@ -147,7 +137,6 @@ struct Manifest
   std::optional<u64> save_title;
   std::vector<std::pair<std::string, std::string>> forced;
   Builtin builtin = Builtin::None;
-  std::optional<PPlusGuardAddresses> pplus_guards;
   std::optional<RankedRules> ranked_rules;
   std::vector<std::string> rulesets;
   std::vector<std::string> offers;
@@ -208,8 +197,7 @@ struct GuardWord
   u32 word = 0;
 };
 std::span<const GuardWord> BuiltinGuards(Builtin builtin);
-bool GuardsHold(Builtin builtin, const std::function<std::optional<u32>(u32)>& read,
-                const std::optional<PPlusGuardAddresses>& pplus_guards = std::nullopt);
+bool GuardsHold(Builtin builtin, const std::function<std::optional<u32>(u32)>& read);
 void RefreshGuards(const Core::CPUThreadGuard& guard, std::optional<int> frame = std::nullopt);
 void ResetGuards();
 void NoteGuards(bool held, std::optional<int> frame);

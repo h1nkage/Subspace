@@ -71,7 +71,7 @@ const SetView& TestSet()
     {
       ERROR_LOG_FMT(ROLLBACK,
                     "Character order: ORCA_TEST_CHAR_ORDER={} is not "
-                    "<pplus|brawl>:<game>:<winner port 1-2>[:free|winnerfirst]; ignored",
+                    "brawl:<game>:<winner port 1-2>[:free|winnerfirst]; ignored",
                     spec);
       out = {};
     }
@@ -178,8 +178,6 @@ SetView ReadSet(const GuestMemory& memory)
   const u8 ruleset = m.Read8(base + Block::RULESET);
   if (ruleset == static_cast<u8>(Ruleset::Brawl))
     set.ruleset = Ruleset::Brawl;
-  else if (ruleset == static_cast<u8>(Ruleset::PPlus))
-    set.ruleset = Ruleset::PPlus;
   else
     return {};
   set.game = m.Read8(base + Block::SET_WINS) + m.Read8(base + Block::SET_WINS + 1) + 1;
@@ -438,9 +436,7 @@ bool ParseTestSpec(const std::string& spec, SetView* out)
   const std::string winner = spec.substr(b + 1, c == std::string::npos ? c : c - b - 1);
   const std::string order = c == std::string::npos ? std::string() : spec.substr(c + 1);
   SetView set;
-  if (rules == "pplus")
-    set.ruleset = Ruleset::PPlus;
-  else if (rules == "brawl")
+  if (rules == "brawl")
     set.ruleset = Ruleset::Brawl;
   else
     return false;

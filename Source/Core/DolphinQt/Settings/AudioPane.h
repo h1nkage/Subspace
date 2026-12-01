@@ -73,6 +73,8 @@ private:
   ConfigBool* m_audio_fill_gaps;
   ConfigBool* m_audio_preserve_pitch;
   ConfigBool* m_speed_up_mute_enable;
+  ConfigBool* m_disable_music;
+  ConfigBool* m_jp_voices;
 
   // Wiimote Audio Routing
   QGroupBox* m_wiimote_routing_box = nullptr;

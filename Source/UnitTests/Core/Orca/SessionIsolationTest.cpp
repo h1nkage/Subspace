@@ -79,7 +79,7 @@ TEST_F(OrcaSessionIsolation, ModSessionsStartCleanWithOrWithoutATreeSaveFile)
 
 TEST_F(OrcaSessionIsolation, LegacySeedDecisionIsUnchanged)
 {
-  for (const std::string game : {"RSBE01", "PPLUS32", "PPLUS321"})
+  for (const std::string game : {"RSBE01"})
   {
     Orca::Profile profile;
     profile.game_id = game;

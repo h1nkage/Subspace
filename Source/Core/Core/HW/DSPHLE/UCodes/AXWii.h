@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "Common/CommonTypes.h"
 #include "Core/HW/DSPHLE/UCodes/AX.h"
 #include "Core/Orca/Music.h"
@@ -16,6 +18,7 @@ class AXWiiUCode final : public AXUCode
 {
 public:
   AXWiiUCode(DSPHLE* dsphle, u32 crc);
+  ~AXWiiUCode() override;
 
   void Initialize() override;
   void DoState(PointerWrap& p) override;
@@ -47,11 +50,16 @@ protected:
   u16 m_last_main_volume = 0;
   u16 m_last_aux_volumes[3]{};
 
-  bool m_music_split = false;
-  int m_music_left[32 * 3]{};
-  int m_music_right[32 * 3]{};
+  bool m_speaker_split = false;
+  bool m_music_off = false;
+  bool m_voices_on = false;
+  int m_speaker_minus_left[32 * 3]{};
+  int m_speaker_minus_right[32 * 3]{};
   // Followed with the switch on too, so turning it off during a loop silences that loop.
   Orca::Music::StreamVoices m_stream_voices;
+
+  struct Voices;
+  std::unique_ptr<Voices> m_voices;
 
   // Convert a mixer_control bitfield to our internal representation for that
   // value. Required because that bitfield has a different meaning in some

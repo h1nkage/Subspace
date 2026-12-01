@@ -72,7 +72,7 @@ std::optional<Header> ReadHeader(const GuestMemory& memory)
     return std::nullopt;
   Header h;
   const u8 mode = R8(memory, HDR_MODE), ruleset = R8(memory, HDR_RULESET);
-  if (mode > static_cast<u8>(Mode::Ranked) || ruleset > static_cast<u8>(Ruleset::PPlus))
+  if (mode > static_cast<u8>(Mode::Ranked) || ruleset > static_cast<u8>(Ruleset::Brawl))
     return std::nullopt;
   h.mode = static_cast<Mode>(mode);
   h.ruleset = static_cast<Ruleset>(ruleset);

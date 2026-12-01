@@ -4,8 +4,7 @@
 # local keyframe folder), a third Orca watching them live, then replays of what they recorded.
 # Headless and muted.
 #
-#   Tools/orca/replay-check.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>]
-#                              [--match-seconds N] [--no-watch] [--late-watch S]
+#   Tools/orca/replay-check.py <dolphin-emu-nogui> <disc> [--match-seconds N] [--no-watch] [--late-watch S]
 #                              [--net-delay MS] [--net-jitter MS] [--realtime]
 #                              [--video Metal --shots MS --shot-seconds S] [--relay <site>]
 #                              [--watch-drop S]
@@ -40,9 +39,8 @@ import time
 import replay_stream
 
 if len(sys.argv) < 3:
-    sys.exit("usage: replay-check.py <nogui> <disc> [--pplus <dol>] [--match-seconds N] [--no-watch]")
+    sys.exit("usage: replay-check.py <nogui> <disc> [--match-seconds N] [--no-watch]")
 BIN, DISC = sys.argv[1], sys.argv[2]
-PPLUS = sys.argv[sys.argv.index("--pplus") + 1] if "--pplus" in sys.argv else None
 MATCH_SECONDS = int(sys.argv[sys.argv.index("--match-seconds") + 1]) if "--match-seconds" in sys.argv else 60
 WATCH = "--no-watch" not in sys.argv
 LATE = int(sys.argv[sys.argv.index("--late-watch") + 1]) if "--late-watch" in sys.argv else 30
@@ -85,7 +83,7 @@ def net(side):
         return {"ORCA_TEST_NET_DELAY_MS": DELAY, "ORCA_TEST_NET_JITTER_MS": JITTER}
     return {"ORCA_TEST_NET_DELAY_MS": "0", "ORCA_TEST_NET_JITTER_MS": "0"}
 HERE = os.path.dirname(os.path.abspath(__file__))
-INPUT = os.path.join(HERE, "inputs", "pplus-identity.txt" if PPLUS else "bf-identity.txt")
+INPUT = os.path.join(HERE, "inputs", "bf-identity.txt")
 ROOM = "rpl" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(6))
 WORK = tempfile.mkdtemp(prefix="orca-replay-")
 T0 = time.time()
@@ -117,8 +115,6 @@ class Orca:
         }
         if inputs:
             env["ORCA_INPUT"] = INPUT
-        if PPLUS:
-            env["ORCA_PROFILE"] = "PPLUS32"
         # ORCA_TEST_SNAPSHOT_EVERY=<n>: the session snapshots every n frames, as a slow machine's does
         # (Windows: every 2-4), so rollbacks restore from before frames already recorded.
         for key in ("ORCA_SITE", "SDL_HIDAPI", "SDL_JOYSTICK_HIDAPI", "ORCA_TEST_SNAPSHOT_EVERY"):
@@ -133,10 +129,7 @@ class Orca:
                 "-C", "Dolphin.DSP.Backend=No Audio Output",
                 "-C", "Logger.Logs.ROLLBACK=True", "-C", "Logger.Logs.NETPLAY=True",
                 "-C", "Logger.Logs.CORE=True", "-C", "Logger.Options.Verbosity=2"]
-        if PPLUS:
-            args += ["-C", f"Dolphin.Core.DefaultISO={DISC}", "-e", PPLUS]
-        else:
-            args += ["-e", DISC]
+        args += ["-e", DISC]
         self.err = open(os.path.join(WORK, f"{name}.log"), "w")
         self.proc = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.err, text=True, bufsize=1)

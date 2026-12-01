@@ -36,7 +36,7 @@ constexpr u32 MAGIC = 0x4358464f;  // "OFXC"
 // folder may keep appending old-format records after a newer one rewrote the header.
 constexpr u32 FORMAT = 1;
 // A larger file starts over. Shaders from older builds pile up as the generators change, and the
-// whole file is held in memory (Brawl's and P+'s specialized shaders are about 8 MB).
+// whole file is held in memory.
 constexpr u64 MAX_FILE_SIZE = u64{64} << 20;
 constexpr u32 MAX_RECORD_SIZE = u32{16} << 20;
 // The file stays open for the whole run. A plain open on Windows locks out other processes, so

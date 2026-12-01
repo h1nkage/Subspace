@@ -45,7 +45,6 @@ enum Button : u8
 u8 ButtonsOf(u16 pad_buttons);
 
 constexpr u8 GAME_BRAWL = 1;
-constexpr u8 GAME_PPLUS = 2;
 constexpr u8 GAME_BRAWL_RANKED = 3;
 
 using Orca::Engine::Cursors::Layout;
@@ -55,7 +54,6 @@ using Orca::Engine::Cursors::Tile;
 
 const Layout& BrawlLayout();
 const Layout& BrawlRankedLayout();
-const Layout& PPlusLayout();
 const Layout* LayoutFor(u8 game);
 
 constexpr int NOTHING = -1;

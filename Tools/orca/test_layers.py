@@ -163,7 +163,6 @@ class RealMapTests(unittest.TestCase):
         expect = {
             "Data/Sys/Subspace/RSBE01.patches": ("game-data", False),
             # Profiles carry forced settings and owner-only fields.
-            "Data/Sys/Subspace/PPLUS32.ini": ("engine-sensitive", False),
             "Data/Sys/Subspace/RSBE01.ini": ("engine-sensitive", False),
             "Data/Sys/Subspace/RSBE01.jitwarm": ("game-data", False),
             "Data/Sys/Subspace/Textures/RSBE01/x.png": ("game-data", False),
@@ -177,7 +176,6 @@ class RealMapTests(unittest.TestCase):
             "Data/Sys/GameSettings/GALE01.ini": ("engine", False),
             "Source/Core/Core/Orca/Games/Brawl/OnlineRules.cpp": ("game-logic", False),
             "Source/Core/Core/Orca/Games/Brawl/BrawlStages.h": ("game-logic", False),
-            "Source/Core/Core/Orca/Games/Brawl/PPlus/RankedPPlus.cpp": ("game-logic", False),
             "Source/Core/Core/Orca/Games/Brawl/FreeSpace.h": ("game-logic", False),
             "Source/Core/Core/Orca/Games/Brawl/MenuText.cpp": ("game-logic", False),
             "Source/Core/Core/Orca/UX/RankedSteps.cpp": ("engine", False),

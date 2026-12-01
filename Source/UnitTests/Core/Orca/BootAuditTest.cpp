@@ -121,7 +121,7 @@ protected:
   }
   FileToVerify Entry() const
   {
-    return {path, expected, "Orca: " + path + " is not the loader profile PPLUS32 names"};
+    return {path, expected, "Orca: " + path + " is not the loader profile LAUNCHER names"};
   }
   std::string CachePath() const
   {
@@ -150,7 +150,7 @@ protected:
   void Activate(const std::shared_ptr<Audit>& audit)
   {
     Orca::Profile profile;
-    profile.game_id = "PPLUS32";
+    profile.game_id = "LAUNCHER";
     profile.launcher_hash = expected;
     profile.disc = "RSBE01";
     profile.sd_image_hash = "expected-card-hash";
@@ -526,7 +526,7 @@ TEST_F(OrcaBootAuditDeathTest, FailedAuditRefusesStartAndStartRoomWithoutARoom)
                           failed->Error() == Entry().refusal + " (hash differs: actual mismatch, expected " +
                               expected.substr(0, 8) + ")" &&
                           lines == "orca error profile Subspace: " + path +
-                                       " is not the loader profile PPLUS32 names (hash differs: actual mismatch, expected " +
+                                       " is not the loader profile LAUNCHER names (hash differs: actual mismatch, expected " +
                                        expected.substr(0, 8) + ")\n"
                       ? 0
                       : 1);
@@ -772,7 +772,7 @@ TEST_F(OrcaBootAuditRoomDeathTest, FailedWatchAuditReportsTheProfileRefusalOnce)
         while (std::fgets(buffer, sizeof(buffer), output))
           lines += buffer;
         const std::string refusal = "orca error profile Subspace: " + path +
-                                    " is not the loader profile PPLUS32 names (hash differs: actual differen, expected " +
+                                    " is not the loader profile LAUNCHER names (hash differs: actual differen, expected " +
                                     expected.substr(0, 8) + ")\n";
         const auto first = lines.find(refusal);
         std::_Exit(!HasFailure() && Orca::Status::ExitCode() == 1 &&

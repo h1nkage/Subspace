@@ -329,8 +329,7 @@ TEST_F(OrcaGraphicsSettings, TheShippedProfilesForceNoLiveKey)
 {
   const std::string sys =
       (std::filesystem::path(__FILE__).parent_path() / "../../../../Data/Sys/").string();
-  for (const auto& [id, revision] : {std::pair<const char*, std::optional<u16>>{"RSBE01", 2},
-                                     {"PPLUS32", std::nullopt}})
+  for (const auto& [id, revision] : {std::pair<const char*, std::optional<u16>>{"RSBE01", 2}})
   {
     std::string error;
     const std::optional<Orca::Profile> profile = Orca::LoadProfileFrom(sys, id, revision, &error);

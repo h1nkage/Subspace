@@ -59,18 +59,6 @@ constexpr std::array<Tile, 8> kBrawlRankedTiles{{
     {7, 0, R(24.25f, 7.25f, 29.75f, 13.25f)},
 }};
 
-constexpr std::array<Tile, 9> kPPlusTiles{{
-    {5, 0, R(-15.25f, -11.25f, -8.25f, -3.25f)},
-    {6, 0, R(-6.75f, -11.25f, 0.75f, -3.25f)},
-    {7, 0, R(1.75f, -11.25f, 9.25f, -3.25f)},
-    {8, 0, R(10.25f, -11.25f, 17.75f, -3.25f)},
-    {4, 0, R(-19.75f, -17.75f, -12.25f, -11.25f)},
-    {2, 0, R(-11.25f, -17.75f, -3.75f, -11.25f)},
-    {0, 0, R(-2.75f, -17.75f, 4.75f, -11.25f)},
-    {1, 0, R(5.75f, -17.75f, 13.25f, -11.25f)},
-    {3, 0, R(14.25f, -17.75f, 21.75f, -11.25f)},
-}};
-
 void Map(Layout* l)
 {
   l->u0 = (639.8f - 15.0f) / 1250.0f;
@@ -91,21 +79,6 @@ Layout MakeBrawl()
   l.random_button = R(-5.25f, -21.0f, 15.25f, -17.25f);
   l.random_art = R(-4.9f, -20.7f, 15.0f, -17.4f);
   l.start = {Point{U(-2.0f), U(-16.5f)}, Point{U(9.0f), U(-16.5f)}};
-  Map(&l);
-  return l;
-}
-
-Layout MakePPlus()
-{
-  Layout l;
-  l.game = GAME_PPLUS;
-  l.bounds = R(-31.0f, -23.5f, 31.0f, 20.5f);
-  l.speed = U(1.6f);
-  l.tiles = kPPlusTiles;
-  l.pages = false;
-  l.random_button = R(-16.25f, -23.75f, 3.0f, -19.0f);
-  l.random_art = R(-16.0f, -22.6f, 4.0f, -19.3f);
-  l.start = {Point{U(-6.0f), U(-18.5f)}, Point{U(6.0f), U(-18.5f)}};
   Map(&l);
   return l;
 }
@@ -180,20 +153,12 @@ const Layout& BrawlRankedLayout()
   return l;
 }
 
-const Layout& PPlusLayout()
-{
-  static const Layout l = MakePPlus();
-  return l;
-}
-
 const Layout* LayoutFor(u8 game)
 {
   if (game == GAME_BRAWL)
     return &BrawlLayout();
   if (game == GAME_BRAWL_RANKED)
     return &BrawlRankedLayout();
-  if (game == GAME_PPLUS)
-    return &PPlusLayout();
   return nullptr;
 }
 

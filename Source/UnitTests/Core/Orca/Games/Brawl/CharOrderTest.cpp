@@ -49,14 +49,14 @@ FakeMemory DeadArea()
   return m;
 }
 
-const int PICK_FRAMES = Orca::UX::Rulesets::PPlus2024().order_pick_seconds * 60;
+const int PICK_FRAMES = Orca::UX::Rulesets::Brawl2026().order_pick_seconds * 60;
 SetView WithPick(SetView set)
 {
   set.pick_frames = static_cast<u16>(PICK_FRAMES);
   return set;
 }
 
-const SetView kGame2 = WithPick(SetView{Ruleset::PPlus, 2, 0, Order::WinnerFirst});
+const SetView kGame2 = WithPick(SetView{Ruleset::Brawl, 2, 0, Order::WinnerFirst});
 const SetView kBrawl2 = WithPick(SetView{Ruleset::Brawl, 2, 1, Order::Free});
 
 State St(int game, Step step, int first, u32 since, int elapsed, int locked = 0, int held = 0)
@@ -99,11 +99,11 @@ State Twice(const SetView& set, const CssView& css, const State& state, int fram
 }
 }
 
-TEST(OrcaCharOrder, StartsWithTheWinnerOnAProjectPlusLaterGame)
+TEST(OrcaCharOrder, StartsWithTheWinnerOnALaterGame)
 {
   const State s = Twice(kGame2, Css(), State{}, 1000);
   EXPECT_EQ(s, (St(2, Step::First, 0, 1000, 0)));
-  const State t = Twice(WithPick(SetView{Ruleset::PPlus, 3, 1, Order::WinnerFirst}), Css(), State{}, 50);
+  const State t = Twice(WithPick(SetView{Ruleset::Brawl, 3, 1, Order::WinnerFirst}), Css(), State{}, 50);
   EXPECT_EQ(t.step, Step::First);
   EXPECT_EQ(t.first, 1);
   EXPECT_EQ(t.game, 3);
@@ -111,7 +111,7 @@ TEST(OrcaCharOrder, StartsWithTheWinnerOnAProjectPlusLaterGame)
 
 TEST(OrcaCharOrder, NothingOnGameOneFriendsOrOffTheCharacterSelect)
 {
-  EXPECT_EQ(Twice(WithPick(SetView{Ruleset::PPlus, 1, -1}), Css(), State{}, 10), State{});
+  EXPECT_EQ(Twice(WithPick(SetView{Ruleset::Brawl, 1, -1}), Css(), State{}, 10), State{});
   EXPECT_EQ(Twice(WithPick(SetView{Ruleset::Brawl, 1, -1}), Css(), State{}, 10), State{});
   EXPECT_EQ(Twice(SetView{}, Css(), State{}, 10), State{});
   CssView one = Css();
@@ -148,9 +148,9 @@ TEST(OrcaCharOrder, PickerRibbonSaysWhoseTurnItIs)
 TEST(OrcaCharOrder, StaleOrderClearsOnACharacterSelectItDoesNotApplyTo)
 {
   const State stale = St(2, Step::Done, 0, 5, 7);
-  EXPECT_EQ(Twice(WithPick(SetView{Ruleset::PPlus, 1, -1}), Css(), stale, 10), State{});
+  EXPECT_EQ(Twice(WithPick(SetView{Ruleset::Brawl, 1, -1}), Css(), stale, 10), State{});
   EXPECT_EQ(Twice(SetView{}, Css(), stale, 10), State{});
-  const State next = Twice(WithPick(SetView{Ruleset::PPlus, 3, 1, Order::WinnerFirst}), Css(), stale, 10);
+  const State next = Twice(WithPick(SetView{Ruleset::Brawl, 3, 1, Order::WinnerFirst}), Css(), stale, 10);
   EXPECT_EQ(next, (St(3, Step::First, 1, 10, 0)));
 }
 
@@ -266,7 +266,7 @@ TEST(OrcaCharOrder, GateMasksWhoseTurnItIsNot)
   const auto second = Gate(kGame2, css, St(2, Step::Second, 0, 0, 3));
   EXPECT_EQ(second[0], ALL);
   EXPECT_EQ(second[1], (Mask{START, false, false, 0}));
-  const SetView p2won = WithPick(SetView{Ruleset::PPlus, 2, 1, Order::WinnerFirst});
+  const SetView p2won = WithPick(SetView{Ruleset::Brawl, 2, 1, Order::WinnerFirst});
   const auto first2 = Gate(p2won, css, St(2, Step::First, 1, 0, 3));
   EXPECT_EQ(first2[0], ALL);
   EXPECT_EQ(first2[1].buttons, START);
@@ -344,13 +344,13 @@ TEST(OrcaCharOrder, LAndRAreKeptAtATimeOutAndAFreeWinnersEarlyLockIn)
 
 TEST(OrcaCharOrder, GateIgnoresAStateTheMachineWouldClear)
 {
-  EXPECT_EQ(Gate(WithPick(SetView{Ruleset::PPlus, 3, 0, Order::WinnerFirst}), Css(),
+  EXPECT_EQ(Gate(WithPick(SetView{Ruleset::Brawl, 3, 0, Order::WinnerFirst}), Css(),
                  St(2, Step::First, 0, 0, 0)),
             Rollback::InputGate::Masks{});
-  EXPECT_EQ(Gate(WithPick(SetView{Ruleset::PPlus, 2, 1, Order::WinnerFirst}), Css(),
+  EXPECT_EQ(Gate(WithPick(SetView{Ruleset::Brawl, 2, 1, Order::WinnerFirst}), Css(),
                  St(2, Step::First, 0, 0, 0)),
             Rollback::InputGate::Masks{});
-  EXPECT_EQ(Gate(WithPick(SetView{Ruleset::PPlus, 2, 0, Order::Free}), Css(), St(2, Step::First, 0, 0, 0)),
+  EXPECT_EQ(Gate(WithPick(SetView{Ruleset::Brawl, 2, 0, Order::Free}), Css(), St(2, Step::First, 0, 0, 0)),
             Rollback::InputGate::Masks{});
   EXPECT_EQ(Gate(SetView{}, Css(), St(2, Step::First, 0, 0, 0)), Rollback::InputGate::Masks{});
   EXPECT_EQ(Gate(kGame2, Css(), State{}), Rollback::InputGate::Masks{});
@@ -412,17 +412,17 @@ TEST(OrcaCharOrder, MetaKnightClause)
 TEST(OrcaCharOrder, TestKnob)
 {
   SetView set;
-  ASSERT_TRUE(ParseTestSpec("pplus:2:1", &set));
-  EXPECT_EQ(set, (SetView{Ruleset::PPlus, 2, 0, kLaterGameOrder}));
+  ASSERT_TRUE(ParseTestSpec("brawl:2:1", &set));
+  EXPECT_EQ(set, (SetView{Ruleset::Brawl, 2, 0, kLaterGameOrder}));
   ASSERT_TRUE(ParseTestSpec("brawl:3:2", &set));
   EXPECT_EQ(set, (SetView{Ruleset::Brawl, 3, 1, kLaterGameOrder}));
-  ASSERT_TRUE(ParseTestSpec("pplus:2:1:winnerfirst", &set));
-  EXPECT_EQ(set, (SetView{Ruleset::PPlus, 2, 0, Order::WinnerFirst}));
+  ASSERT_TRUE(ParseTestSpec("brawl:2:1:winnerfirst", &set));
+  EXPECT_EQ(set, (SetView{Ruleset::Brawl, 2, 0, Order::WinnerFirst}));
   ASSERT_TRUE(ParseTestSpec("brawl:2:2:free", &set));
   EXPECT_EQ(set, (SetView{Ruleset::Brawl, 2, 1, Order::Free}));
-  for (const char* bad : {"", "pplus", "pplus:2", "pplus:2:3", "pplus:0:1", "melee:2:1",
-                          "pplus:x:1", "pplus:2:1:", "pplus:200:1", "pplus:2:1:loser",
-                          "pplus:2:1:free:1"})
+  for (const char* bad : {"", "brawl", "brawl:2", "brawl:2:3", "brawl:0:1", "melee:2:1",
+                          "brawl:x:1", "brawl:2:1:", "brawl:200:1", "brawl:2:1:loser",
+                          "brawl:2:1:free:1"})
   {
     EXPECT_FALSE(ParseTestSpec(bad, &set)) << bad;
   }
@@ -432,8 +432,8 @@ TEST(OrcaCharOrder, TheOrderIsOneConstantWinnerFirstByDefault)
 {
   EXPECT_EQ(kLaterGameOrder, Order::WinnerFirst);
   EXPECT_EQ(SetView{}.order, kLaterGameOrder);
-  EXPECT_EQ(FirstPicker(WithPick(SetView{Ruleset::PPlus, 2, 0, Order::Free})), 1);
-  EXPECT_EQ(FirstPicker(WithPick(SetView{Ruleset::PPlus, 2, 0, Order::WinnerFirst})), 0);
+  EXPECT_EQ(FirstPicker(WithPick(SetView{Ruleset::Brawl, 2, 0, Order::Free})), 1);
+  EXPECT_EQ(FirstPicker(WithPick(SetView{Ruleset::Brawl, 2, 0, Order::WinnerFirst})), 0);
   EXPECT_EQ(FirstPicker(WithPick(SetView{Ruleset::Brawl, 2, 1, Order::Free})), 0);
   EXPECT_EQ(FirstPicker(WithPick(SetView{Ruleset::Brawl, 2, 1, Order::WinnerFirst})), 1);
   EXPECT_EQ(FirstPicker(WithPick(SetView{Ruleset::Brawl, 1, -1, Order::Free})), -1);
@@ -462,7 +462,7 @@ TEST(OrcaCharOrder, FreeAsksTheLoserFirstAndTheWinnerMayLockInAnyTime)
 
 TEST(OrcaCharOrder, FreeWinnerWhoWaitsGetsItsOwnTurn)
 {
-  const SetView set = WithPick(SetView{Ruleset::PPlus, 2, 0, Order::Free});
+  const SetView set = WithPick(SetView{Ruleset::Brawl, 2, 0, Order::Free});
   State s = Twice(set, Css(), State{}, 100);
   EXPECT_EQ(s, St(2, Step::First, 1, 100, 0));
   s = Twice(set, Press(Css(), 1, START), s, 150);
@@ -504,12 +504,12 @@ TEST(OrcaCharOrder, ReadsTheSetFromTheMatchBlock)
   m.Write32(base + Block::MAGIC, Block::MAGIC_VALUE);
   m.Write8(base + Block::VERSION, 1);
   m.Write8(base + Block::MODE, Block::MODE_RANKED);
-  m.Write8(base + Block::RULESET, 2);
+  m.Write8(base + Block::RULESET, 1);
   m.Write8(base + Block::SET_LAST_WINNER, 0xFF);
-  EXPECT_EQ(ReadSet(m), (WithPick(SetView{Ruleset::PPlus, 1, -1})));
+  EXPECT_EQ(ReadSet(m), (WithPick(SetView{Ruleset::Brawl, 1, -1})));
   m.Write8(base + Block::SET_WINS + 1, 1);
   m.Write8(base + Block::SET_LAST_WINNER, 1);
-  EXPECT_EQ(ReadSet(m), (WithPick(SetView{Ruleset::PPlus, 2, 1})));
+  EXPECT_EQ(ReadSet(m), (WithPick(SetView{Ruleset::Brawl, 2, 1})));
   m.Write8(base + Block::RULESET, 1);
   m.Write8(base + Block::SET_WINS, 1);
   m.Write8(base + Block::SET_LAST_WINNER, 0);
@@ -621,7 +621,7 @@ TEST(OrcaCharOrder, LockedPortsFollowTheTurns)
   EXPECT_EQ(LockedPorts(kGame2, Css(false, true), St(2, Step::Second, 0, 0, 3)), 0);
   EXPECT_EQ(LockedPorts(kGame2, Css(true, false), St(2, Step::Done, 0, 0, 3)), 1);
   EXPECT_EQ(LockedPorts(kGame2, Css(false, true), St(2, Step::Done, 0, 0, 3)), 2);
-  const SetView p2won = WithPick(SetView{Ruleset::PPlus, 2, 1, Order::WinnerFirst});
+  const SetView p2won = WithPick(SetView{Ruleset::Brawl, 2, 1, Order::WinnerFirst});
   EXPECT_EQ(LockedPorts(p2won, Css(), St(2, Step::Second, 1, 0, 3)), 2);
   EXPECT_EQ(LockedPorts(kBrawl2, Css(), St(2, Step::First, 0, 0, 3)), 0);
   EXPECT_EQ(LockedPorts(kBrawl2, Css(), St(2, Step::First, 0, 0, 3, 2)), 2);
@@ -720,7 +720,7 @@ TEST(OrcaCharOrder, AnchorsAreKeptOnlyOverACharacterWithTheTokenInHand)
   EXPECT_EQ(s.anchored, 1);
   EXPECT_EQ(s.anchor_x[0], 192);
   EXPECT_EQ(s.anchor_y[0], -256);
-  EXPECT_EQ(Twice(WithPick(SetView{Ruleset::PPlus, 3, 0, Order::WinnerFirst}), Css(), s, 7).anchored, 0);
+  EXPECT_EQ(Twice(WithPick(SetView{Ruleset::Brawl, 3, 0, Order::WinnerFirst}), Css(), s, 7).anchored, 0);
 }
 
 TEST(OrcaCharOrder, NoCharacterAtTheAnchorSteersForTheMiddle)
@@ -754,7 +754,7 @@ TEST(OrcaCharOrder, ATokenStillInHandLongAfterBothTurnsIsANoShow)
   const CssView both = InHand(InHand(Css(), 0, kNoCharacter, 0, -10), 1, kNoCharacter, 0, -10);
   EXPECT_EQ(NoShow(kGame2, both, St(2, Step::Done, 0, 0, PICK_FRAMES - 1)), -1);
   EXPECT_EQ(NoShow(kGame2, both, St(2, Step::Done, 0, 0, PICK_FRAMES)), 1);
-  const SetView p2won = WithPick(SetView{Ruleset::PPlus, 2, 1, Order::WinnerFirst});
+  const SetView p2won = WithPick(SetView{Ruleset::Brawl, 2, 1, Order::WinnerFirst});
   EXPECT_EQ(NoShow(p2won, both, St(2, Step::Done, 1, 0, PICK_FRAMES)), 0);
   const CssView first = InHand(Css(), 0, kNoCharacter, 0, -10);
   EXPECT_EQ(NoShow(kGame2, first, St(2, Step::Done, 0, 0, PICK_FRAMES)), 0);

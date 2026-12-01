@@ -14,7 +14,6 @@
 #include "Core/Orca/Games/Brawl/MatchBlock.h"
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Games/Brawl/BrawlGame.h"
-#include "Core/Orca/Games/Brawl/PPlus/RankedPPlus.h"
 #include "Core/Orca/Games/Brawl/Rulesets.h"
 #include "Core/Orca/UX/RankedSteps.h"
 #include "Core/Orca/Games/Brawl/StageCursors.h"
@@ -82,40 +81,6 @@ int PosOf(int legal)
   return -1;
 }
 
-FakeMemory Game(std::string_view scene)
-{
-  FakeMemory m;
-  m.Fill(0x805A0060, 4);
-  m.Fill(0x80900000, 0x10);
-  m.Fill(SCENE, 0x400);
-  m.Write32(0x805A0060, 0x80900000);
-  m.Write32(0x80900004, SCENE);
-  m.Write32(SCENE, SCENE_NAME);
-  m.Fill(SCENE_NAME, 0x20);
-  m.Text(SCENE_NAME, scene);
-  m.Write32(SCENE + 0x3AC, TASK);
-  m.Fill(TASK, 0x300);
-  m.Write32(TASK + RankedPPlus::SSS_SELECTED, 0xFFFFFFFF);
-  m.Write32(TASK + RankedPPlus::SSS_CONTROLLER, 0xF0);
-  m.Fill(RankedPPlus::RSS_EXDATA, 0x400, 0x11);
-  for (u32 i = RankedPPlus::PRESET_BYTES; i < RankedPPlus::RSS_EXDATA_SIZE; ++i)
-    m.Write8(RankedPPlus::RSS_EXDATA + i, RankedPPlus::kSwitch03[i]);
-  m.Fill(RankedPPlus::STAGE_STRIKE_TABLE - 1, 0x1F, 0);
-  m.Fill(RankedPPlus::CURRENT_PAGE, 4);
-  m.Fill(0x805A00E0, 4);
-  m.Fill(0x90181300, 0x40);
-  m.Write32(0x805A00E0, 0x90181300);
-  m.Write32(0x90181308, MODE_MELEE);
-  m.Write32(0x90181318, RESULT_INFO);
-  m.Fill(MODE_MELEE, 0x100);
-  m.Fill(RESULT_INFO, 0x24 + 4 * 0x2AC + 4);
-  for (u32 port = 0; port < 4; ++port)
-    m.Write8(RESULT_INFO + 0x24 + port * 0x2AC + 0x01, 3);
-  m.Fill(MatchBlock::BASE, 0x200, 0x3A);
-  m.Write32(MatchBlock::BASE, FreeSpace::kMatchBlockOriginalWord);
-  return m;
-}
-
 void SetScene(FakeMemory& m, std::string_view scene)
 {
   m.Fill(SCENE_NAME, 0x20);
@@ -136,12 +101,6 @@ void SetResult(FakeMemory& m, int winner)
   }
 }
 
-u32 Page0Bits(const FakeMemory& m)
-{
-  return u32(m.Read16(RankedPPlus::STAGE_STRIKE_TABLE + 2)) << 16 |
-         m.Read16(RankedPPlus::STAGE_STRIKE_TABLE + 4);
-}
-
 u32 BitsOf(StageMask legal)
 {
   u32 bits = 0;
@@ -160,37 +119,6 @@ MatchBlock::State Block(const FakeMemory& m)
   return s.value_or(MatchBlock::State{});
 }
 
-FakeMemory RankedSss(u8 coin)
-{
-  FakeMemory m = Game("scSelctCharacter");
-  MatchBlock::Write(
-      m, MatchBlock::State::Fresh(MatchBlock::MODE_RANKED, Ranked::RULESET_PPLUS_2024, coin));
-  RankedPPlus::Apply(m, 1, true);
-  SetScene(m, "scSelStage");
-  return m;
-}
-
-void Aim(FakeMemory& m, int port, int legal)
-{
-  auto c = StageCursors::Read(m);
-  ASSERT_TRUE(c);
-  const StageCursors::Tile* t = StageCursors::TileOf(StageCursors::PPlusLayout(), legal, 0);
-  ASSERT_NE(t, nullptr);
-  c->cursors[port].x = static_cast<s16>((t->rect.x0 + t->rect.x1) / 2);
-  c->cursors[port].y = static_cast<s16>((t->rect.y0 + t->rect.y1) / 2);
-  StageCursors::Write(m, *c);
-}
-
-void AimRandom(FakeMemory& m, int port)
-{
-  auto c = StageCursors::Read(m);
-  ASSERT_TRUE(c);
-  const StageCursors::Rect& r = StageCursors::PPlusLayout().random_button;
-  c->cursors[port].x = static_cast<s16>((r.x0 + r.x1) / 2);
-  c->cursors[port].y = static_cast<s16>((r.y0 + r.y1) / 2);
-  StageCursors::Write(m, *c);
-}
-
 void Hold(FakeMemory& m, int port, u8 buttons)
 {
   auto c = StageCursors::Read(m);
@@ -201,53 +129,9 @@ void Hold(FakeMemory& m, int port, u8 buttons)
   StageCursors::Write(m, *c);
 }
 
-void Press(FakeMemory& m, int port, int legal, u8 button, int* frame)
-{
-  if (legal >= 0)
-    Aim(m, port, legal);
-  Hold(m, port, button);
-  RankedPPlus::Apply(m, ++*frame, true);
-  EXPECT_EQ(RankedPPlus::Apply(m, *frame, true), 0);
-  Hold(m, port, 0);
-  RankedPPlus::Apply(m, ++*frame, true);
-  EXPECT_EQ(RankedPPlus::Apply(m, *frame, true), 0);
-}
-
 constexpr u8 BTN_A = StageCursors::BTN_A;
 constexpr u8 BTN_B = StageCursors::BTN_B;
 constexpr u8 BTN_X = StageCursors::BTN_X;
-}
-
-TEST(OrcaRankedSteps, PPlusGameOneIsOneTwoOneOnTheStartersFromTheCoin)
-{
-  const Ranked::Ruleset& r = Rulesets::PPlus2024();
-  for (int coin = 0; coin < 2; ++coin)
-  {
-    Ranked::SetView v;
-    v.coin = coin;
-    const Ranked::Plan plan = Ranked::PlanGame(r, v);
-    ASSERT_EQ(plan.steps.size(), 3u);
-    EXPECT_EQ(plan.available, r.starters);
-    EXPECT_EQ(plan.steps[0], (Ranked::Step{StepKind::Strike, static_cast<u8>(coin), 1, false, 30}));
-    EXPECT_EQ(plan.steps[1],
-              (Ranked::Step{StepKind::Strike, static_cast<u8>(1 - coin), 2, false, 30}));
-    EXPECT_EQ(plan.steps[2], (Ranked::Step{StepKind::Pick, static_cast<u8>(coin), 1, false, 10}));
-  }
-}
-
-TEST(OrcaRankedSteps, PPlusLaterGamesWinnerStrikesTwoLoserPicksWithFullDsr)
-{
-  const Ranked::Ruleset& r = Rulesets::PPlus2024();
-  Ranked::SetView v;
-  v.game = 3;
-  v.last_winner = 1;
-  v.won_on = {0x0001, 0x0004};
-  const Ranked::Plan plan = Ranked::PlanGame(r, v);
-  ASSERT_EQ(plan.steps.size(), 2u);
-  EXPECT_EQ(plan.steps[0], (Ranked::Step{StepKind::Strike, 1, 2, false, 30}));
-  EXPECT_EQ(plan.steps[1], (Ranked::Step{StepKind::Pick, 0, 1, false, 30}));
-  EXPECT_EQ(plan.available, r.All() & ~StageMask{0x0001});
-  EXPECT_EQ(Ranked::Allowed(plan, 1, 0x0006), r.All() & ~StageMask{0x0007});
 }
 
 TEST(OrcaRankedSteps, BrawlBanIsOptionalMetaKnightAndIceClimbersClauses)
@@ -274,18 +158,6 @@ TEST(OrcaRankedSteps, BrawlBanIsOptionalMetaKnightAndIceClimbersClauses)
   EXPECT_EQ(Ranked::PlanGame(r, v).steps.size(), 3u);
 }
 
-TEST(OrcaRankedSteps, TimerDefaultsTakeTheFirstStagesInListOrder)
-{
-  const Ranked::Ruleset& r = Rulesets::PPlus2024();
-  Ranked::SetView v;
-  const Ranked::Plan plan = Ranked::PlanGame(r, v);
-  EXPECT_EQ(Ranked::DefaultStrikes(plan, 0, 0, 0), 0x0001);
-  EXPECT_EQ(Ranked::DefaultStrikes(plan, 1, 0x0001, 0), 0x0006);
-  EXPECT_EQ(Ranked::DefaultStrikes(plan, 1, 0x0001, 1), 0x0002);
-  EXPECT_EQ(Ranked::DefaultPick(plan, 2, 0x0007), 3);
-  EXPECT_EQ(Ranked::StepFrames(r, plan.steps[0]), 30u * 60 + 180);
-}
-
 TEST(OrcaRankedSteps, CoinIsFairAndTheSameEverywhere)
 {
   int ones = 0;
@@ -296,11 +168,38 @@ TEST(OrcaRankedSteps, CoinIsFairAndTheSameEverywhere)
   EXPECT_EQ(MatchBlock::CoinFromCode("K7Q2"), MatchBlock::CoinFromCode("K7Q2"));
 }
 
+FakeMemory Game(std::string_view scene)
+{
+  FakeMemory m;
+  m.Fill(0x805A0060, 4);
+  m.Fill(0x80900000, 0x10);
+  m.Fill(SCENE, 0x400);
+  m.Write32(0x805A0060, 0x80900000);
+  m.Write32(0x80900004, SCENE);
+  m.Write32(SCENE, SCENE_NAME);
+  m.Fill(SCENE_NAME, 0x20);
+  m.Text(SCENE_NAME, scene);
+  m.Write32(SCENE + 0x3AC, TASK);
+  m.Fill(TASK, 0x300);
+  m.Fill(0x805A00E0, 4);
+  m.Fill(0x90181300, 0x40);
+  m.Write32(0x805A00E0, 0x90181300);
+  m.Write32(0x90181308, MODE_MELEE);
+  m.Write32(0x90181318, RESULT_INFO);
+  m.Fill(MODE_MELEE, 0x100);
+  m.Fill(RESULT_INFO, 0x24 + 4 * 0x2AC + 4);
+  for (u32 port = 0; port < 4; ++port)
+    m.Write8(RESULT_INFO + 0x24 + port * 0x2AC + 0x01, 3);
+  m.Fill(MatchBlock::BASE, 0x200, 0x3A);
+  m.Write32(MatchBlock::BASE, FreeSpace::kMatchBlockOriginalWord);
+  return m;
+}
+
 TEST(OrcaMatchBlock, RoundTripsAndWritesOnlyWhatChanged)
 {
   FakeMemory m = Game("scSelctCharacter");
   EXPECT_FALSE(MatchBlock::Read(m).has_value());
-  MatchBlock::State s = MatchBlock::State::Fresh(MatchBlock::MODE_RANKED, 2, 1);
+  MatchBlock::State s = MatchBlock::State::Fresh(MatchBlock::MODE_RANKED, 1, 1);
   s.score = {1, 0};
   s.won_on = {0x0100, 0};
   s.deadline = 123456;
@@ -318,630 +217,8 @@ TEST(OrcaMatchBlock, RoundTripsAndWritesOnlyWhatChanged)
   EXPECT_FALSE(MatchBlock::Read(m).has_value());
 }
 
-TEST(OrcaRankedPPlus, PageZeroOfTheProposedPresetIsTheLegalList)
-{
-  FakeMemory m = Game("scSelctCharacter");
-  for (u32 i = 0; i < RankedPPlus::RSS_EXDATA_SIZE; ++i)
-    m.Write8(RankedPPlus::RSS_EXDATA + i, RankedPPlus::kSwitch03[i]);
-  const std::vector<int> page = RankedPPlus::PageZero(m);
-  ASSERT_EQ(page.size(), 9u);
-  for (int p = 0; p < 9; ++p)
-    EXPECT_EQ(page[p], POS_LEGAL[p]) << "position " << p;
-}
-
-TEST(OrcaRankedPPlus, NothingWithoutARankedBlock)
-{
-  FakeMemory m = Game("scSelStage");
-  const auto before = m.bytes;
-  EXPECT_EQ(RankedPPlus::Apply(m, 10, true), 0);
-  EXPECT_EQ(m.bytes, before);
-  const auto masks = RankedPPlus::Masks(m);
-  for (const auto& mask : masks)
-    EXPECT_TRUE(mask.Empty());
-}
-
-TEST(OrcaRankedPPlus, PresetOutsideTheStageSelectOnly)
-{
-  FakeMemory m = Game("scSelctCharacter");
-  MatchBlock::Write(
-      m, MatchBlock::State::Fresh(MatchBlock::MODE_RANKED, Ranked::RULESET_PPLUS_2024, 0));
-  m.Write8(RankedPPlus::RSS_EXDATA + RankedPPlus::PRESET_BYTES, 0x77);
-  EXPECT_GT(RankedPPlus::Apply(m, 1, true), 0);
-  for (u32 i = 0; i < RankedPPlus::PRESET_BYTES; ++i)
-    ASSERT_EQ(m.Read8(RankedPPlus::RSS_EXDATA + i), RankedPPlus::kSwitch03[i]);
-  EXPECT_EQ(m.Read8(RankedPPlus::RSS_EXDATA + RankedPPlus::PRESET_BYTES), 0x77);
-  EXPECT_EQ(RankedPPlus::Apply(m, 2, true), 0);
-  SetScene(m, "scSelStage");
-  m.Write8(RankedPPlus::RSS_EXDATA, 0x77);
-  RankedPPlus::Apply(m, 3, true);
-  EXPECT_EQ(m.Read8(RankedPPlus::RSS_EXDATA), 0x77);
-}
-
-TEST(OrcaRankedPPlus, CharacterSelectClearsALeftoverMyMusicStep)
-{
-  const auto leftover = [](FakeMemory& m) {
-    m.Fill(RankedPPlus::MUSIC_SELECT, 0x30, 0);
-    m.Write32(RankedPPlus::MUSIC_SELECT, 1);
-    m.Write32(RankedPPlus::MUSIC_SELECT + 0x08, 0x2A);
-    m.Write32(RankedPPlus::MUSIC_SELECT + 0x14, 0x01000000);
-    m.Write32(RankedPPlus::MUSIC_SELECT + 0x2C, 7);
-    m.Write32(RankedPPlus::MUSIC_SELECT + 0x04, 0x55);
-    m.Write32(RankedPPlus::MUSIC_SELECT + 0x1C, 0x66);
-  };
-  for (const int mode : {int{MatchBlock::MODE_RANKED}, int{MatchBlock::MODE_CASUAL}, -1})
-  {
-    SCOPED_TRACE(mode);
-    FakeMemory m = Game("scSelctCharacter");
-    leftover(m);
-    if (mode >= 0)
-    {
-      MatchBlock::Write(
-          m, MatchBlock::State::Fresh(static_cast<u8>(mode), Ranked::RULESET_PPLUS_2024, 0));
-    }
-    EXPECT_EQ(RankedPPlus::ClearStaleMusicSelect(m), 16);
-    for (const u32 offset : RankedPPlus::MUSIC_SELECT_WORDS)
-      EXPECT_EQ(m.Read32(RankedPPlus::MUSIC_SELECT + offset), 0u) << "word +" << offset;
-    EXPECT_EQ(m.Read32(RankedPPlus::MUSIC_SELECT + 0x04), 0x55u);
-    EXPECT_EQ(m.Read32(RankedPPlus::MUSIC_SELECT + 0x1C), 0x66u);
-    EXPECT_EQ(RankedPPlus::ClearStaleMusicSelect(m), 0);
-  }
-  FakeMemory sss = RankedSss(0);
-  leftover(sss);
-  EXPECT_EQ(RankedPPlus::ClearStaleMusicSelect(sss), 0);
-  EXPECT_EQ(sss.Read32(RankedPPlus::MUSIC_SELECT), 1u);
-}
-
-TEST(OrcaRankedPPlus, GameOneStrikesInTurnsThenTheCoinPicks)
-{
-  FakeMemory m = RankedSss(1);
-  int frame = 100;
-  EXPECT_GT(RankedPPlus::Apply(m, frame, true), 0);
-  MatchBlock::State s = Block(m);
-  EXPECT_EQ(s.flow, 1);
-  EXPECT_EQ(s.step, 0);
-  EXPECT_EQ(s.active, 1);
-  ASSERT_TRUE(StageCursors::Read(m));
-  EXPECT_EQ(Page0Bits(m), BitsOf(0x01E0));
-  EXPECT_EQ(m.Read16(RankedPPlus::STAGE_STRIKE_TABLE + 6), 0xFFFF);
-  EXPECT_EQ(m.Read8(RankedPPlus::PAGE_INDEX), 0xFF);
-  EXPECT_EQ(RankedPPlus::Apply(m, frame, true), 0);
-  for (const auto& mask : RankedPPlus::Masks(m))
-    EXPECT_EQ(mask, Rollback::InputGate::ALL);
-
-  Press(m, 0, 2, BTN_X, &frame);
-  EXPECT_EQ(Block(m).struck, 0);
-  Press(m, 1, 2, BTN_X, &frame);
-  s = Block(m);
-  EXPECT_EQ(s.struck, 0x0004);
-  EXPECT_EQ(s.step, 1);
-  EXPECT_EQ(s.active, 0);
-  EXPECT_EQ(Page0Bits(m), BitsOf(0x01E4));
-  Press(m, 0, 6, BTN_X, &frame);
-  EXPECT_EQ(Block(m).step_done, 0);
-  Press(m, 0, 0, BTN_X, &frame);
-  EXPECT_EQ(Block(m).step, 1);
-  EXPECT_EQ(Block(m).step_done, 1);
-  Press(m, 0, 4, BTN_X, &frame);
-  s = Block(m);
-  EXPECT_EQ(s.struck, 0x0015);
-  EXPECT_EQ(s.step, 2);
-  EXPECT_EQ(s.active, 1);
-
-  Press(m, 0, 1, BTN_A, &frame);
-  EXPECT_EQ(Block(m).prefs[0], 1);
-  EXPECT_FALSE(Block(m).auto_pick);
-  Aim(m, 1, 1);
-  Hold(m, 1, BTN_A);
-  RankedPPlus::Apply(m, ++frame, true);
-  s = Block(m);
-  EXPECT_TRUE(s.auto_pick);
-  EXPECT_EQ(s.auto_stage, 1);
-  EXPECT_EQ(s.auto_why, MatchBlock::AUTO_PICKED);
-  EXPECT_EQ(m.Read32(TASK + RankedPPlus::SSS_SELECTED), static_cast<u32>(PosOf(1)));
-  EXPECT_EQ(m.Read32(TASK + RankedPPlus::SSS_CONTROLLER), 1u);
-  EXPECT_EQ(RankedPPlus::Masks(m)[1].press, PAD_BUTTON_A);
-  EXPECT_EQ(RankedPPlus::Masks(m)[0].press, 0);
-
-  m.Write8(MODE_MELEE + 0x1B, 0x2E);
-  SetScene(m, "scMemoryChange");
-  RankedPPlus::Apply(m, ++frame, true);
-  EXPECT_EQ(Block(m).flow, 1);
-  EXPECT_FALSE(StageCursors::Read(m));
-  SetScene(m, "scMelee");
-  RankedPPlus::Apply(m, ++frame, true);
-  s = Block(m);
-  EXPECT_TRUE(s.fight);
-  EXPECT_EQ(s.flow, 0);
-  EXPECT_EQ(s.stage, 1);
-  EXPECT_TRUE(RankedPPlus::Masks(m)[0].Empty());
-  SetResult(m, 1);
-  SetScene(m, "scVsResult");
-  RankedPPlus::Apply(m, ++frame, true);
-  s = Block(m);
-  EXPECT_FALSE(s.fight);
-  EXPECT_EQ(s.games, 1);
-  EXPECT_EQ(s.score[1], 1);
-  EXPECT_EQ(s.last_winner, 1);
-  EXPECT_EQ(s.won_on[1], 0x0002);
-  EXPECT_EQ(s.records[0].winner, 1);
-  EXPECT_EQ(s.records[0].stage, 1);
-  RankedPPlus::Apply(m, ++frame, true);
-  EXPECT_EQ(Block(m).games, 1);
-
-  SetScene(m, "scSelctCharacter");
-  RankedPPlus::Apply(m, ++frame, true);
-  SetScene(m, "scSelStage");
-  m.Fill(RankedPPlus::STAGE_STRIKE_TABLE - 1, 0x1F, 0);
-  RankedPPlus::Apply(m, ++frame, true);
-  s = Block(m);
-  EXPECT_EQ(s.active, 1);
-  EXPECT_EQ(s.struck, 0);
-  EXPECT_EQ(s.prefs[0], MatchBlock::NONE);
-  EXPECT_EQ(Page0Bits(m), 0u);
-  Press(m, 1, 7, BTN_X, &frame);
-  Press(m, 1, 8, BTN_X, &frame);
-  s = Block(m);
-  EXPECT_EQ(s.struck, 0x0180);
-  EXPECT_EQ(s.step, 1);
-  EXPECT_EQ(s.active, 0);
-}
-
-TEST(OrcaRankedPPlus, BothProposingOneStageSkipsTheSteps)
-{
-  FakeMemory m = RankedSss(0);
-  MatchBlock::State s = Block(m);
-  s.games = 1;
-  s.score = {1, 0};
-  s.last_winner = 0;
-  s.won_on = {0x0001, 0};
-  MatchBlock::Write(m, s);
-  int frame = 300;
-  RankedPPlus::Apply(m, frame, true);
-  EXPECT_EQ(Block(m).active, 0);
-  Press(m, 0, 8, BTN_X, &frame);
-  Press(m, 1, 8, BTN_A, &frame);
-  EXPECT_EQ(Block(m).prefs[1], MatchBlock::NONE);
-  Press(m, 0, 0, BTN_A, &frame);
-  EXPECT_EQ(Block(m).prefs[0], 0);
-  Press(m, 0, -1, BTN_B, &frame);
-  EXPECT_EQ(Block(m).prefs[0], MatchBlock::NONE);
-  Press(m, 0, 0, BTN_A, &frame);
-  Aim(m, 1, 0);
-  Hold(m, 1, BTN_A);
-  RankedPPlus::Apply(m, ++frame, true);
-  s = Block(m);
-  EXPECT_TRUE(s.auto_pick);
-  EXPECT_EQ(s.auto_stage, 0);
-  EXPECT_EQ(s.auto_why, MatchBlock::AUTO_AGREED);
-  EXPECT_EQ(s.struck, 0x0100);
-  EXPECT_EQ(Page0Bits(m), BitsOf(0x01FF & ~0x0001));
-  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, {}}, {1, "bo", true, {}}};
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).set,
-            "Ranked · ada 1–0 bo · Agreed: Battlefield");
-  const auto masks = RankedPPlus::Masks(m);
-  EXPECT_EQ(masks[s.active].press, PAD_BUTTON_A);
-  Press(m, 0, 2, BTN_X, &frame);
-  EXPECT_EQ(Block(m).struck, 0x0100);
-}
-
-TEST(OrcaRankedPPlus, TimersStrikeTheFirstStagesThenPickForThePlayer)
-{
-  FakeMemory m = RankedSss(0);
-  int frame = 1000;
-  RankedPPlus::Apply(m, frame, true);
-  frame += 30 * 60 + 180;
-  RankedPPlus::Apply(m, frame, true);
-  MatchBlock::State s = Block(m);
-  EXPECT_EQ(s.struck, 0x0001);
-  EXPECT_EQ(s.step, 1);
-  EXPECT_EQ(s.deadline, static_cast<u32>(frame + 30 * 60 + 180));
-  EXPECT_EQ(Page0Bits(m), BitsOf(0x01E1));
-  frame += 30 * 60 + 180;
-  RankedPPlus::Apply(m, frame, true);
-  s = Block(m);
-  EXPECT_EQ(s.struck, 0x0007);
-  EXPECT_EQ(s.step, 2);
-  frame += 10 * 60 + 180;
-  RankedPPlus::Apply(m, frame, true);
-  s = Block(m);
-  EXPECT_TRUE(s.auto_pick);
-  EXPECT_EQ(s.auto_stage, 3);
-  EXPECT_EQ(m.Read32(TASK + RankedPPlus::SSS_SELECTED), static_cast<u32>(PosOf(3)));
-  EXPECT_EQ(Page0Bits(m), BitsOf(0x01FF & ~0x0008));
-  EXPECT_EQ(s.auto_why, MatchBlock::AUTO_TIMER);
-  const auto masks = RankedPPlus::Masks(m);
-  EXPECT_EQ(masks[0].press, PAD_BUTTON_A);
-  EXPECT_TRUE(masks[0].main_stick);
-  EXPECT_EQ(masks[1], Rollback::InputGate::ALL);
-  EXPECT_EQ(RankedPPlus::Apply(m, frame, true), 0);
-}
-
-TEST(OrcaRankedPPlus, TwoWinsTakeTheSetAndFreeTheStageSelect)
-{
-  FakeMemory m = RankedSss(0);
-  MatchBlock::State s = Block(m);
-  s.games = 1;
-  s.score = {1, 0};
-  s.last_winner = 0;
-  s.fight = true;
-  s.stage = 0;
-  MatchBlock::Write(m, s);
-  SetResult(m, 0);
-  SetScene(m, "scVsResult");
-  RankedPPlus::Apply(m, 50, true);
-  s = Block(m);
-  EXPECT_TRUE(s.done);
-  EXPECT_EQ(s.set_winner, 0);
-  EXPECT_EQ(s.score[0], 2);
-  SetScene(m, "scSelStage");
-  RankedPPlus::Apply(m, 51, true);
-  EXPECT_EQ(Block(m).flow, 0);
-  for (const auto& mask : RankedPPlus::Masks(m))
-    EXPECT_TRUE(mask.Empty());
-}
-
-TEST(OrcaRankedPPlus, AnOpponentWhoLeavesFreesTheStageSelect)
-{
-  FakeMemory m = RankedSss(0);
-  RankedPPlus::Apply(m, 10, true);
-  EXPECT_EQ(Block(m).flow, 1);
-  RankedPPlus::Apply(m, 11, false);
-  EXPECT_EQ(Block(m).flow, 0);
-  for (const auto& mask : RankedPPlus::Masks(m))
-    EXPECT_TRUE(mask.Empty());
-}
-
-TEST(OrcaRankedPPlus, OverlayLines)
-{
-  FakeMemory m = RankedSss(1);
-  int frame = 100;
-  RankedPPlus::Apply(m, frame, true);
-  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, {}}, {1, "bo", true, {}}};
-  RankedPPlus::Lines l = RankedPPlus::Describe(m, 100, ports);
-  EXPECT_EQ(l.set, "Ranked · ada 0–0 bo · bo strikes 1 · 0:30");
-  EXPECT_EQ(l.turn, "A proposes a stage");
-  EXPECT_EQ(RankedPPlus::CurrentTurn(m), (Ranked::Turn{StepKind::Strike, 1, 1}));
-  const std::vector<Orca::Events::PortInfo> theirs{{0, "ada", true, {}}, {1, "bo", false, {}}};
-  l = RankedPPlus::Describe(m, 100 + 6 * 60, theirs);
-  EXPECT_EQ(l.set, "Ranked · ada 0–0 bo · bo strikes 1 · 0:24");
-  EXPECT_EQ(l.turn, "Your turn: X on a stage strikes it · A proposes a stage");
-  Press(m, 1, 2, BTN_X, &frame);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).set,
-            "Ranked · ada 0–0 bo · ada strikes 2 · 0:30");
-  EXPECT_EQ(RankedPPlus::CurrentTurn(m), (Ranked::Turn{StepKind::Strike, 0, 2}));
-  Press(m, 0, 0, BTN_X, &frame);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).set,
-            "Ranked · ada 0–0 bo · ada strikes 1 · 0:30");
-  Press(m, 1, 3, BTN_A, &frame);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).turn,
-            "Your turn: X on a stage strikes it · bo wants Luigi's Mansion · A on it to agree");
-  const StageCursors::View v = RankedPPlus::CursorView(m, ports, frame);
-  EXPECT_TRUE(v.on);
-  EXPECT_EQ(v.turn, 0);
-  EXPECT_EQ(v.kind, static_cast<u8>(StepKind::Strike));
-  EXPECT_EQ(v.left, 1);
-  EXPECT_FALSE(v.both);
-  EXPECT_FALSE(v.mk_clause);
-  EXPECT_EQ(v.seconds, 30);
-  EXPECT_EQ(v.players[1].proposal, 3);
-  EXPECT_EQ(v.players[1].name, "bo");
-  SetScene(m, "scSelctCharacter");
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).set, "Ranked · ada 0–0 bo");
-  EXPECT_EQ(RankedPPlus::CurrentTurn(m), std::nullopt);
-  SetScene(m, "scMelee");
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports), RankedPPlus::Lines{});
-}
-
 namespace
 {
-FakeMemory CasualSss(u8 coin)
-{
-  FakeMemory m = Game("scSelctCharacter");
-  MatchBlock::Write(
-      m, MatchBlock::State::Fresh(MatchBlock::MODE_CASUAL, Ranked::RULESET_PPLUS_2024, coin));
-  m.Write32(MatchBlock::ROOM, 0x5EED1234);
-  for (u32 i = 0; i < RankedPPlus::PRESET_BYTES; ++i)
-    m.Write8(RankedPPlus::RSS_EXDATA + i, RankedPPlus::kSwitch03[i]);
-  RankedPPlus::Apply(m, 1, true);
-  SetScene(m, "scSelStage");
-  return m;
-}
-}
-
-TEST(OrcaRankedPPlus, CasualBothNameAStageAtOnce)
-{
-  FakeMemory m = CasualSss(1);
-  int frame = 200;
-  EXPECT_GT(RankedPPlus::Apply(m, frame, true), 0);
-  MatchBlock::State s = Block(m);
-  EXPECT_EQ(s.flow, 1);
-  EXPECT_EQ(s.step, 0);
-  ASSERT_TRUE(StageCursors::Read(m));
-  EXPECT_EQ(Page0Bits(m), 0u);
-  EXPECT_EQ(m.Read16(RankedPPlus::STAGE_STRIKE_TABLE + 6), 0xFFFF);
-  EXPECT_EQ(RankedPPlus::Apply(m, frame, true), 0);
-  for (const auto& mask : RankedPPlus::Masks(m))
-    EXPECT_EQ(mask, Rollback::InputGate::ALL);
-  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, {}}, {1, "bo", true, {}}};
-  RankedPPlus::Lines l = RankedPPlus::Describe(m, frame, ports);
-  EXPECT_EQ(l.set, "Stage pick · 0:15");
-  EXPECT_EQ(RankedPPlus::CurrentTurn(m), (Ranked::Turn{StepKind::Prefer, Ranked::BOTH, 1}));
-  EXPECT_EQ(l.turn,
-            "A on a stage or Random · the same pick plays there, else a coin takes one of the "
-            "two");
-  Press(m, 1, 2, BTN_A, &frame);
-  EXPECT_EQ(Block(m).prefs[1], 2);
-  EXPECT_FALSE(Block(m).auto_pick);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).turn,
-            "A on a stage or Random · the same pick plays there, else a coin takes one of the "
-            "two · bo wants Smashville · A on it to agree");
-  Aim(m, 0, 2);
-  Hold(m, 0, BTN_A);
-  RankedPPlus::Apply(m, ++frame, true);
-  s = Block(m);
-  EXPECT_TRUE(s.auto_pick);
-  EXPECT_EQ(s.auto_stage, 2);
-  EXPECT_EQ(s.auto_why, MatchBlock::AUTO_CASUAL);
-  EXPECT_EQ(m.Read32(TASK + RankedPPlus::SSS_SELECTED), static_cast<u32>(PosOf(2)));
-  EXPECT_EQ(Page0Bits(m), BitsOf(0x01FF & ~(1 << 2)));
-  EXPECT_EQ(RankedPPlus::Masks(m)[s.active].press, PAD_BUTTON_A);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).set, "Smashville (both picks)");
-  EXPECT_EQ(RankedPPlus::Apply(m, frame, true), 0);
-  SetScene(m, "scMelee");
-  RankedPPlus::Apply(m, ++frame, true);
-  s = Block(m);
-  EXPECT_EQ(s.flow, 0);
-  EXPECT_EQ(s.games, 1);
-  EXPECT_FALSE(s.auto_pick);
-  EXPECT_EQ(s.prefs[0], MatchBlock::NONE);
-  EXPECT_TRUE(RankedPPlus::Masks(m)[0].Empty());
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports), RankedPPlus::Lines{});
-  SetScene(m, "scSelctCharacter");
-  m.Write8(RankedPPlus::RSS_EXDATA, 0x77);
-  RankedPPlus::Apply(m, ++frame, true);
-  EXPECT_EQ(m.Read8(RankedPPlus::RSS_EXDATA), 0x77);
-}
-
-TEST(OrcaRankedPPlus, CasualTwoStagesTheCoinAndTimeRunsOut)
-{
-  FakeMemory m = CasualSss(1);
-  int frame = 200;
-  RankedPPlus::Apply(m, frame, true);
-  const Ranked::Plan plan = Ranked::PlanCasual(
-      Rulesets::PPlus2024(), Ranked::SetView{1, -1, 1, {}, {-1, -1}},
-      Ranked::CasualSeed(0x5EED1234, 1, 1));
-  Press(m, 0, 0, BTN_A, &frame);
-  Press(m, 0, -1, BTN_B, &frame);
-  Press(m, 1, 8, BTN_A, &frame);
-  EXPECT_EQ(Block(m).prefs[0], MatchBlock::NONE);
-  frame += 15 * 60 + 30;
-  RankedPPlus::Apply(m, frame, true);
-  const MatchBlock::State s = Block(m);
-  EXPECT_TRUE(s.auto_pick);
-  EXPECT_EQ(s.prefs[0], Ranked::CasualDefault(plan, 0));
-  EXPECT_EQ(s.auto_stage, Ranked::CasualResult(plan, {-1, 8}));
-}
-
-TEST(OrcaRankedPPlus, CasualPickWaitsForTwoPlayers)
-{
-  FakeMemory m = CasualSss(0);
-  RankedPPlus::Apply(m, 10, false);
-  EXPECT_EQ(Block(m).flow, 0);
-  for (const auto& mask : RankedPPlus::Masks(m))
-    EXPECT_TRUE(mask.Empty());
-  RankedPPlus::Apply(m, 11, true);
-  EXPECT_EQ(Block(m).flow, 1);
-  EXPECT_TRUE(StageCursors::Read(m));
-  RankedPPlus::Apply(m, 12, false);
-  EXPECT_EQ(Block(m).flow, 0);
-  EXPECT_EQ(m.Read32(TASK + RankedPPlus::SSS_CONTROLLER), 0xF0u);
-  EXPECT_FALSE(StageCursors::Read(m));
-  EXPECT_EQ(RankedPPlus::Apply(m, 12, false), 0);
-}
-
-TEST(OrcaRankedPPlus, CasualRandomOnTheRandomButton)
-{
-  FakeMemory m = CasualSss(1);
-  int frame = 200;
-  RankedPPlus::Apply(m, frame, true);
-  const Ranked::Plan plan = Ranked::PlanCasual(
-      Rulesets::PPlus2024(), Ranked::SetView{1, -1, 1, {}, {-1, -1}},
-      Ranked::CasualSeed(0x5EED1234, 1, 1));
-  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, {}}, {1, "bo", true, {}}};
-  AimRandom(m, 1);
-  Press(m, 1, -1, BTN_A, &frame);
-  EXPECT_EQ(Block(m).prefs[1], MatchBlock::RANDOM);
-  Press(m, 1, -1, BTN_B, &frame);
-  EXPECT_EQ(Block(m).prefs[1], MatchBlock::NONE);
-  Press(m, 1, -1, BTN_A, &frame);
-  EXPECT_EQ(Block(m).prefs[1], MatchBlock::RANDOM);
-  EXPECT_FALSE(Block(m).auto_pick);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).turn,
-            "A on a stage or Random · the same pick plays there, else a coin takes one of the "
-            "two · bo wants Random · A on it to agree");
-  StageCursors::View v = RankedPPlus::CursorView(m, ports, frame);
-  EXPECT_EQ(v.players[1].proposal, Ranked::PREF_RANDOM);
-  EXPECT_EQ(StageCursors::TurnText(v, 1).mode, StageCursors::TurnCue::Mode::Idle);
-  EXPECT_EQ(StageCursors::TurnText(v, 0).detail, "A PICKS A STAGE OR RANDOM");
-  Press(m, 0, 2, BTN_A, &frame);
-  const MatchBlock::State s = Block(m);
-  ASSERT_TRUE(s.auto_pick);
-  EXPECT_EQ(s.auto_why, MatchBlock::AUTO_CASUAL);
-  EXPECT_EQ(s.auto_stage, Ranked::CasualResult(plan, {2, Ranked::PREF_RANDOM}));
-  EXPECT_EQ(s.prefs[1], MatchBlock::RANDOM);
-  const bool random_won = Ranked::CasualChoice(plan) == 1;
-  EXPECT_EQ(s.auto_stage, random_won ? Ranked::CasualDefault(plan, 1) : 2);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).set,
-            fmt::format("{} ({})", Rulesets::PPlus2024().stage_names[s.auto_stage],
-                        random_won ? "random" : "your pick"));
-  EXPECT_EQ(RankedPPlus::Apply(m, frame, true), 0);
-  ASSERT_TRUE(Block(m).auto_press);
-  for (const u32 item : {RankedPPlus::RANDOM_ITEM, RankedPPlus::PAGE_ITEM})
-  {
-    m.Write32(TASK + RankedPPlus::SSS_HOVERED, item);
-    for (const auto& mask : RankedPPlus::Masks(m))
-    {
-      EXPECT_EQ(mask, Rollback::InputGate::ALL);
-      EXPECT_EQ(mask.press, 0);
-    }
-  }
-  m.Write32(TASK + RankedPPlus::SSS_HOVERED, 0x07);
-  EXPECT_EQ(RankedPPlus::Masks(m)[s.active].press, PAD_BUTTON_A);
-  EXPECT_EQ(RankedPPlus::Masks(m)[1 - s.active].press, 0);
-}
-
-TEST(OrcaRankedPPlus, CasualBothRandomPicksAtOnceAndARandomOutlastsTheTimer)
-{
-  {
-    FakeMemory m = CasualSss(0);
-    int frame = 200;
-    RankedPPlus::Apply(m, frame, true);
-    const Ranked::Plan plan = Ranked::PlanCasual(
-        Rulesets::PPlus2024(), Ranked::SetView{1, -1, 0, {}, {-1, -1}},
-        Ranked::CasualSeed(0x5EED1234, 0, 1));
-    AimRandom(m, 0);
-    Press(m, 0, -1, BTN_A, &frame);
-    EXPECT_FALSE(Block(m).auto_pick);
-    AimRandom(m, 1);
-    Press(m, 1, -1, BTN_A, &frame);
-    const MatchBlock::State s = Block(m);
-    ASSERT_TRUE(s.auto_pick);
-    EXPECT_EQ(s.auto_stage, Ranked::CasualResult(plan, {Ranked::PREF_RANDOM, Ranked::PREF_RANDOM}));
-    EXPECT_EQ(s.active, 0);
-    EXPECT_EQ(s.prefs[0], MatchBlock::RANDOM);
-    EXPECT_EQ(s.prefs[1], MatchBlock::RANDOM);
-    const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, {}}, {1, "bo", true, {}}};
-    EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).set,
-              fmt::format("{} (random)", Rulesets::PPlus2024().stage_names[s.auto_stage]));
-  }
-  {
-    FakeMemory m = CasualSss(1);
-    int frame = 200;
-    RankedPPlus::Apply(m, frame, true);
-    const Ranked::Plan plan = Ranked::PlanCasual(
-        Rulesets::PPlus2024(), Ranked::SetView{1, -1, 1, {}, {-1, -1}},
-        Ranked::CasualSeed(0x5EED1234, 1, 1));
-    AimRandom(m, 0);
-    Press(m, 0, -1, BTN_A, &frame);
-    frame += 15 * 60 + 30;
-    RankedPPlus::Apply(m, frame, true);
-    const MatchBlock::State s = Block(m);
-    ASSERT_TRUE(s.auto_pick);
-    EXPECT_EQ(s.auto_stage, Ranked::CasualResult(plan, {Ranked::PREF_RANDOM, Ranked::PREF_NONE}));
-    EXPECT_EQ(s.prefs[0], MatchBlock::RANDOM);
-    EXPECT_EQ(s.prefs[1], Ranked::CasualDefault(plan, 1));
-  }
-}
-
-TEST(OrcaRankedPPlus, RankedIgnoresRandomAndSaysItIsCasualOnly)
-{
-  FakeMemory m = RankedSss(0);
-  int frame = 200;
-  RankedPPlus::Apply(m, frame, true);
-  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, {}}, {1, "bo", true, {}}};
-  const MatchBlock::State before = Block(m);
-  const auto c = StageCursors::Read(m);
-  ASSERT_TRUE(c);
-  EXPECT_EQ(StageCursors::Hovered(StageCursors::PPlusLayout(), 0, c->cursors[0].x, c->cursors[0].y),
-            StageCursors::NOTHING);
-  Press(m, 0, -1, BTN_A, &frame);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).turn,
-            "Your turn: X on a stage strikes it · A proposes a stage");
-  AimRandom(m, 0);
-  Press(m, 0, -1, BTN_A, &frame);
-  Press(m, 0, -1, BTN_X, &frame);
-  MatchBlock::State after = Block(m);
-  EXPECT_EQ(after.prefs, before.prefs);
-  EXPECT_EQ(after.struck, before.struck);
-  EXPECT_FALSE(after.auto_pick);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).turn,
-            "Your turn: X on a stage strikes it · A proposes a stage · Random is casual only");
-  Aim(m, 0, 2);
-  EXPECT_EQ(RankedPPlus::Describe(m, frame, ports).turn,
-            "Your turn: X on a stage strikes it · A proposes a stage");
-}
-
-TEST(OrcaRankedPPlus, AnAMashedOrHeldIntoTheStageSelectNamesNothing)
-{
-  for (const bool casual : {true, false})
-  {
-    FakeMemory m = casual ? CasualSss(1) : RankedSss(1);
-    std::array<std::optional<GCPadStatus>, 4> raw{};
-    GCPadStatus pad{};
-    pad.isConnected = true;
-    pad.stickX = pad.stickY = 128;
-    pad.button = PAD_BUTTON_A;
-    raw[0] = raw[1] = pad;
-    int frame = 200;
-    const auto next = [&] {
-      StageCursors::Latch(m, raw);
-      RankedPPlus::Apply(m, ++frame, true);
-      EXPECT_EQ(RankedPPlus::Apply(m, frame, true), 0);
-    };
-    EXPECT_EQ(StageCursors::Latch(m, raw), 0);
-    RankedPPlus::Apply(m, frame, true);
-    ASSERT_TRUE(StageCursors::Read(m));
-    for (int i = 0; i < 10; ++i)
-      next();
-    for (int i = 0; i < 6; ++i)
-    {
-      raw[0]->button = raw[1]->button = (i & 1) ? PAD_BUTTON_A : 0;
-      next();
-    }
-    EXPECT_EQ(Block(m).prefs[0], MatchBlock::NONE) << "casual " << casual;
-    EXPECT_EQ(Block(m).prefs[1], MatchBlock::NONE) << "casual " << casual;
-    EXPECT_EQ(Block(m).struck, 0) << "casual " << casual;
-    EXPECT_FALSE(Block(m).auto_pick) << "casual " << casual;
-    if (!casual)
-    {
-      raw[1]->button = 0;
-      raw[1]->stickX = raw[1]->stickY = 255;
-      for (int i = 0; i < 4; ++i)
-        next();
-      raw[1]->stickY = 128;
-      for (int i = 0; i < 3; ++i)
-        next();
-      raw[1]->stickX = 128;
-      raw[1]->button = PAD_BUTTON_X;
-      next();
-      EXPECT_EQ(Block(m).struck, 0x0008);
-    }
-    if (casual)
-      AimRandom(m, 0);
-    else
-      Aim(m, 0, 0);
-    next();
-    EXPECT_EQ(Block(m).prefs[0], MatchBlock::NONE) << "casual " << casual;
-    raw[0]->button = 0;
-    next();
-    raw[0]->button = PAD_BUTTON_A;
-    next();
-    EXPECT_EQ(Block(m).prefs[0], casual ? MatchBlock::RANDOM : u8{0}) << "casual " << casual;
-    EXPECT_EQ(Block(m).prefs[1], MatchBlock::NONE) << "casual " << casual;
-    EXPECT_FALSE(Block(m).auto_pick) << "casual " << casual;
-  }
-}
-
-TEST(OrcaRankedSteps, CasualIsOnePreferStepForBothOnTheWholeList)
-{
-  const Ranked::Ruleset& rules = Rulesets::Brawl2025();
-  Ranked::SetView set;
-  set.coin = 1;
-  Ranked::Plan plan = Ranked::PlanCasual(rules, set, 1234);
-  EXPECT_TRUE(plan.casual);
-  EXPECT_EQ(plan.seed, 1234u);
-  EXPECT_EQ(plan.available, static_cast<StageMask>(0x7F));
-  EXPECT_EQ(plan.agreeable, plan.available);
-  ASSERT_EQ(plan.steps.size(), 1u);
-  EXPECT_EQ(plan.steps[0], (Ranked::Step{StepKind::Prefer, Ranked::BOTH, 1, false, 15}));
-  EXPECT_EQ(Ranked::StepFrames(rules, plan.steps[0]), 15u * 60 + 30);
-  set.characters = {rules.ice_climbers, rules.meta_knight};
-  plan = Ranked::PlanCasual(rules, set, 1);
-  EXPECT_EQ(plan.available, static_cast<StageMask>(0x7F & ~(1 << 5)));
-  EXPECT_FALSE(plan.mk_clause);
-  EXPECT_EQ(plan.steps.size(), 1u);
-  EXPECT_EQ(Ranked::PlanCasual(Rulesets::PPlus2024(), {}, 1).available,
-            static_cast<StageMask>(0x1FF));
 }
 
 TEST(OrcaRankedSteps, AgreementIsLegalInPlayAndNotStruck)
@@ -1140,66 +417,6 @@ TEST(OrcaRankedSteps, RankedHasNoRandom)
   }
 }
 
-TEST(OrcaRankedSteps, CasualRandomIsTheSameOnBothMachines)
-{
-  const Ranked::Ruleset& rules = Rulesets::PPlus2024();
-  struct Peer
-  {
-    Ranked::Plan plan;
-    Ranked::Progress progress;
-  };
-  const auto start = [&](u32 room, u8 coin, int game) {
-    Peer p;
-    p.plan = Ranked::PlanCasual(rules, {}, Ranked::CasualSeed(room, coin, game));
-    p.progress = Ranked::Begin(rules, p.plan);
-    return p;
-  };
-  const std::array<std::array<s8, 2>, 6> picks{{{Ranked::PREF_RANDOM, Ranked::PREF_RANDOM},
-                                                {Ranked::PREF_RANDOM, 2},
-                                                {7, Ranked::PREF_RANDOM},
-                                                {3, 3},
-                                                {0, 8},
-                                                {Ranked::PREF_RANDOM, Ranked::PREF_NONE}}};
-  std::array<int, 9> seen{};
-  for (u32 room = 1; room < 2000; room += 7)
-  {
-    for (const auto& names : picks)
-    {
-      const u8 coin = static_cast<u8>(room & 1);
-      const int game = 1 + static_cast<int>(room % 3);
-      Peer host = start(room * 2654435761u, coin, game);
-      Peer guest = start(room * 2654435761u, coin, game);
-      for (int port : {0, 1})
-      {
-        if (Ranked::Named(names[port]))
-          Ranked::Propose(host.plan, &host.progress, port, names[port]);
-      }
-      for (int port : {1, 0})
-      {
-        if (!Ranked::Named(names[port]))
-          continue;
-        Ranked::Propose(guest.plan, &guest.progress, port, names[port]);
-        const Ranked::Progress once = guest.progress;
-        Ranked::Propose(guest.plan, &guest.progress, port, names[port]);
-        EXPECT_EQ(guest.progress, once);
-      }
-      for (int i = 0; i < 2000 && host.progress.picked < 0; ++i)
-      {
-        Ranked::Tick(rules, host.plan, &host.progress);
-        Ranked::Tick(rules, guest.plan, &guest.progress);
-      }
-      ASSERT_GE(host.progress.picked, 0);
-      EXPECT_EQ(host.progress, guest.progress);
-      EXPECT_EQ(host.progress.picked,
-                Ranked::CasualResult(host.plan, {names[0], names[1]}));
-      if (names[0] == Ranked::PREF_RANDOM && names[1] == Ranked::PREF_RANDOM)
-        ++seen[host.progress.picked];
-    }
-  }
-  for (const int n : seen)
-    EXPECT_GT(n, 0);
-}
-
 TEST(OrcaRankedSteps, ProgressDrivesGameOneOneTwoOneThenThePick)
 {
   const Ranked::Ruleset& rules = Rulesets::Brawl2025();
@@ -1274,20 +491,4 @@ TEST(OrcaRankedSteps, ProgressMetaKnightClauseIsOnePickOfAnyLegalStage)
   ASSERT_EQ(Ranked::Current(plan, p)->kind, StepKind::Pick);
   EXPECT_EQ(Ranked::Current(plan, p)->port, 1);
   EXPECT_EQ(Ranked::Allowed(plan, p), static_cast<StageMask>(0x7F & ~(1 << 5)));
-}
-
-TEST(OrcaRankedPPlus, EveryMusicCleanupWriteIsDeclared)
-{
-  FakeMemory m = Game("scSelctCharacter");
-  m.Fill(RankedPPlus::MUSIC_SELECT, 0x30);
-  for (const u32 offset : RankedPPlus::MUSIC_SELECT_WORDS)
-    m.Write32(RankedPPlus::MUSIC_SELECT + offset, 1);
-  m.track_writes = true;
-  EXPECT_EQ(RankedPPlus::ClearStaleMusicSelect(m), 40);
-  ASSERT_EQ(m.recorded.size(), 40u);
-  const auto regions = BrawlGame::Regions();
-  for (const u32 address : m.recorded)
-    EXPECT_TRUE(std::any_of(regions.begin(), regions.end(),
-                           [&](const auto& region) { return region.Contains(address, 1); }))
-        << std::hex << address;
 }

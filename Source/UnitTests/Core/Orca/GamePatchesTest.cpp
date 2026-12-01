@@ -414,7 +414,7 @@ std::vector<GamePatch> Shipped(const char* name)
 
 TEST(OrcaGamePatches, TheShippedFilesLandAsBefore)
 {
-  for (const char* name : {"RSBE01.patches", "PPLUS32.patches"})
+  for (const char* name : {"RSBE01.patches"})
   {
     SCOPED_TRACE(name);
     const auto patches = Shipped(name);

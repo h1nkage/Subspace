@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # online-menu.py: the game's own Online menu (ORCA.md "Online menu"), headless and muted, one Orca
-# at a time, every way through it in Brawl or Project+.
+# at a time, every way through it in Brawl.
 #
-#   Tools/orca/online-menu.py <dolphin-emu-nogui> <disc> [--pplus <launcher.dol>] [--video Metal]
+#   Tools/orca/online-menu.py <dolphin-emu-nogui> <disc> [--video Metal]
 #                             [--only <scenario>[,<scenario>...]] [--shots <dir>] [--scale <n>]
 #                             [--keep] [--sandbox]
 #
@@ -44,7 +44,7 @@ import tempfile
 import time
 
 if len(sys.argv) < 3:
-    sys.exit("usage: online-menu.py <nogui> <disc> [--pplus <dol>] [--video Metal] [--only s,..] "
+    sys.exit("usage: online-menu.py <nogui> <disc> [--video Metal] [--only s,..] "
              "[--shots <dir>] [--scale <n>] [--keep] [--sandbox]")
 BIN, DISC = sys.argv[1], sys.argv[2]
 
@@ -53,14 +53,13 @@ def arg_value(name, default=None):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
 
 
-PPLUS = arg_value("--pplus")
 VIDEO = arg_value("--video", "Null")
 SHOTS = arg_value("--shots")
 SCALE = arg_value("--scale")
 ONLY = arg_value("--only")
 KEEP = "--keep" in sys.argv
 SANDBOX = "--sandbox" in sys.argv
-GAME = "pplus" if PPLUS else "brawl"
+GAME = "brawl"
 WORK = tempfile.mkdtemp(prefix="orca-online-menu-")
 T0 = time.time()
 
@@ -68,20 +67,11 @@ T0 = time.time()
 STEP = 50
 # Booting to the main menu's top page, and the first press there (frames of the main menu scene).
 # Menu presses are for the menu's first visit (`@muMenuMain:1`), a back scenario's for its second.
-if PPLUS:
-    # Orca boots Project+ to its main menu's top page, as Brawl (PPLUS32.patches: its codeset's
-    # "Boot Directly to CSS" takes the title's path instead).
-    BOOT = []
-    FIRST = 120
-    CSS_VISIT = 1
-    EXIT_FRAMES = 700  # after the last press: out of the menu to character select
-    PPLUS_MENU = 600  # the menu scene starts at frame 197; room to spare
-else:
-    BOOT = ["@scStrap mash 30 99999 1 40 A", "@scBoot mash 30 99999 1 40 A",
-            "@scTitle mash 30 99999 1 40 A"]
-    FIRST = 120
-    CSS_VISIT = 1
-    EXIT_FRAMES = 700
+BOOT = ["@scStrap mash 30 99999 1 40 A", "@scBoot mash 30 99999 1 40 A",
+        "@scTitle mash 30 99999 1 40 A"]
+FIRST = 120
+CSS_VISIT = 1
+EXIT_FRAMES = 700
 # A back scenario holds B on its character select from this frame (of that scene) until it leaves,
 # then presses on the menu's next visit from BACK_FIRST, which leaves the page time to come in.
 CSS_B = (150, 260)
@@ -91,7 +81,7 @@ CSS_FRAMES = 600
 
 # The top page's cursor starts on Group / VERSUS; Play Online is below it. On the ONLINE page the
 # cursor starts on With Friends; With Anyone is to its right. With Anyone's cursor starts on Casual,
-# Ranked is below it. A on With Friends leaves the menu at once (RSBE01.patches, PPLUS32.patches:
+# Ranked is below it. A on With Friends leaves the menu at once (RSBE01.patches:
 # muProcWifi).
 TO_ONLINE = [("DOWN", "top-play-online"), ("A", "online")]
 # The menu's exit codes for With Friends, Casual and Ranked.
@@ -142,16 +132,15 @@ SCENARIOS["back-versus"] = ([("A", "top"), ("A", "group")], [], [], [("A", "back
 # loads, so the description box's copy must be rewritten as well, at that boundary.
 BOX_REWRITE = {"back-friends", "back-chain", "back-casual", "back-ranked"}
 
-# The main menu module's online groups (RSBE01.patches; Project+'s module sits 0x1480 higher): each
-# must land on the main menu (or the scene change into it, while the module loads) and nowhere else.
-MENU_GROUPS = [a + (0x1480 if PPLUS else 0) for a in
-               (0x81178A58, 0x81178C30, 0x81179F04, 0x8117A104, 0x81179A04, 0x81191D7C)]
-# Orca's groups in sora_scene (resident, the same in both games): sqMenuMain::setNext's table, its
+# The main menu module's online groups (RSBE01.patches): each must land on the main menu (or the
+# scene change into it, while the module loads) and nowhere else.
+MENU_GROUPS = [0x81178A58, 0x81178C30, 0x81179F04, 0x8117A104, 0x81179A04, 0x81191D7C]
+# Orca's groups in sora_scene (resident): sqMenuMain::setNext's table, its
 # block for the online codes and the back out's helper, sqVsMelee's back out. Each lands once.
 SCENE_GROUPS = [0x80701A04, 0x806DC8C8, 0x806DCE34]
 
-# NAND folders nothing on these pages may touch: the game's save (Brawl's title, which Project+
-# keeps), WiiConnect24's, and the console's network settings.
+# NAND folders nothing on these pages may touch: the game's save (Brawl's title),
+# WiiConnect24's, and the console's network settings.
 GUARDED_NAND = ("/title/00010000/52534245", "/shared2/wc24", "/shared2/sys/net", "/shared2/DWC")
 
 
@@ -183,8 +172,8 @@ def run(name, steps, expected, codes, back, css_count):
     input_path, last = write_input(name, steps, back)
     user = os.path.join(WORK, f"user-{name}")
     os.makedirs(user)
-    # The menu scene starts at about frame 1430 in Brawl and 197 in Project+.
-    exit_after = (1430 if not PPLUS else PPLUS_MENU) + last + EXIT_FRAMES
+    # The menu scene starts at about frame 1430.
+    exit_after = 1430 + last + EXIT_FRAMES
     env = {
         "HOME": os.environ["HOME"],
         "PATH": os.environ["PATH"],
@@ -193,11 +182,9 @@ def run(name, steps, expected, codes, back, css_count):
         "ORCA_INPUT": input_path,
         "ORCA_EXIT_AFTER": str(exit_after),
     }
-    if PPLUS:
-        env["ORCA_PROFILE"] = "PPLUS32"
     if SHOTS and VIDEO != "Null":
         env["ORCA_SHOT_EVERY"] = "5"
-        env["ORCA_SHOT_FROM"] = "250" if PPLUS else "1000"
+        env["ORCA_SHOT_FROM"] = "1000"
     args = [BIN, "-p", "headless", "-u", user, "-v", VIDEO,
             "-C", "Dolphin.DSP.Backend=No Audio Output",
             "-C", "Logger.Options.Verbosity=4", "-C", "Logger.Options.WriteToConsole=True"]
@@ -206,7 +193,7 @@ def run(name, steps, expected, codes, back, css_count):
     args += ["-C", "Logger.Logs.OSREPORT_HLE=False"]
     if SCALE:
         args += ["-C", f"Graphics.Settings.InternalResolution={int(SCALE)}"]
-    args += (["-C", f"Dolphin.Core.DefaultISO={DISC}", "-e", PPLUS] if PPLUS else ["-e", DISC])
+    args += ["-e", DISC]
     prefix = ["nice", "-n", "10"]
     if SANDBOX:
         prefix += ["sandbox-exec", "-p", "(version 1)(allow default)"

@@ -128,7 +128,6 @@ struct Ruleset
 
 constexpr u8 RULESET_NONE = 0;
 constexpr u8 RULESET_BRAWL_SUPERNOVA_2025 = 1;
-constexpr u8 RULESET_PPLUS_2024 = 2;
 
 struct SetView
 {

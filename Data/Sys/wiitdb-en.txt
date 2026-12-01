@@ -4418,7 +4418,6 @@ RSBELX = Super Smash Bros. Project Lx
 RSBEMT = MrTacos's ModPack
 RSBEN1 = Super Smash Bros. Project M
 RSBENQ = Super Smash Bros. but Not Quite! (Gamma Version)
-RSBEPL = Super Smash Bros. Project+
 RSBEPM = Super Smash Bros. Project M
 RSBEPW = Super Smash Bros. Project M Wi-Fi
 RSBERC = Super Smash Bros. Recolor

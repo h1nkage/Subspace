@@ -68,6 +68,7 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
   constexpr u32 INDEX_HALF = 0x80000000;
   constexpr DT_s FADE_IN_RC = DT_s(0.008);
   constexpr DT_s FADE_OUT_RC = DT_s(0.064);
+  constexpr float OUTPUT_GAIN = 0.25f;
 
   // We need at least a double because the index jump has 24 bits of fractional precision.
   const double out_sample_rate = m_mixer->m_output_sample_rate;
@@ -85,7 +86,8 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
   const float fade_in_mul = -std::expm1(-DT_s(1.0) / (out_sample_rate * FADE_IN_RC));
   const float fade_out_mul = -std::expm1(-DT_s(1.0) / (out_sample_rate * FADE_OUT_RC));
 
-  const StereoPair volume{m_LVolume.load() / 256.0f, m_RVolume.load() / 256.0f};
+  const StereoPair volume{m_LVolume.load() / 256.0f * OUTPUT_GAIN,
+                          m_RVolume.load() / 256.0f * OUTPUT_GAIN};
 
   // Calculate the ideal length of the granule queue.
   const std::size_t buffer_size_ms = m_mixer->m_config_audio_buffer_ms;

@@ -2,8 +2,7 @@
 
 `Data/Sys/Subspace/Textures/RSBE01/` holds the labels of the Online menu (ORCA.md "Online menu"):
 Dolphin hires textures that Orca loads in every session, so the game's own buttons read PLAY
-ONLINE, CASUAL and RANKED and Brawl's page title reads ONLINE. Brawl and Project+ both load their
-textures as `RSBE01`; their labels hash differently, so one folder serves both.
+ONLINE, CASUAL and RANKED and Brawl's page title reads ONLINE.
 
 | File (and its `_mip1`, `_mip2`)      | Replaces                                                                                        | Game     |
 | ------------------------------------ | ----------------------------------------------------------------------------------------------- | -------- |
@@ -11,16 +10,9 @@ textures as `RSBE01`; their labels hash differently, so one folder serves both.
 | `tex1_120x16_a56825159146a723_0.png` | the page title "NINTENDO WFC" (MenMainTtlJ.03; it heads the ONLINE pages and their breadcrumbs) | Brawl    |
 | `tex1_144x88_115d82941c7412cd_2.png` | With Anyone's "BASIC BRAWL" (MenMainWifi22): CASUAL                                             | Brawl    |
 | `tex1_160x80_e364b4db513567ba_2.png` | With Anyone's "TEAM BATTLE" (MenMainWifi23): RANKED                                             | Brawl    |
-| `tex1_144x88_ecd09d11be34045f_5.png` | With Anyone's "BASIC VERSUS" (MenMainWifi22): CASUAL                                            | Project+ |
-| `tex1_160x80_5b8f52ac0127b2a8_5.png` | With Anyone's "TEAM BATTLE" (MenMainWifi23): RANKED                                             | Project+ |
 | `tex1_132x48_44a1dd712ec999f0_159b390ed5eec04d_9.png` | the character select's BRAWL logo (MenSelchrPanelRule3.1) marked casual: CASUAL | Brawl |
 | `tex1_132x48_44a1dd712ec999f0_4d236969243ec2d8_9.png` | the same marked ranked: RANKED | Brawl |
 | `tex1_132x48_44a1dd712ec999f0_952be74b413d03a4_9.png` | the same marked friends: FRIENDS. **Subspace: off for now**; the art is kept in `placeholders/`, not loaded | Brawl |
-| `tex1_128x56_57564f7b1ba3bc1c_96a987e9e0ec657e_9.png` | the character select's VERSUS (MenSelchrPanelRule3.1) marked casual: CASUAL | Project+ |
-| `tex1_128x56_57564f7b1ba3bc1c_e2dffeab0d95d424_9.png` | the same marked ranked: RANKED | Project+ |
-| `tex1_128x56_57564f7b1ba3bc1c_faaf2c3553d21273_9.png` | the same marked friends: FRIENDS. **Subspace: off for now**; the art is kept in `placeholders/`, not loaded | Project+ |
-
-Project+'s own button already reads PLAY ONLINE and its title ONLINE.
 
 **Subspace:** the fight HUD's blanks are two packs of their own, beside this one, loaded in an
 online session only as the player's NetPlay settings say (`VideoCommon/HiresTextures.cpp`):
@@ -34,11 +26,10 @@ from the game's art is kept:
 python3 Tools/orca/textures/sd-make-blank.py <disc>/DATA/files/info2/info_en.pac
 ```
 
-The relabels (`Core/Orca/UX/Relabel.h`, ORCA.md "On-screen UI") add 38 more names, listed with
+The relabels (`Core/Orca/UX/Relabel.h`, ORCA.md "On-screen UI") add 18 more names, listed with
 their words in `RELABELS` in the script. They replace READY TO FIGHT! (with PRESS START TO LOCK IN!
 and similar), the STAGE SELECT title (with each strike or pick step, right-aligned so the overlay's
-timer follows), the stage select's BRAWL / VERSUS (RANKED, CASUAL) and Project+'s stage select
-legend (STRIKE, PROPOSE, TAKE BACK; X, A, B).
+timer follows), and the stage select's BRAWL (RANKED, CASUAL).
 
 The character select's titles are paletted (C8), so their names include the palette's hash. Orca
 never draws into the game's texture. Instead, in an online room it nudges the blue of the texture's
@@ -68,7 +59,7 @@ them in `fonts/`. None is shipped with Orca: only the PNGs drawn with them are.
 | Font                             | Use                              | Licence                                                                         | Source              | SHA-256                                                            |
 | -------------------------------- | -------------------------------- | ------------------------------------------------------------------------------- | ------------------- | ------------------------------------------------------------------ |
 | `fonts/ArchivoBlack-Regular.ttf` | Brawl's labels                   | `fonts/OFL-ArchivoBlack.txt` (Copyright 2017 The Archivo Black Project Authors) | `ofl/archivoblack/` | `dd9a89a019b4849f66ab75455fe7bdf931311042cbb0f0f97acc061539703180` |
-| `fonts/Anton-Regular.ttf`        | Project+'s labels, Brawl's title | `fonts/OFL-Anton.txt` (Copyright 2020 The Anton Project Authors)                | `ofl/anton/`        | `a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab` |
+| `fonts/Anton-Regular.ttf`        | Brawl's title                    | `fonts/OFL-Anton.txt` (Copyright 2020 The Anton Project Authors)                | `ofl/anton/`        | `a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab` |
 | `fonts/RussoOne-Regular.ttf`     | READY TO FIGHT!'s relabels       | `fonts/OFL-RussoOne.txt` (Copyright 2011-2012 Jovanny Lemonad)                  | `ofl/russoone/`     | `bc0abcc660bd8b7ad3000ecb2898a27c58a29a50f7ec81652fa12e75148d09df` |
 | `fonts/Cinzel[wght].ttf`         | Brawl's stage select title       | `fonts/OFL-Cinzel.txt` (Copyright 2020 The Cinzel Project Authors)              | `ofl/cinzel/`       | `f4d83d34d1f6c741193e4acf4b3dff9531e5a67b6aa65228d00a7db72a4e0f34` |
 

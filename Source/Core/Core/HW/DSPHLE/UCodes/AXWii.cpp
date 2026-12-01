@@ -9,9 +9,11 @@
 #include <array>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <vector>
 
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
@@ -24,9 +26,193 @@
 #include "Core/HW/DSPHLE/UCodes/UCodes.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Orca/Music.h"
+#include "Core/Orca/Voices.h"
 
 namespace DSP::HLE
 {
+struct AXWiiUCode::Voices
+{
+  static constexpr u16 PCM16 = 0x000A;
+  static constexpr u32 RESYNC_SAMPLES = 256;
+  static constexpr std::size_t MAX_TAILS = 32;
+
+  struct Ghost
+  {
+    u32 end = 0;
+    bool checked = false;
+    const Orca::Voices::Clip* clip = nullptr;
+    u32 base = 0;
+    bool following = false;
+    bool near_end = false;
+    bool rendered = false;
+    u16 running = 0;
+    u32 position = 0;
+    u16 frac = 0;
+    std::array<s16, 4> last{};
+    u64 seen = 0;
+    AXPBWii voice{};
+  };
+
+  struct Tail
+  {
+    const Orca::Voices::Clip* clip = nullptr;
+    u32 base = 0;
+    AXPBWii voice{};
+  };
+
+  explicit Voices(DSPManager& dsp) : accelerator(dsp) {}
+
+  AXBuffers Buffers(int* left, int* right)
+  {
+    AXBuffers out{};
+    for (auto& ptr : out.regular_ptrs)
+      ptr = junk.data();
+    for (auto& ptr : out.wiimote_ptrs)
+      ptr = junk.data();
+    out.main_left = left;
+    out.main_right = right;
+    return out;
+  }
+
+  void Stop(Ghost& g)
+  {
+    if (g.following && g.rendered && g.running == 1 && g.near_end)
+    {
+      Tail t{g.clip, g.base, g.voice};
+      for (VolumeData* v : {&t.voice.mixer.main_left, &t.voice.mixer.main_right,
+                            &t.voice.mixer.auxA_left, &t.voice.mixer.auxA_right,
+                            &t.voice.mixer.auxB_left, &t.voice.mixer.auxB_right,
+                            &t.voice.mixer.auxC_left, &t.voice.mixer.auxC_right,
+                            &t.voice.mixer.main_surround, &t.voice.mixer.auxA_surround,
+                            &t.voice.mixer.auxB_surround, &t.voice.mixer.auxC_surround})
+      {
+        v->volume_delta = 0;
+      }
+      t.voice.vol_env.cur_volume_delta = 0;
+      if (tails.size() >= MAX_TAILS)
+        tails.erase(tails.begin());
+      tails.push_back(t);
+    }
+    g.following = false;
+    g.rendered = false;
+  }
+
+  void DropTails(const Orca::Voices::Clip* clip, u32 base)
+  {
+    std::erase_if(tails, [&](const Tail& t) { return t.clip == clip && t.base == base; });
+  }
+
+  Ghost* Follow(u32 address, const AXPBWii& voice, const DSPManager& dsp)
+  {
+    const bool playable = voice.running == 1 && voice.is_stream != 1 &&
+                          voice.audio_addr.looping == 0 && voice.audio_addr.sample_format == 0;
+    if (!playable)
+    {
+      if (const auto it = ghosts.find(address); it != ghosts.end())
+        Stop(it->second);
+      return nullptr;
+    }
+    Ghost& g = ghosts[address];
+    g.seen = frame;
+    const u32 end = HILO_TO_32(voice.audio_addr.end_addr);
+    const u32 current = HILO_TO_32(voice.audio_addr.cur_addr);
+    if (!g.checked || g.end != end)
+    {
+      Stop(g);
+      g.checked = true;
+      g.end = end;
+      g.clip = Orca::Voices::Find(
+          end, current, [&dsp](u32 at) { return dsp.ReadARAM(at); }, &g.base);
+    }
+    if (!g.clip || current < g.base || current > end + 2)
+    {
+      Stop(g);
+      return nullptr;
+    }
+    const Orca::Voices::Clip& clip = *g.clip;
+    const u32 heard = Orca::Voices::SamplesAt(current - g.base);
+    const u32 target = static_cast<u32>(u64{heard} * clip.jp_rate / clip.rate);
+    g.near_end = heard + ((u64{HILO_TO_32(voice.src.ratio)} * 96) >> 16) + 16 >= clip.samples;
+    const bool ended = g.following && g.running != 1;
+    const u32 distance = g.position > target ? g.position - target : target - g.position;
+    if (!g.following ||
+        (ended ? target + RESYNC_SAMPLES < clip.jp_samples : distance > RESYNC_SAMPLES))
+    {
+      if (!g.following)
+        Orca::Voices::NoteSwap(clip);
+      g.following = true;
+      g.running = 1;
+      g.position = std::min(target, clip.jp_samples - 1);
+      g.frac = 0;
+      g.last = {};
+      DropTails(g.clip, g.base);
+    }
+    return &g;
+  }
+
+  void Play(AXPBWii& v, const Orca::Voices::Clip& clip, const AXBuffers& out, u16 count,
+            const s16* coeffs, bool new_filter)
+  {
+    accelerator.host_data = clip.jp_pcm.data();
+    accelerator.host_size = clip.jp_pcm.size();
+    ProcessVoice(&accelerator, v, out, count, ConvertMixerControl(HILO_TO_32(v.mixer_control)),
+                 coeffs, new_filter);
+    accelerator.host_data = nullptr;
+    accelerator.host_size = 0;
+  }
+
+  void Render(Ghost& g, const AXPBWii& voice, const AXBuffers& out, u16 count, const s16* coeffs,
+              bool new_filter)
+  {
+    AXPBWii clone = voice;
+    clone.running = g.running;
+    clone.is_stream = 0;
+    clone.remote = 0;
+    clone.audio_addr.looping = 0;
+    clone.audio_addr.sample_format = PCM16;
+    clone.audio_addr.loop_addr_hi = 0;
+    clone.audio_addr.loop_addr_lo = 0;
+    const u32 last_sample = g.clip->jp_samples - 1;
+    clone.audio_addr.end_addr_hi = static_cast<u16>(last_sample >> 16);
+    clone.audio_addr.end_addr_lo = static_cast<u16>(last_sample);
+    clone.audio_addr.cur_addr_hi = static_cast<u16>(g.position >> 16);
+    clone.audio_addr.cur_addr_lo = static_cast<u16>(g.position);
+    clone.adpcm = {};
+    clone.adpcm.gain = 0x0800;
+    const u32 ratio = static_cast<u32>(std::min<u64>(
+        u64{HILO_TO_32(voice.src.ratio)} * g.clip->jp_rate / g.clip->rate, 0xFFFFFFFF));
+    clone.src.ratio_hi = static_cast<u16>(ratio >> 16);
+    clone.src.ratio_lo = static_cast<u16>(ratio);
+    clone.src.cur_addr_frac = g.frac;
+    std::copy(g.last.begin(), g.last.end(), clone.src.last_samples);
+    Play(clone, *g.clip, out, count, coeffs, new_filter);
+    g.running = clone.running;
+    g.position = HILO_TO_32(clone.audio_addr.cur_addr);
+    g.frac = clone.src.cur_addr_frac;
+    std::copy_n(clone.src.last_samples, g.last.size(), g.last.begin());
+    g.voice = clone;
+    g.rendered = true;
+  }
+
+  void Finish(const AXBuffers& out, const s16* coeffs, bool new_filter)
+  {
+    for (auto& entry : ghosts)
+    {
+      if (entry.second.following && entry.second.seen != frame)
+        Stop(entry.second);
+    }
+    for (Tail& t : tails)
+      Play(t.voice, *t.clip, out, static_cast<u16>(Orca::Music::FRAME_SAMPLES), coeffs, new_filter);
+    std::erase_if(tails, [](const Tail& t) { return t.voice.running != 1; });
+  }
+
+  HLEAccelerator accelerator;
+  std::array<int, 32 * 3> junk{};
+  std::map<u32, Ghost> ghosts;
+  std::vector<Tail> tails;
+  u64 frame = 0;
+};
+
 AXWiiUCode::AXWiiUCode(DSPHLE* dsphle, u32 crc)
     : AXUCode(dsphle, crc, false), m_last_main_volume(0x8000)
 {
@@ -39,7 +225,10 @@ AXWiiUCode::AXWiiUCode(DSPHLE* dsphle, u32 crc)
   m_new_filter = crc == 0x347112ba || crc == 0x4cc52064;
 
   m_accelerator = std::make_unique<HLEAccelerator>(dsphle->GetSystem().GetDSP());
+  m_voices = std::make_unique<Voices>(dsphle->GetSystem().GetDSP());
 }
+
+AXWiiUCode::~AXWiiUCode() = default;
 
 void AXWiiUCode::Initialize()
 {
@@ -132,8 +321,8 @@ void AXWiiUCode::HandleCommandList()
         addr_hi = m_cmdlist[curr_idx++];
         addr_lo = m_cmdlist[curr_idx++];
         RunCompressor(threshold, frames, HILO_TO_32(addr), 3,
-                      m_music_split ? m_music_left : nullptr,
-                      m_music_split ? m_music_right : nullptr);
+                      m_speaker_split ? m_speaker_minus_left : nullptr,
+                      m_speaker_split ? m_speaker_minus_right : nullptr);
         break;
       }
 
@@ -231,8 +420,8 @@ void AXWiiUCode::HandleCommandList()
         addr_hi = m_cmdlist[curr_idx++];
         addr_lo = m_cmdlist[curr_idx++];
         RunCompressor(threshold, frames, HILO_TO_32(addr), 3,
-                      m_music_split ? m_music_left : nullptr,
-                      m_music_split ? m_music_right : nullptr);
+                      m_speaker_split ? m_speaker_minus_left : nullptr,
+                      m_speaker_split ? m_speaker_minus_right : nullptr);
         break;
       }
 
@@ -281,9 +470,11 @@ void AXWiiUCode::SetupProcessing(u32 init_addr)
   }};
   InitMixingBuffers<3 /*ms*/>(init_addr, buffers);
 
-  m_music_split = !Orca::Music::On();
-  std::fill(std::begin(m_music_left), std::end(m_music_left), 0);
-  std::fill(std::begin(m_music_right), std::end(m_music_right), 0);
+  m_music_off = !Orca::Music::On();
+  m_voices_on = Orca::Voices::Active();
+  m_speaker_split = m_music_off || m_voices_on;
+  std::fill(std::begin(m_speaker_minus_left), std::end(m_speaker_minus_left), 0);
+  std::fill(std::begin(m_speaker_minus_right), std::end(m_speaker_minus_right), 0);
 }
 
 void AXWiiUCode::AddToLR(u32 val_addr, bool neg)
@@ -455,6 +646,10 @@ void AXWiiUCode::ProcessPBList(u32 pb_addr)
   AXPBWii pb;
 
   auto& memory = m_dsphle->GetSystem().GetMemory();
+  const auto& dsp = m_dsphle->GetSystem().GetDSP();
+  const s16* const coeffs = m_coeffs_checksum ? m_coeffs.data() : nullptr;
+  Voices& voices = *m_voices;
+  ++voices.frame;
   while (pb_addr)
   {
     AXBuffers buffers = {{m_samples_main_left, m_samples_main_right, m_samples_main_surround,
@@ -474,16 +669,19 @@ void AXWiiUCode::ProcessPBList(u32 pb_addr)
         m_stream_voices.IsMusic(pb_addr, pb.is_stream, HILO_TO_32(pb.audio_addr.loop_addr),
                                 HILO_TO_32(pb.audio_addr.end_addr),
                                 HILO_TO_32(pb.audio_addr.cur_addr)) &&
-        m_music_split;
+        m_music_off;
+    Voices::Ghost* const ghost = m_voices_on ? voices.Follow(pb_addr, pb, dsp) : nullptr;
     // The main buffers are sized for AX GC's 5 ms; a Wii frame uses the first 3 ms.
     std::array<int, Orca::Music::FRAME_SAMPLES> left_before, right_before;
     static_assert(Orca::Music::FRAME_SAMPLES <= std::extent_v<decltype(m_samples_main_left)> &&
                   Orca::Music::FRAME_SAMPLES <= std::extent_v<decltype(m_samples_main_right)>);
-    if (music)
+    if (music || ghost)
     {
       std::copy_n(m_samples_main_left, left_before.size(), left_before.begin());
       std::copy_n(m_samples_main_right, right_before.size(), right_before.begin());
     }
+    std::array<int, Orca::Music::FRAME_SAMPLES> jp_left{}, jp_right{};
+    AXBuffers jp_buffers = voices.Buffers(jp_left.data(), jp_right.data());
 
     if (m_old_axwii &&
         (pb.updates.num_updates[0] | pb.updates.num_updates[1] | pb.updates.num_updates[2]))
@@ -492,6 +690,8 @@ void AXWiiUCode::ProcessPBList(u32 pb_addr)
       for (int curr_ms = 0; curr_ms < 3; ++curr_ms)
       {
         ApplyUpdatesForMs(curr_ms, pb, pb.updates.num_updates, updates);
+        if (ghost)
+          voices.Render(*ghost, pb, jp_buffers, spms, coeffs, m_new_filter);
         ProcessVoice(static_cast<HLEAccelerator*>(m_accelerator.get()), pb, buffers, spms,
                      ConvertMixerControl(HILO_TO_32(pb.mixer_control)),
                      m_coeffs_checksum ? m_coeffs.data() : nullptr, m_new_filter);
@@ -501,28 +701,45 @@ void AXWiiUCode::ProcessPBList(u32 pb_addr)
           ptr += spms;
         for (auto& ptr : buffers.wiimote_ptrs)
           ptr += 6;
+        jp_buffers.main_left += spms;
+        jp_buffers.main_right += spms;
       }
     }
     else
     {
+      if (ghost)
+        voices.Render(*ghost, pb, jp_buffers, 96, coeffs, m_new_filter);
       ProcessVoice(static_cast<HLEAccelerator*>(m_accelerator.get()), pb, buffers, 96,
                    ConvertMixerControl(HILO_TO_32(pb.mixer_control)),
                    m_coeffs_checksum ? m_coeffs.data() : nullptr, m_new_filter);
     }
 
-    if (music)
+    if (music || ghost)
     {
       for (size_t i = 0; i < left_before.size(); ++i)
       {
-        m_music_left[i] += static_cast<int>(static_cast<u32>(m_samples_main_left[i]) -
-                                            static_cast<u32>(left_before[i]));
-        m_music_right[i] += static_cast<int>(static_cast<u32>(m_samples_main_right[i]) -
-                                             static_cast<u32>(right_before[i]));
+        m_speaker_minus_left[i] += static_cast<int>(static_cast<u32>(m_samples_main_left[i]) -
+                                                    static_cast<u32>(left_before[i])) -
+                                   jp_left[i];
+        m_speaker_minus_right[i] += static_cast<int>(static_cast<u32>(m_samples_main_right[i]) -
+                                                     static_cast<u32>(right_before[i])) -
+                                    jp_right[i];
       }
     }
 
     WritePB(memory, pb_addr, pb);
     pb_addr = HILO_TO_32(pb.next_pb);
+  }
+
+  if (m_voices_on)
+  {
+    std::array<int, Orca::Music::FRAME_SAMPLES> tail_left{}, tail_right{};
+    voices.Finish(voices.Buffers(tail_left.data(), tail_right.data()), coeffs, m_new_filter);
+    for (size_t i = 0; i < tail_left.size(); ++i)
+    {
+      m_speaker_minus_left[i] -= tail_left[i];
+      m_speaker_minus_right[i] -= tail_right[i];
+    }
   }
 }
 
@@ -632,12 +849,12 @@ void AXWiiUCode::OutputSamples(u32 lr_addr, u32 surround_addr, u16 volume, bool 
 
   // The same frame without the music, for this machine's speakers only (Orca/Music.h).
   std::optional<Orca::Music::Frame> quiet;
-  if (m_music_split)
+  if (m_speaker_split)
   {
     using Bus = std::span<const int, Orca::Music::FRAME_SAMPLES>;
     quiet = Orca::Music::MixFrame(Bus{m_samples_main_left, Bus::extent},
-                                  Bus{m_samples_main_right, Bus::extent}, m_music_left,
-                                  m_music_right, volume_ramp);
+                                  Bus{m_samples_main_right, Bus::extent}, m_speaker_minus_left,
+                                  m_speaker_minus_right, volume_ramp);
   }
 
   auto& memory = m_dsphle->GetSystem().GetMemory();

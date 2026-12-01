@@ -158,7 +158,7 @@ TEST_F(OrcaSessionTextures, RequestedModIgnoresPlayerFilesBeforeProfileSelection
 TEST_F(OrcaSessionTextures, LegacySessionSeedAndTextureFileListAreByteIdentical)
 {
   const std::string expected = TrustedOnly(m_engine) + PlayerOnly();
-  for (const std::string game : {"RSBE01", "PPLUS32", "PPLUS321"})
+  for (const std::string game : {"RSBE01"})
   {
     Orca::Profile profile;
     profile.game_id = game;

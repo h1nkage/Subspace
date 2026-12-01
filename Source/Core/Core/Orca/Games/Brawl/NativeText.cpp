@@ -407,7 +407,7 @@ void Frame(const Core::CPUThreadGuard& guard, bool resimulating,
            const std::vector<Events::PortInfo>& ports, std::optional<bool> band_clock)
 {
   const Rules::Ruleset ruleset = Rules::ProfileRuleset();
-  if (ruleset != Rules::Ruleset::Brawl && ruleset != Rules::Ruleset::PPlus)
+  if (ruleset != Rules::Ruleset::Brawl)
   {
     s_shown.store(0, std::memory_order_relaxed);
     return;

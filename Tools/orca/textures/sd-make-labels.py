@@ -5,14 +5,12 @@
 
 Writes the texture pack Orca loads in every session (Data/Sys/Subspace/Textures/RSBE01; see ORCA.md
 "Online menu" and "On-screen UI"). Each PNG uses a Dolphin hires texture name, so it replaces
-one game texture on screen and never touches emulated memory. Brawl and Project+ both load
-textures as RSBE01, but their labels hash differently, so one folder serves both.
+one game texture on screen and never touches emulated memory.
 
   python3 Tools/orca/textures/sd-make-labels.py [--out <dir>] [--sheet <preview.png>]
 
 Needs Pillow. The fonts sit next to this script with their SIL Open Font License 1.1 texts: Archivo
-Black (Brawl's labels), Anton (Project+'s labels, Brawl's title bar, STAGE SELECT, Project+'s
-legend), Russo One (READY TO FIGHT!) and Cinzel (Brawl's stage select title). Nothing is derived
+Black (Brawl's labels), Anton (Brawl's title bar, STAGE SELECT), Russo One (READY TO FIGHT!) and Cinzel (Brawl's stage select title). Nothing is derived
 from the game's art; the boxes below only record where the game's letters sit.
 
 Labels are drawn at 4x with mip levels down to 1x (_mip1.png at 2x, _mip2.png at 1x). Dolphin
@@ -39,8 +37,8 @@ SCALE = 4
 #   name: Dolphin's name for the game's texture (tex1_<w>x<h>_<XXH64 of its data>_<GX format>)
 #   lines: the text, one string per line
 #   box: where the game's own letters sit in its texture (x0, y0, x1, y1), native pixels
-#   style: brawl (black, white rim and soft halo), pplus (black, white outline), title (white),
-#          brawl-css and pplus-css (the character select's mode title: a gradient fill, black outline)
+#   style: brawl (black, white rim and soft halo), title (white),
+#          brawl-css (the character select's mode title: a gradient fill, black outline)
 LABELS = [
     # Brawl's main menu: the Wi-Fi button's label (MenMainFrTop15, "NINTENDO Wi-Fi CONNECTION").
     # Subspace: off for now, so the game's own label shows. The last drawn art is kept in
@@ -58,14 +56,9 @@ LABELS = [
     # as CASUAL's clears its own.)
     dict(name="tex1_160x80_e364b4db513567ba_2", lines=["Ranked"], box=(7, 18, 140, 62),
          style="brawl"),
-    # Project+'s With Anyone: Basic Versus (MenMainWifi22) and Team Battle (MenMainWifi23).
-    dict(name="tex1_144x88_ecd09d11be34045f_5", lines=["CASUAL"], box=(11, 16, 133, 71),
-         style="pplus"),
-    dict(name="tex1_160x80_5b8f52ac0127b2a8_5", lines=["RANKED"], box=(24, 14, 136, 66),
-         style="pplus"),
     # The character select's mode title (MenSelchrPanelRule3.1), one per mode. Orca marks the mode
     # in an invisible palette entry (UX/CssTitle.h), so each mode hashes to its own name. Brawl's
-    # uses the gold of its other rule titles; Project+'s the mint of its VERSUS.
+    # uses the gold of its other rule titles.
     dict(name="tex1_132x48_44a1dd712ec999f0_159b390ed5eec04d_9", lines=["Casual"],
          box=(8, 12, 124, 36), style="brawl-css"),
     dict(name="tex1_132x48_44a1dd712ec999f0_4d236969243ec2d8_9", lines=["Ranked"],
@@ -74,66 +67,36 @@ LABELS = [
     # placeholders/ (not loaded). Uncomment or copy those PNGs back to bring it back.
     # dict(name="tex1_132x48_44a1dd712ec999f0_952be74b413d03a4_9", lines=["Friends"],
     #      box=(8, 12, 124, 36), style="brawl-css"),
-    dict(name="tex1_128x56_57564f7b1ba3bc1c_96a987e9e0ec657e_9", lines=["CASUAL"],
-         box=(16, 17, 113, 39), style="pplus-css"),
-    dict(name="tex1_128x56_57564f7b1ba3bc1c_e2dffeab0d95d424_9", lines=["RANKED"],
-         box=(16, 17, 113, 39), style="pplus-css"),
-    # Subspace: FRIENDS off for now, so the game's own title shows; the last drawn art is kept in
-    # placeholders/ (not loaded). Uncomment or copy those PNGs back to bring it back.
-    # dict(name="tex1_128x56_57564f7b1ba3bc1c_faaf2c3553d21273_9", lines=["FRIENDS"],
-    #      box=(13, 17, 116, 39), style="pplus-css"),
 ]
 
 # The relabels (Core/Orca/Games/Brawl/Relabel.h, ORCA.md "On-screen UI"): the game's big words say what
 # to do now. Orca marks each texture with an invisible value, so each label hashes to its own name:
 #   band-<game>-<n>   READY TO FIGHT! (MenSelchrReady01_2, C4 352x36): 1 PRESS START TO LOCK IN!,
 #                     2 WINNER PICKS FIRST!, 3 LOSER PICKS NOW!
-#   line-<game>-<n>   STAGE SELECT (MenSelmapBack07, I4; Brawl 128x16, Project+ 189x30): whose
+#   line-<game>-<n>   STAGE SELECT (MenSelmapBack07, I4 128x16): whose
 #                     turn and what, Relabel::LineFor's numbering
 #   title-<game>-<n>  the stage select's BRAWL / VERSUS (MenSelchrRtitle.30, I4 120x24): 1 RANKED,
 #                     2 CASUAL
-#   legend-info       Project+'s stage select legend's words and icons (CornerInfo, I4 245x53)
-#   legend-buttons    its buttons (CornerButtons, IA8 150x50): X, A, B
 # Names are Dolphin's hashes of the marked textures.
 RELABELS = [
     ("band-brawl-1", "tex1_352x36_260eae27613f7b8a_0f0d1db67c43a0e3_8", "PRESS START TO LOCK IN!"),
-    ("band-pplus-1", "tex1_352x36_ca0167082a3a208f_d479558876e2417e_8", "PRESS START TO LOCK IN!"),
     ("band-brawl-2", "tex1_352x36_260eae27613f7b8a_666aa1e6e564359f_8", "WINNER PICKS FIRST!"),
-    ("band-pplus-2", "tex1_352x36_ca0167082a3a208f_93e0d76a7dbd4ba2_8", "WINNER PICKS FIRST!"),
     ("band-brawl-3", "tex1_352x36_260eae27613f7b8a_b25d489bffb02296_8", "LOSER PICKS NOW!"),
-    ("band-pplus-3", "tex1_352x36_ca0167082a3a208f_dbed1c4865ad6bc6_8", "LOSER PICKS NOW!"),
     ("line-brawl-1", "tex1_128x16_79a80b5f41fb3faf_0", "P1 STRIKES 1"),
-    ("line-pplus-1", "tex1_189x30_5ff5c75022995de6_0", "P1 STRIKES 1"),
     ("line-brawl-2", "tex1_128x16_4d669b592545413a_0", "P1 STRIKES 2"),
-    ("line-pplus-2", "tex1_189x30_d1303babebb83c7a_0", "P1 STRIKES 2"),
     ("line-brawl-3", "tex1_128x16_76c379d19487a91b_0", "P1 STRIKES 3"),
-    ("line-pplus-3", "tex1_189x30_e81fc524332deea9_0", "P1 STRIKES 3"),
     ("line-brawl-4", "tex1_128x16_8f915d2039abe0b3_0", "P2 STRIKES 1"),
-    ("line-pplus-4", "tex1_189x30_028f53f3362a11c8_0", "P2 STRIKES 1"),
     ("line-brawl-5", "tex1_128x16_29d872a8b2573932_0", "P2 STRIKES 2"),
-    ("line-pplus-5", "tex1_189x30_4b347d5515f6b6b6_0", "P2 STRIKES 2"),
     ("line-brawl-6", "tex1_128x16_08fc7a7f0e79bc3a_0", "P2 STRIKES 3"),
-    ("line-pplus-6", "tex1_189x30_876c88de030de85a_0", "P2 STRIKES 3"),
     ("line-brawl-7", "tex1_128x16_d109656f148b9555_0", "P1 BANS 1"),
-    ("line-pplus-7", "tex1_189x30_5f998e28cdb67a31_0", "P1 BANS 1"),
     ("line-brawl-8", "tex1_128x16_7562692397982484_0", "P1 BANS 2"),
-    ("line-pplus-8", "tex1_189x30_3a09724fd5016586_0", "P1 BANS 2"),
     ("line-brawl-9", "tex1_128x16_a2448cb4b7da1b3c_0", "P2 BANS 1"),
-    ("line-pplus-9", "tex1_189x30_f0cfeb3c53e07be7_0", "P2 BANS 1"),
     ("line-brawl-10", "tex1_128x16_318db95cc34a3886_0", "P2 BANS 2"),
-    ("line-pplus-10", "tex1_189x30_9702d00c0e686aa2_0", "P2 BANS 2"),
     ("line-brawl-11", "tex1_128x16_c5f131b811d425d3_0", "P1 PICKS"),
-    ("line-pplus-11", "tex1_189x30_79f7db5ce7c05cef_0", "P1 PICKS"),
     ("line-brawl-12", "tex1_128x16_cf81f52a3b1d38d7_0", "P2 PICKS"),
-    ("line-pplus-12", "tex1_189x30_0e65069734c8504f_0", "P2 PICKS"),
     ("line-brawl-13", "tex1_128x16_bd1aa1d7e611c8d2_0", "PICK A STAGE"),
-    ("line-pplus-13", "tex1_189x30_392ed36467f522bc_0", "PICK A STAGE"),
     ("title-brawl-1", "tex1_120x24_8c349c96744f9bc7_0", "RANKED"),
-    ("title-pplus-1", "tex1_120x24_1604ccdc8de0780d_0", "RANKED"),
     ("title-brawl-2", "tex1_120x24_8e68a6bb69e7335c_0", "CASUAL"),
-    ("title-pplus-2", "tex1_120x24_0ec8c86664faeefc_0", "CASUAL"),
-    ("legend-info", "tex1_245x53_c522515513a179c6_0", "STRIKE PROPOSE TAKE BACK"),
-    ("legend-buttons", "tex1_150x50_fca24ef397f2d1e0_3", "X A B"),
 ]
 
 
@@ -181,7 +144,7 @@ def intensity(mask):
 def draw_relabel(key, name, text):
     w, h = size_of(name)
     W, H = w * SCALE, h * SCALE
-    kind, game = key.split("-")[0], (key.split("-")[1] if key.count("-") == 2 else "")
+    kind = key.split("-")[0]
     if kind == "band":
         # White letters in a dark outline, which the game tints, like its own READY TO FIGHT!.
         m = fitted(font_mask(text, RUSSO, 0.02), (4, 4, 348, 32), w, h)
@@ -192,55 +155,21 @@ def draw_relabel(key, name, text):
     if kind == "line":
         # In italics like the game's STAGE SELECT, right-aligned: the overlay's timer follows the
         # texture's right end (Overlay.cpp).
-        box = (1, 1, 127, 15) if game == "brawl" else (1, 2, 188, 28)
+        box = (1, 1, 127, 15)
         return intensity(fitted(slanted(font_mask(text, ANTON, 0.03), 0.22), box, w, h,
                                 align="right"))
     if kind == "title":
-        # Brawl's BRAWL is a serif in capitals; Project+'s VERSUS a condensed sans.
-        if game == "brawl":
-            m = fitted(font_mask(text, CINZEL, 0.0, weight=900), (17, 3, 103, 21), w, h)
-        else:
-            m = fitted(font_mask(text, ANTON, 0.03), (2, 3, 68, 22), w, h)
+        # Brawl's BRAWL is a serif in capitals.
+        m = fitted(font_mask(text, CINZEL, 0.0, weight=900), (17, 3, 103, 21), w, h)
         return intensity(m)
-    if key == "legend-info":
-        m = Image.new("L", (W, H), 0)
-        for word, box in (("STRIKE", (1, 1, 67, 21)), ("PROPOSE", (84, 1, 150, 21)),
-                          ("TAKE BACK", (166, 1, 244, 21))):
-            m = ImageChops.lighter(m, fitted(font_mask(word, ANTON, 0.03), box, w, h))
-        d = ImageDraw.Draw(m)
-        s, lw = SCALE, int(4.2 * SCALE)
-        # Under each word its sign: a cross, a tick, an arrow curling back.
-        d.line([(8 * s, 27 * s), (33 * s, 48 * s)], fill=255, width=lw)
-        d.line([(33 * s, 27 * s), (8 * s, 48 * s)], fill=255, width=lw)
-        d.line([(88 * s, 38 * s), (96 * s, 47 * s), (110 * s, 27 * s)], fill=255, width=lw,
-               joint="curve")
-        d.arc([(170 * s, 27 * s), (196 * s, 50 * s)], 200, 450, fill=255, width=lw)
-        d.polygon([(166 * s, 31 * s), (178 * s, 26 * s), (176 * s, 39 * s)], fill=255)
-        return intensity(m)
-    # legend-buttons: the GameCube's X, A and B where the game's own buttons sit.
-    s = SCALE
-    out = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(out)
-    f = ImageFont.truetype(ANTON, int(26 * s))
-    for letter, cx, r in (("X", 17.5, 15.5), ("A", 61.5, 23), ("B", 119, 20)):
-        c = (cx * s, 25 * s)
-        d.ellipse([c[0] - r * s, c[1] - r * s, c[0] + r * s, c[1] + r * s], fill=(60, 60, 60, 255))
-        rr = r - 2.2
-        d.ellipse([c[0] - rr * s, c[1] - rr * s, c[0] + rr * s, c[1] + rr * s],
-                  fill=(222, 222, 222, 255))
-        d.text(c, letter, font=f, fill=(56, 56, 56, 255), anchor="mm")
-    return out
 
 
 # The character select titles' fills, top to bottom (position 0-1 down the letters, RGB): measured
-# on the game's own rule titles, a gold with a white band through the middle (Brawl's) and a teal
-# to white to green (Project+'s VERSUS).
+# on the game's own rule titles, a gold with a white band through the middle (Brawl's).
 GRADIENTS = {
     "brawl-css": [(0.0, (221, 204, 102)), (0.3, (221, 204, 110)), (0.42, (238, 221, 170)),
                   (0.5, (255, 246, 220)), (0.56, (255, 255, 255)), (0.62, (255, 246, 220)),
                   (0.7, (238, 221, 170)), (0.8, (221, 204, 112)), (1.0, (221, 204, 102))],
-    "pplus-css": [(0.0, (65, 222, 189)), (0.25, (148, 230, 205)), (0.45, (222, 246, 230)),
-                  (0.55, (222, 246, 230)), (0.75, (139, 230, 172)), (1.0, (74, 213, 123))],
 }
 
 
@@ -307,8 +236,6 @@ def text_mask(label, w, h):
     for text in label["lines"]:
         if style in ("brawl", "brawl-css"):
             lines.append(line_mask(small_caps_runs(text, ARCHIVO, big), big * 0.01))
-        elif style in ("pplus", "pplus-css"):
-            lines.append(line_mask([(text, ImageFont.truetype(ANTON, big))], big * 0.02))
         else:
             # Anton as it comes (condensed, like the game's titles), with hardly any tracking.
             lines.append(line_mask([(text, ImageFont.truetype(ANTON, big))], big * 0.03))
@@ -326,10 +253,6 @@ def text_mask(label, w, h):
     if style == "title":
         k = bh / th
     kx = k
-    if style == "pplus-css":
-        # Project+'s title letters are wider than Anton's: its full height, widened to the box.
-        k = bh / th
-        kx = min(bw / tw, k * 1.6)
     block = block.resize((max(1, int(tw * kx)), max(1, int(th * k))), Image.LANCZOS)
     out = Image.new("L", (W, H), 0)
     out.paste(block, (x0 + (bw - block.width) // 2, y0 + (bh - block.height) // 2))
@@ -405,7 +328,7 @@ def main():
     work = [(label, lambda label=label: draw(label)) for label in LABELS]
     for key, name, text in RELABELS:
         kind = key.split("-")[0]
-        style = "intensity" if kind in ("line", "title") or key == "legend-info" else "relabel"
+        style = "intensity" if kind in ("line", "title") else "relabel"
         work.append((dict(name=name, style=style),
                      lambda key=key, name=name, text=text: draw_relabel(key, name, text)))
     for label, make in work:
