@@ -38,6 +38,13 @@ const Info<bool> NETPLAY_SUBSPACE_CORNER_PING{{System::Main, "NetPlay", "Subspac
 const Info<bool> NETPLAY_SUBSPACE_DIRECT_LINKS{{System::Main, "NetPlay", "SubspaceDirectLinks"},
                                                true};
 const Info<bool> NETPLAY_SUBSPACE_FRAME_MS{{System::Main, "NetPlay", "SubspaceFrameMs"}, false};
+const Info<int> NETPLAY_SUBSPACE_RUNAHEAD{{System::Main, "NetPlay", "SubspaceRunahead"}, 0};
+const Info<std::string> NETPLAY_SUBSPACE_MATCH_SERVER{
+    {System::Main, "NetPlay", "SubspaceMatchServer"}, "127.0.0.1:8765"};
+const Info<int> NETPLAY_SUBSPACE_MAX_PING{{System::Main, "NetPlay", "SubspaceMaxPing"}, 120};
+const Info<std::string> NETPLAY_SUBSPACE_RANKED_KEY{
+    {System::Main, "NetPlay", "SubspaceRankedKey"}, ""};
+const Info<int> NETPLAY_SUBSPACE_MATCH_MODE{{System::Main, "NetPlay", "SubspaceMatchMode"}, 0};
 
 const Info<u16> NETPLAY_HOST_PORT{{System::Main, "NetPlay", "HostPort"}, DEFAULT_LISTEN_PORT};
 const Info<std::string> NETPLAY_ADDRESS{{System::Main, "NetPlay", "Address"}, "127.0.0.1"};

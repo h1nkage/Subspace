@@ -505,6 +505,7 @@ std::optional<DelayRequest> s_delay_request;
 std::optional<int> s_volume_request;
 std::atomic<bool> s_show_ping{false};
 std::atomic<int> s_hud_names{-1};
+std::atomic<int> s_runahead{-1};
 std::atomic<bool> s_corner_sprite{true};
 std::atomic<bool> s_corner_fps{true};
 std::atomic<bool> s_corner_ping{true};
@@ -530,6 +531,13 @@ void TakeLobbyLine(const std::string& line)
     int on = -1;
     if (in >> on && (on == 0 || on == 1))
       flag.store(on == 1, std::memory_order_relaxed);
+    return;
+  }
+  if (cmd == "runahead")
+  {
+    int frames = -1;
+    if (in >> frames && frames >= 0 && frames <= MAX_RUNAHEAD)
+      s_runahead.store(frames, std::memory_order_relaxed);
     return;
   }
   if (cmd == "names")
@@ -655,6 +663,21 @@ bool ShowFrameMs()
 {
   EnsureLobbyReader();
   return s_frame_ms.load(std::memory_order_relaxed);
+}
+
+int Runahead()
+{
+  EnsureLobbyReader();
+  if (const int frames = s_runahead.load(std::memory_order_relaxed); frames >= 0)
+    return frames;
+  const std::string launch = Orca::GetEnv("ORCA_RUNAHEAD");
+  int expected = -1;
+  s_runahead.compare_exchange_strong(
+      expected, launch.size() == 1 && launch[0] >= '0' && launch[0] <= '0' + MAX_RUNAHEAD ?
+                    launch[0] - '0' :
+                    0,
+      std::memory_order_relaxed);
+  return s_runahead.load(std::memory_order_relaxed);
 }
 
 int HudNames()

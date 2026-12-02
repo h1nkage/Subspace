@@ -297,6 +297,7 @@ void MenuBar::AddToolsMenu()
   // Subspace profile then play with rollback (Core/Orca/Local).
   tools_menu->addAction(tr("Start &NetPlay..."), this, &MenuBar::StartNetPlay);
   tools_menu->addAction(tr("Browse &NetPlay Sessions...."), this, &MenuBar::BrowseNetPlay);
+  tools_menu->addAction(tr("Ma&tchmaking..."), this, &MenuBar::FindMatch)->setVisible(false);
 
   tools_menu->addSeparator();
 

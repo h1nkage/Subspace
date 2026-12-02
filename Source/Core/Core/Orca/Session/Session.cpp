@@ -1617,7 +1617,7 @@ void Session::TrackAdvantage()
   m_balance_samples = 0;
 }
 
-Pads Session::PadsFor(int frame)
+Pads Session::PadsFor(int frame, bool hold_local) const
 {
   if (frame >= m_log_base && frame < LogEnd())
     return m_log[frame - m_log_base];
@@ -1627,15 +1627,19 @@ Pads Session::PadsFor(int frame)
     if (!Plugged(s, frame))
       pads[s] = UNPLUGGED_PAD;
   }
-  if (const auto it = m_local.find(frame);
-      it != m_local.end() && Plugged(m_config.local_seat, frame))
-  {
-    pads[m_config.local_seat] = it->second;
-  }
+  const auto local_input = [frame, hold_local](const std::map<int, Pad>& inputs) -> const Pad* {
+    if (const auto it = inputs.find(frame); it != inputs.end())
+      return &it->second;
+    if (!hold_local)
+      return nullptr;
+    const auto after = inputs.upper_bound(frame);
+    return after == inputs.begin() ? nullptr : &std::prev(after)->second;
+  };
+  if (const Pad* pad = local_input(m_local); pad && Plugged(m_config.local_seat, frame))
+    pads[m_config.local_seat] = *pad;
   for (const int seat : m_config.co_seats)
-    if (const auto input = m_co_local[seat].find(frame);
-        input != m_co_local[seat].end() && IsLocal(seat) && Plugged(seat, frame))
-      pads[seat] = input->second;
+    if (const Pad* pad = local_input(m_co_local[seat]); pad && IsLocal(seat) && Plugged(seat, frame))
+      pads[seat] = *pad;
   for (int s = 0; s < m_config.seats; ++s)
   {
     if (IsLocal(s) || !Plugged(s, frame))

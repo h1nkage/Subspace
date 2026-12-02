@@ -63,6 +63,7 @@
 #include "DolphinQt/NetPlay/ClickBlurLabel.h"
 #include "DolphinQt/NetPlay/GameDigestDialog.h"
 #include "DolphinQt/NetPlay/GameListDialog.h"
+#include "DolphinQt/NetPlay/OrcaEngine.h"
 #include "DolphinQt/NetPlay/PadMappingDialog.h"
 #include "DolphinQt/QtUtils/ModalMessageBox.h"
 #include "DolphinQt/QtUtils/QueueOnObject.h"
@@ -975,6 +976,8 @@ void NetPlayDialog::SendOrcaShowPing(bool force)
   send("framems", Config::Get(Config::NETPLAY_SUBSPACE_FRAME_MS) ? 1 : 0, &m_orca_frame_ms_sent);
   send("cornerping", Config::Get(Config::NETPLAY_SUBSPACE_CORNER_PING) ? 1 : 0,
        &m_orca_corner_ping_sent);
+  send("runahead", std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_RUNAHEAD), 0, 3),
+       &m_orca_runahead_sent);
 }
 
 void NetPlayDialog::SendOrcaVolume(bool force)
@@ -1403,99 +1406,6 @@ void NetPlayDialog::LaunchOrca(const NetPlay::OrcaLaunch& launch)
   QueueOnObject(this, [this, launch] { StartOrcaEngine(launch); });
 }
 
-namespace
-{
-// The YG engine is built next to Dolphin (Binary/<arch>/ on Windows, the build's Binaries/ folder
-// elsewhere).
-QString FindOrcaEngine()
-{
-  const QString dir = QCoreApplication::applicationDirPath();
-  for (const QString& name :
-       {QStringLiteral("SubspaceNoGUI.exe"), QStringLiteral("DolphinNoGUI.exe"),
-        QStringLiteral("dolphin-emu-nogui"),
-        QStringLiteral("DolphinNoGUI"), QStringLiteral("dolphin-nogui")})
-  {
-    const QString path = dir + QLatin1Char('/') + name;
-    if (QFileInfo(path).isExecutable())
-      return path;
-  }
-  return {};
-}
-// Copies a folder's files and subfolders into `to`. False on any failure.
-bool CopyFolder(const QString& from, const QString& to)
-{
-  const QDir source(from);
-  if (!source.exists() || !QDir().mkpath(to))
-    return false;
-  QDirIterator it(from, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden,
-                  QDirIterator::Subdirectories);
-  while (it.hasNext())
-  {
-    const QString path = it.next();
-    const QString target = to + QLatin1Char('/') + source.relativeFilePath(path);
-    if (it.fileInfo().isDir())
-    {
-      if (!QDir().mkpath(target))
-        return false;
-    }
-    else
-    {
-      QFile::remove(target);
-      if (!QFile::copy(path, target))
-        return false;
-    }
-  }
-  return true;
-}
-
-// The user folder the engine plays rollback games in (<user folder>/Rollback), made fresh for
-// every game. Every player's must hold the same things the engine's compatibility key reads, or
-// their games refuse each other (Orca/Session/Online.cpp CompatibilityKeyParts): so it gets the
-// build's standard save for the game (Sys/Subspace/Saves/<game ID>, laid out as the save's title
-// folder; no save when the build has none) and no per-game settings, never the player's own save
-// or INIs. The player's settings that don't change the game (controllers, hotkeys, video) are
-// copied in. Returns the folder, or "" with *error.
-QString PrepareRollbackUserFolder(const std::string& game_id, QString* error)
-{
-  const QString user = QString::fromStdString(File::GetUserPath(D_USER_IDX));
-  const QString root = user + QStringLiteral("Rollback");
-  const QString config = root + QStringLiteral("/Config");
-  if (!QDir().mkpath(config))
-  {
-    *error = QStringLiteral("can't create %1").arg(QDir::toNativeSeparators(config));
-    return {};
-  }
-  for (const char* name : {"Dolphin.ini", "GFX.ini", "GCPadNew.ini", "GCKeyNew.ini", "Hotkeys.ini"})
-  {
-    const QString target = config + QLatin1Char('/') + QLatin1String(name);
-    QFile::remove(target);
-    const QString source = user + QStringLiteral("Config/") + QLatin1String(name);
-    if (QFile::exists(source) && !QFile::copy(source, target))
-    {
-      *error = QStringLiteral("can't copy %1").arg(QLatin1String(name));
-      return {};
-    }
-  }
-  QDir(root + QStringLiteral("/GameSettings")).removeRecursively();
-
-  // A disc's save lives under title 00010000/<the game ID's first four characters, in hex>.
-  if (game_id.size() >= 4)
-  {
-    const QString title =
-        root + QStringLiteral("/Wii/title/00010000/") +
-        QString::fromLatin1(QByteArray::fromStdString(game_id.substr(0, 4)).toHex());
-    QDir(title).removeRecursively();
-    const QString standard = QString::fromStdString(File::GetSysDirectory()) +
-                             QStringLiteral("Subspace/Saves/") + QString::fromStdString(game_id);
-    if (QDir(standard).exists() && !CopyFolder(standard, title))
-    {
-      *error = QStringLiteral("can't copy the standard save");
-      return {};
-    }
-  }
-  return root;
-}
-}  // namespace
 
 void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
 {
@@ -1514,7 +1424,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
                    "red");
     return;
   }
-  const QString engine = FindOrcaEngine();
+  const QString engine = OrcaEngine::Find();
   if (engine.isEmpty())
   {
     DisplayMessage(tr("Start failed: SubspaceNoGUI.exe missing."), "red");
@@ -1522,7 +1432,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   }
 
   QString folder_error;
-  const QString rollback_user = PrepareRollbackUserFolder(game->GetGameID(), &folder_error);
+  const QString rollback_user = OrcaEngine::PrepareUserFolder(game->GetGameID(), &folder_error);
   if (rollback_user.isEmpty())
   {
     DisplayMessage(tr("Game can't start; %1.").arg(folder_error), "red");
@@ -1553,6 +1463,8 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
              QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
   // The lobby's Buffer is this player's rollback input delay, in frames (the game keeps it within
   // 1 to 12). The Buffer is never below 1; none yet leaves the game's default, 3.
+  env.insert(QStringLiteral("ORCA_RUNAHEAD"),
+             QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_RUNAHEAD), 0, 3)));
   env.insert(QStringLiteral("ORCA_MUSIC"), Config::Get(Config::MAIN_DISABLE_MUSIC) ?
                                                 QStringLiteral("off") :
                                                 QStringLiteral("on"));

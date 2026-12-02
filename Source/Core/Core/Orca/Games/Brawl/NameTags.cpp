@@ -30,6 +30,7 @@ constexpr u32 GAME_GLOBAL_NAME_RECORDS = 0x28;
 constexpr u32 RECORDS_TAGS = 0xE0;
 constexpr u32 TAG_SIZE = 0x124;
 constexpr u32 TAG_RUMBLE = 0x0C;
+constexpr u32 TAG_OWNER = 0x0D;
 constexpr u32 TAG_CONTROLS = 0x14;
 constexpr u32 CONTROLS_TEMPLATE = 0x80406938;
 constexpr u32 CONTROLS_TEMPLATE_SIZE = CONTROLS_LAYOUT_SIZE;
@@ -115,25 +116,6 @@ bool SameName(std::u16string_view a, std::u16string_view b)
                     [](char16_t x, char16_t y) { return Folded(x) == Folded(y); });
 }
 
-int FindPlayerTag(const GuestMemory& m, u32 tags, const std::u16string& name)
-{
-  int made = -1;
-  for (int i = 0; i < TAG_SLOTS; ++i)
-  {
-    const std::u16string tag = TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE);
-    if (tag == name)
-    {
-      if (made < 0)
-        made = i;
-    }
-    else if (SameName(tag, name))
-    {
-      return i;
-    }
-  }
-  return made;
-}
-
 int MakeTag(GuestMemory& m, u32 tags, const std::u16string& name, int unused = -1)
 {
   for (int i = 0; i < TAG_SLOTS && unused < 0; ++i)
@@ -156,23 +138,6 @@ int MakeTag(GuestMemory& m, u32 tags, const std::u16string& name, int unused = -
   for (u32 i = 0; i < CONTROLS_TEMPLATE_SIZE; ++i)
     m.Write8(tag + TAG_CONTROLS + i, m.Read8(CONTROLS_TEMPLATE + i));
   return unused;
-}
-
-bool WornByAnotherPort(const GuestMemory& m, u32 task, int port, int slot)
-{
-  for (int other = 0; other < 4; ++other)
-  {
-    if (other == port)
-      continue;
-    const u32 at = task + TASK_AREAS + 4 * static_cast<u32>(other);
-    const u32 area = m.Read32(at);
-    if (Pointer(m, area) && Pointer(m, area + AREA_NAME_ID) &&
-        m.Read32(area + AREA_NAME_ID) == static_cast<u32>(slot))
-    {
-      return true;
-    }
-  }
-  return false;
 }
 
 std::u16string Variant(std::u16string name, int port)
@@ -221,12 +186,6 @@ void WriteControls(GuestMemory& m, u32 tag, const std::vector<u8>& profile)
     if (current != value)
       m.Write8(tag + TAG_CONTROLS + i, value);
   }
-}
-
-bool SavedInGame(const GuestMemory& m, u32 tag)
-{
-  return (m.Read8(tag + TAG_CONTROLS + FLAGS_GAMECUBE) & GAMECUBE_SAVED) != 0 &&
-         (m.Read8(CONTROLS_TEMPLATE + FLAGS_GAMECUBE) & GAMECUBE_SAVED) == 0;
 }
 
 std::vector<u8> TagProfile(const GuestMemory& m, u32 tag)
@@ -286,6 +245,198 @@ std::u16string PortLabel(int port)
 {
   return {u'P', static_cast<char16_t>(u'1' + port)};
 }
+
+constexpr size_t MAX_SAVED_TAGS = 25;
+constexpr size_t SAVED_TAG_HEADER = CONTROLS_PROFILE_SIZE + 1;
+
+struct SavedTag
+{
+  std::u16string name;
+  std::vector<u8> profile;
+};
+
+bool ProfileValid(const u8* p)
+{
+  if (p[0] > 1)
+    return false;
+  for (u32 i = 0; i < CONTROLS_LAYOUT_SIZE; ++i)
+  {
+    const u8 v = p[1 + i];
+    const u8 bits = FlagBits(i);
+    if (bits ? (v & ~bits) != 0 : v > MAX_ACTION)
+      return false;
+  }
+  return true;
+}
+
+bool Listed(const std::vector<SavedTag>& list, std::u16string_view name)
+{
+  return std::ranges::any_of(list, [&](const SavedTag& t) { return t.name == name; });
+}
+
+std::optional<std::vector<SavedTag>> DecodeTags(const std::vector<u8>& blob)
+{
+  std::vector<SavedTag> list;
+  size_t at = 0;
+  while (at < blob.size())
+  {
+    if (list.size() >= MAX_SAVED_TAGS || blob.size() - at < SAVED_TAG_HEADER)
+      return std::nullopt;
+    const u8* p = blob.data() + at;
+    const size_t n = p[CONTROLS_PROFILE_SIZE];
+    if (n == 0 || n > static_cast<size_t>(TAG_CHARS) || blob.size() - at < SAVED_TAG_HEADER + 2 * n ||
+        !ProfileValid(p))
+    {
+      return std::nullopt;
+    }
+    SavedTag tag;
+    tag.profile.assign(p, p + CONTROLS_PROFILE_SIZE);
+    for (size_t i = 0; i < n; ++i)
+    {
+      const u8* c = p + SAVED_TAG_HEADER + 2 * i;
+      const char16_t ch = static_cast<char16_t>(c[0] << 8 | c[1]);
+      if (ch == 0)
+        return std::nullopt;
+      tag.name.push_back(ch);
+    }
+    if (Listed(list, tag.name))
+      return std::nullopt;
+    list.push_back(std::move(tag));
+    at += SAVED_TAG_HEADER + 2 * n;
+  }
+  return list;
+}
+
+std::vector<SavedTag> TagsOf(const std::vector<u8>& blob)
+{
+  return DecodeTags(blob).value_or(std::vector<SavedTag>{});
+}
+
+std::vector<u8> EncodeTags(const std::vector<SavedTag>& list)
+{
+  std::vector<u8> blob;
+  for (const SavedTag& t : list)
+  {
+    blob.insert(blob.end(), t.profile.begin(), t.profile.end());
+    blob.push_back(static_cast<u8>(t.name.size()));
+    for (const char16_t c : t.name)
+    {
+      blob.push_back(static_cast<u8>(c >> 8));
+      blob.push_back(static_cast<u8>(c & 0xFF));
+    }
+  }
+  return blob;
+}
+
+int NthTag(const GuestMemory& m, u32 tags, std::u16string_view name, int n)
+{
+  for (int i = 0; i < TAG_SLOTS; ++i)
+  {
+    if (TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE) == name && n-- == 0)
+      return i;
+  }
+  return -1;
+}
+
+struct PortTags
+{
+  int port = 0;
+  std::vector<SavedTag> tags;
+};
+
+std::vector<PortTags> TagsByPort(const std::vector<Events::PortInfo>& ports)
+{
+  std::vector<PortTags> groups;
+  for (const Events::PortInfo& p : ports)
+  {
+    if (p.port < 0 || p.port > 3)
+      continue;
+    if (std::vector<SavedTag> list = TagsOf(p.controls); !list.empty())
+      groups.push_back({p.port, std::move(list)});
+  }
+  std::ranges::sort(groups, {}, &PortTags::port);
+  return groups;
+}
+
+int Before(const std::vector<PortTags>& groups, int port, std::u16string_view name)
+{
+  int n = 0;
+  for (const PortTags& g : groups)
+  {
+    if (g.port < port && Listed(g.tags, name))
+      ++n;
+  }
+  return n;
+}
+
+int GroupSlot(const GuestMemory& m, u32 tags, const std::vector<PortTags>& groups, int port,
+              std::u16string_view name)
+{
+  return NthTag(m, tags, name, Before(groups, port, name));
+}
+
+u8 Owner(const GuestMemory& m, u32 tags, int slot)
+{
+  return m.Read8(tags + static_cast<u32>(slot) * TAG_SIZE + TAG_OWNER);
+}
+
+void SetOwner(GuestMemory& m, u32 tags, int slot, u8 owner)
+{
+  const u32 at = tags + static_cast<u32>(slot) * TAG_SIZE + TAG_OWNER;
+  if (m.Read8(at) != owner)
+    m.Write8(at, owner);
+}
+
+int ListSavedTags(GuestMemory& m, u32 task, u32 tags, const std::vector<Events::PortInfo>& ports,
+                  std::vector<Net::TagAssignment>* assignments)
+{
+  for (int i = 0; i < TAG_SLOTS; ++i)
+  {
+    if (TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE).empty())
+      SetOwner(m, tags, i, 0);
+  }
+  const std::vector<PortTags> groups = TagsByPort(ports);
+  int listed = 0;
+  if (TemplateReadable(m))
+  {
+    for (const PortTags& g : groups)
+    {
+      for (const SavedTag& t : g.tags)
+      {
+        if (GroupSlot(m, tags, groups, g.port, t.name) >= 0)
+          continue;
+        const int slot = MakeTag(m, tags, t.name);
+        if (slot < 0)
+          continue;
+        WriteControls(m, tags + static_cast<u32>(slot) * TAG_SIZE, t.profile);
+        if (assignments)
+          assignments->push_back({g.port, slot, true, true});
+        ++listed;
+      }
+    }
+  }
+  for (const PortTags& g : groups)
+  {
+    for (const SavedTag& t : g.tags)
+    {
+      if (const int slot = GroupSlot(m, tags, groups, g.port, t.name); slot >= 0)
+        SetOwner(m, tags, slot, static_cast<u8>(g.port + 1));
+    }
+  }
+  for (int port = 0; port < 4; ++port)
+  {
+    const std::optional<u32> area = JoinedArea(m, task, port);
+    if (!area)
+      continue;
+    const u32 worn = m.Read32(*area + AREA_NAME_ID);
+    if (worn < static_cast<u32>(TAG_SLOTS) && Owner(m, tags, static_cast<int>(worn)) == 0 &&
+        !TagAt(m, tags + worn * TAG_SIZE).empty())
+    {
+      SetOwner(m, tags, static_cast<int>(worn), static_cast<u8>(port + 1));
+    }
+  }
+  return listed;
+}
 }
 
 std::u16string BrawlTag(std::string_view username, bool view_names)
@@ -316,20 +467,24 @@ std::u16string BrawlTag(std::string_view username, bool view_names)
 
 int ApplyNameTags(GuestMemory& m, const std::vector<Events::PortInfo>& ports, bool view_names)
 {
-  auto* frame = Net::ReplayScope::Current();
   std::vector<Net::TagAssignment>* assignments = nullptr;
-  if (frame && !Net::ReplayScope::NetworkPlaying() && !Net::ReplayScope::RecordedPlaying())
+  if (!view_names)
   {
-    frame->tag_assignments.emplace();
-    assignments = &*frame->tag_assignments;
+    auto* frame = Net::ReplayScope::Current();
+    if (frame && !Net::ReplayScope::NetworkPlaying() && !Net::ReplayScope::RecordedPlaying())
+    {
+      frame->tag_assignments.emplace();
+      assignments = &*frame->tag_assignments;
+    }
   }
   u32 task = 0, tags = 0;
   if (ports.empty() || !CharacterSelectTask(m, &task) || !TagTable(m, &tags))
     return 0;
-  const bool room = ports.size() > 1;
-  const auto tag_name = [view_names](const Events::PortInfo& p) {
-    std::u16string name = BrawlTag(p.name, view_names);
-    if (name.empty() && (view_names || p.controls.size() == CONTROLS_PROFILE_SIZE))
+  if (!view_names)
+    return ListSavedTags(m, task, tags, ports, assignments);
+  const auto tag_name = [](const Events::PortInfo& p) {
+    std::u16string name = BrawlTag(p.name, true);
+    if (name.empty())
       name = PortLabel(p.port);
     return name;
   };
@@ -338,10 +493,7 @@ int ApplyNameTags(GuestMemory& m, const std::vector<Events::PortInfo>& ports, bo
   {
     if (p.port < 0 || p.port > 3)
       continue;
-    const bool carries = p.controls.size() == CONTROLS_PROFILE_SIZE;
     const std::u16string name = tag_name(p);
-    if (name.empty())
-      continue;
     const bool shares_name =
         std::any_of(ports.begin(), ports.end(), [&](const Events::PortInfo& o) {
           return o.port != p.port && SameName(tag_name(o), name);
@@ -349,44 +501,17 @@ int ApplyNameTags(GuestMemory& m, const std::vector<Events::PortInfo>& ports, bo
     const std::optional<u32> area = JoinedArea(m, task, p.port);
     if (!area)
       continue;
-    if (const u32 worn = m.Read32(*area + AREA_NAME_ID); worn != NO_TAG)
+    const u32 worn = m.Read32(*area + AREA_NAME_ID);
+    if (worn >= static_cast<u32>(TAG_SLOTS))
+      continue;
+    const auto shown = shares_name ? Variant(name, p.port) : name;
+    const u32 tag = tags + worn * TAG_SIZE;
+    for (u32 i = 0; i < TAG_CHARS; ++i)
     {
-      if (view_names && worn < static_cast<u32>(TAG_SLOTS))
-      {
-        const auto shown = shares_name ? Variant(name, p.port) : name;
-        const u32 tag = tags + worn * TAG_SIZE;
-        for (u32 i = 0; i < TAG_CHARS; ++i)
-        {
-          const u16 c = i < shown.size() ? static_cast<u16>(shown[i]) : 0;
-          if (m.Read16(tag + 2 * i) != c)
-            m.Write16(tag + 2 * i, c);
-        }
-      }
-      continue;
+      const u16 c = i < shown.size() ? static_cast<u16>(shown[i]) : 0;
+      if (m.Read16(tag + 2 * i) != c)
+        m.Write16(tag + 2 * i, c);
     }
-    std::u16string tag = name;
-    int slot = FindPlayerTag(m, tags, tag);
-    if (slot >= 0 && WornByAnotherPort(m, task, p.port, slot))
-    {
-      tag = Variant(name, p.port);
-      slot = FindPlayerTag(m, tags, tag);
-      if (slot >= 0 && WornByAnotherPort(m, task, p.port, slot))
-        continue;
-    }
-    if (carries && !TemplateReadable(m))
-      continue;
-    const bool created = slot < 0;
-    if (created)
-      slot = MakeTag(m, tags, tag);
-    if (slot < 0)
-      continue;
-    const u32 at = tags + static_cast<u32>(slot) * TAG_SIZE;
-    const bool controls = carries && !(room && !shares_name && SavedInGame(m, at));
-    if (controls)
-      WriteControls(m, at, p.controls);
-    m.Write32(*area + AREA_NAME_ID, static_cast<u32>(slot));
-    if (assignments)
-      assignments->push_back({p.port, slot, created, controls});
     ++given;
   }
   return given;
@@ -411,22 +536,16 @@ std::string ControlsHex(const std::vector<u8>& profile)
 
 bool ControlsValid(const std::vector<u8>& profile)
 {
-  if (profile.size() != CONTROLS_PROFILE_SIZE || profile[0] > 1)
-    return false;
-  for (u32 i = 0; i < CONTROLS_LAYOUT_SIZE; ++i)
-  {
-    const u8 v = profile[1 + i];
-    const u8 bits = FlagBits(i);
-    if (bits ? (v & ~bits) != 0 : v > MAX_ACTION)
-      return false;
-  }
-  return true;
+  return !profile.empty() && DecodeTags(profile).has_value();
 }
 
 std::optional<std::vector<u8>> ParseControlsHex(std::string_view hex)
 {
-  if (hex.size() != CONTROLS_PROFILE_SIZE * 2)
+  if (hex.empty() || hex.size() % 2 != 0 ||
+      hex.size() > MAX_SAVED_TAGS * (SAVED_TAG_HEADER + 2 * static_cast<size_t>(TAG_CHARS)) * 2)
+  {
     return std::nullopt;
+  }
   const auto digit = [](char c) -> int {
     if (c >= '0' && c <= '9')
       return c - '0';
@@ -450,7 +569,7 @@ std::optional<std::vector<u8>> ParseControlsHex(std::string_view hex)
   return profile;
 }
 
-std::vector<u8> ReadOwnControls(const GuestMemory& m, int port, std::string_view own_name,
+std::vector<u8> ReadOwnControls(const GuestMemory& m, int port, std::string_view,
                                 std::u16string* last_worn, std::u16string* read_tag,
                                 std::u16string* last_edited)
 {
@@ -480,11 +599,8 @@ std::vector<u8> ReadOwnControls(const GuestMemory& m, int port, std::string_view
   }
   if (slot < 0 && last_edited && !last_edited->empty())
     slot = FindTag(m, tags, *last_edited);
-  const std::u16string own = BrawlTag(own_name);
-  if (slot < 0 && !last_worn->empty() && (own.empty() || !SameName(*last_worn, own)))
+  if (slot < 0 && !last_worn->empty())
     slot = FindTag(m, tags, *last_worn);
-  if (slot < 0 && !own.empty())
-    slot = FindPlayerTag(m, tags, own);
   if (slot < 0)
     return {};
   const u32 tag = tags + static_cast<u32>(slot) * TAG_SIZE;
@@ -526,18 +642,6 @@ void KeepOwnControls(const std::vector<u8>& profile)
 {
   if (!Orca::LocalStore::KeepControls(ControlsHex(profile) + "\n"))
     WARN_LOG_FMT(ROLLBACK, "Name tags: couldn't keep this player's controls");
-}
-
-bool IsDefaultProfile(const GuestMemory& m, const std::vector<u8>& profile)
-{
-  if (profile.size() != CONTROLS_PROFILE_SIZE || profile[0] != 1 || !TemplateReadable(m))
-    return false;
-  for (u32 i = 0; i < CONTROLS_LAYOUT_SIZE; ++i)
-  {
-    if (profile[1 + i] != m.Read8(CONTROLS_TEMPLATE + i))
-      return false;
-  }
-  return true;
 }
 
 std::vector<u8> Sanitized(std::vector<u8> profile)
@@ -638,25 +742,48 @@ std::optional<std::vector<u8>> OwnControlsReader::Read(const GuestMemory& m,
       std::find_if(ports.begin(), ports.end(), [](const Events::PortInfo& p) { return !p.remote; });
   if (mine == ports.end())
     return std::nullopt;
-  if (resyncs != m_resyncs)
+  m_resyncs = resyncs;
+  m_rebase = false;
+  u32 task = 0, tags = 0;
+  if (!CharacterSelectTask(m, &task) || !TagTable(m, &tags))
+    return std::nullopt;
+  const std::vector<PortTags> groups = TagsByPort(ports);
+  const u8 me = static_cast<u8>(mine->port + 1);
+  std::vector<SavedTag> waiting;
+  for (SavedTag& t : TagsOf(own))
   {
-    m_resyncs = resyncs;
-    m_last_worn.clear();
-    m_last_edited.clear();
-    m_edits = {};
-    m_watch.Rebase();
+    const int slot = GroupSlot(m, tags, groups, mine->port, t.name);
+    const bool seen = std::ranges::find(m_seen, t.name) != m_seen.end();
+    if (slot >= 0 && Owner(m, tags, slot) == me)
+    {
+      if (!seen)
+        m_seen.push_back(t.name);
+    }
+    else if (!seen)
+    {
+      waiting.push_back(std::move(t));
+    }
   }
-  if (std::exchange(m_rebase, false))
-    m_watch.Rebase();
-  std::optional<std::u16string> edited = m_edits.Next(m);
-  const bool set_up = edited.has_value();
-  if (edited)
-    m_last_edited = std::move(*edited);
-  std::u16string tag;
-  const std::vector<u8> read =
-      ReadOwnControls(m, mine->port, mine->name, &m_last_worn, &tag, &m_last_edited);
-  return m_watch.Next(read.empty() ? read : Sanitized(read), tag, own,
-                      !set_up && IsDefaultProfile(m, read));
+  std::vector<SavedTag> list;
+  for (int i = 0; i < TAG_SLOTS && list.size() < MAX_SAVED_TAGS; ++i)
+  {
+    if (Owner(m, tags, i) != me)
+      continue;
+    const u32 at = tags + static_cast<u32>(i) * TAG_SIZE;
+    std::u16string name = TagAt(m, at);
+    if (name.empty() || Listed(list, name))
+      continue;
+    list.push_back({std::move(name), Sanitized(TagProfile(m, at))});
+  }
+  for (SavedTag& t : waiting)
+  {
+    if (list.size() < MAX_SAVED_TAGS && !Listed(list, t.name))
+      list.push_back(std::move(t));
+  }
+  std::vector<u8> blob = EncodeTags(list);
+  if (blob == own)
+    return std::nullopt;
+  return blob;
 }
 
 std::optional<std::vector<u8>> NameTagsFrame(GuestMemory& m,
@@ -665,42 +792,9 @@ std::optional<std::vector<u8>> NameTagsFrame(GuestMemory& m,
                                              OwnControlsReader* reader, const std::vector<u8>& own,
                                              u64 resyncs)
 {
-  auto* frame = Net::ReplayScope::Current();
-  if (Net::ReplayScope::RecordedPlaying() && frame->tag_assignments)
-  {
-    u32 task = 0, tags = 0;
-    if (CharacterSelectTask(m, &task) && TagTable(m, &tags))
-    {
-      for (const auto& assignment : *frame->tag_assignments)
-      {
-        const auto port = std::ranges::find(write_ports, assignment.port, &Events::PortInfo::port);
-        if (port == write_ports.end() || assignment.slot < 0 || assignment.slot >= TAG_SLOTS)
-          continue;
-        const auto area = JoinedArea(m, task, assignment.port);
-        if (!area)
-          continue;
-        if (assignment.created)
-          MakeTag(m, tags, BrawlTag(port->name, Net::ReplayScope::ViewNamesPlaying()), assignment.slot);
-        if (assignment.controls && port->controls.size() == CONTROLS_PROFILE_SIZE &&
-            TemplateReadable(m))
-          WriteControls(m, tags + static_cast<u32>(assignment.slot) * TAG_SIZE, port->controls);
-        m.Write32(*area + AREA_NAME_ID, static_cast<u32>(assignment.slot));
-      }
-      if (Net::ReplayScope::ViewNamesPlaying())
-      {
-        auto worn_ports = write_ports;
-        std::erase_if(worn_ports, [&](const auto& port) {
-          const auto area = JoinedArea(m, task, port.port);
-          return !area || m.Read32(*area + AREA_NAME_ID) >= static_cast<u32>(TAG_SLOTS);
-        });
-        ApplyNameTags(m, worn_ports, true);
-      }
-    }
-  }
-  else
-  {
-    ApplyNameTags(m, write_ports, Net::ReplayScope::ViewNamesPlaying());
-  }
+  ApplyNameTags(m, write_ports, false);
+  if (Net::ReplayScope::ViewNamesPlaying())
+    ApplyNameTags(m, write_ports, true);
   if (!reader)
     return std::nullopt;
   return reader->Read(m, ports, own, resyncs);

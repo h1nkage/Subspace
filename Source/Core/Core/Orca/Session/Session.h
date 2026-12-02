@@ -240,6 +240,7 @@ public:
   int ConfirmedFrame() const;
   int FinalFrame() const { return std::min({m_frame, ConfirmedFrame() + 1, m_dirty}); }
   const std::map<int, u64>& LocalChecksums() const { return m_local_checksums; }
+  Pads PredictedPads(int frame) const { return PadsFor(frame, true); }
 
 private:
   void AdmitSeat(int seat, int live_from, int history_from);
@@ -253,7 +254,7 @@ private:
   void AddCoPads(Packet* packet) const;
   void AddPeerChecksum(int seat, const Packet& packet);
   void SendPacket();
-  Pads PadsFor(int frame);
+  Pads PadsFor(int frame, bool hold_local = false) const;
   bool NeedsSnapshot(int frame) const;
   void ChooseSnapshotEvery();
   void CheckChecksums();

@@ -154,8 +154,7 @@ void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool 
       }
     }
   }
-  if (!Orca::Online::LocalRoom())
-    NameTagsFrameHook(guard, late ? early : ports, ports, alone && !resimulating);
+  NameTagsFrameHook(guard, late ? early : ports, ports, !resimulating);
   u8 plugged = 0;
   for (const Orca::Events::PortInfo& p : ports)
   {

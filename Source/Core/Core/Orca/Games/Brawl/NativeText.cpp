@@ -321,14 +321,6 @@ CssWords Wanted(const GuestMemory& m, const std::vector<Events::PortInfo>& ports
     return w;
   w.on_css = true;
   const Queue::View v = Queue::ReadView(m, ports);
-  for (int port = 0; port < 4 && !Orca::Online::LocalRoom(); ++port)
-  {
-    const u32 area = Area(m, task, port);
-    const Events::PortInfo* p = PortOf(ports, port);
-    if (!area || !p || m.Read32(area + AREA_KIND) != KIND_HUMAN)
-      continue;
-    w.plates[port] = PlateName(p->name);
-  }
   if (v.queue2 && v.css)
   {
     const Queue::State s = Queue::ReadState(m);

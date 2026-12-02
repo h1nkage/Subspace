@@ -313,6 +313,8 @@ add_executable(dolphin-emu
   NetPlay/GameDigestDialog.h
   NetPlay/GameListDialog.cpp
   NetPlay/GameListDialog.h
+  NetPlay/MatchDialog.cpp
+  NetPlay/MatchDialog.h
   NetPlay/ClickBlurLabel.cpp
   NetPlay/ClickBlurLabel.h
   NetPlay/NetPlayBrowser.cpp
@@ -321,6 +323,8 @@ add_executable(dolphin-emu
   NetPlay/NetPlayDialog.h
   NetPlay/NetPlaySetupDialog.cpp
   NetPlay/NetPlaySetupDialog.h
+  NetPlay/OrcaEngine.cpp
+  NetPlay/OrcaEngine.h
   NetPlay/PadMappingDialog.cpp
   NetPlay/PadMappingDialog.h
   NANDRepairDialog.cpp

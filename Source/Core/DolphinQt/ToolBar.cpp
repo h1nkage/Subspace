@@ -130,6 +130,8 @@ void ToolBar::MakeActions()
   m_graphics_action = addAction(tr("Graphics"), this, &ToolBar::GraphicsPressed);
   m_controllers_action = addAction(tr("Controllers"), this, &ToolBar::ControllersPressed);
   m_netplay_action = addAction(tr("NetPlay"), this, &ToolBar::NetPlayPressed);
+  m_match_action = addAction(tr("Matchmaking"), this, &ToolBar::FindMatchPressed);
+  m_match_action->setVisible(false);
 
   // Ensure every button has about the same width
   std::vector<QWidget*> items;
@@ -181,6 +183,7 @@ void ToolBar::UpdateIcons()
   m_open_action->setIcon(Resources::GetThemeIcon("open"));
   m_refresh_action->setIcon(Resources::GetThemeIcon("refresh"));
   m_netplay_action->setIcon(Resources::GetThemeIcon("netplay"));
+  m_match_action->setIcon(Resources::GetThemeIcon("match"));
 
   const Core::State state = Core::GetState(Core::System::GetInstance());
   const bool playing = state != Core::State::Uninitialized && state != Core::State::Paused;

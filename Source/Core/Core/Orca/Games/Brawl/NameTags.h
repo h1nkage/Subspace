@@ -78,6 +78,7 @@ private:
   std::u16string m_last_edited;
   ControlsPageEdits m_edits;
   OwnControlsWatch m_watch;
+  std::vector<std::u16string> m_seen;
   u64 m_resyncs = 0;
   bool m_rebase = false;
 };

@@ -49,6 +49,13 @@ public:
   bool Resimulating() const { return m_resimulating; }
   bool LoadImage(MachineImage image, int frame);
 
+  void SetAheadPads(const Orca::Net::Pads& pads);
+  void SetHidden(bool hidden);
+  bool Hidden() const { return m_hidden; }
+  bool LoadAhead(int frame);
+  void NoteShownEnd();
+  void PaceShown();
+
   static RingPort* Active();
 
 private:
@@ -59,6 +66,8 @@ private:
   bool m_unthrottled;
   bool m_resimulating = false;
   bool m_catching_up = false;
+  bool m_hidden = false;
+  std::optional<TimePoint> m_shown_end;
   int m_saved_since_run = -1;
   std::optional<std::pair<s64, TimePoint>> m_reference_before_load;
 };

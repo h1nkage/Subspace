@@ -93,7 +93,7 @@ void ForEachUniversalSetting(F&& f)
   f(Config::MAIN_CUSTOM_RTC_ENABLE, true);
   f(Config::MAIN_CUSTOM_RTC_VALUE, 1735689600u);
   f(Config::MAIN_DSP_HLE, true);
-  f(Config::MAIN_FAST_DISC_SPEED, false);
+  f(Config::MAIN_FAST_DISC_SPEED, true);
   f(Config::MAIN_SKIP_IPL, true);
   f(Config::SESSION_LOAD_IPL_DUMP, false);
   f(Config::MAIN_ENABLE_CHEATS, false);

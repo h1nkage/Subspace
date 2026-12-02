@@ -44,6 +44,7 @@ class MappingWindow;
 class MemoryWidget;
 class MenuBar;
 class NetPlayDialog;
+class MatchDialog;
 class NetPlaySetupDialog;
 class NetworkWidget;
 class RegisterWidget;
@@ -178,6 +179,7 @@ private:
   void ShowHotkeyDialog();
   void ShowNetPlaySetupDialog();
   void ShowNetPlayBrowser();
+  void ShowMatchDialog();
   void ShowFIFOPlayer();
   void ShowSkylanderPortal();
   void ShowInfinityBase();
@@ -271,6 +273,7 @@ private:
   NetPlayDialog* m_netplay_dialog;
   DiscordHandler* m_netplay_discord;
   NetPlaySetupDialog* m_netplay_setup_dialog;
+  MatchDialog* m_match_dialog = nullptr;
   static constexpr int num_gc_controllers = 4;
   std::array<GCTASInputWindow*, num_gc_controllers> m_gc_tas_input_windows{};
   std::array<GBATASInputWindow*, num_gc_controllers> m_gba_tas_input_windows{};

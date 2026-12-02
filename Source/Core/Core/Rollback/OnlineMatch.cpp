@@ -145,6 +145,7 @@ struct Match
   std::unique_ptr<Orca::Net::Session> session;
   std::unique_ptr<Orca::Net::KeyframeStore> store;
   bool joining = false;
+  bool fast_boot = false;
   bool reopen_join = false;
   int local_seat = 0;
   std::vector<int> co_seats;
@@ -599,6 +600,8 @@ Orca::Net::Config SessionConfig()
   config.per_peer_inputs = Orca::Online::RoomDoubles();
   config.max_rollback = MAX_ROLLBACK;
   config.snapshot_every = Orca::TestSnapshotEvery();
+  if (config.snapshot_every <= 0 && Orca::Online::Runahead() > 0)
+    config.snapshot_every = 1;
   config.fixed_delay = ChosenDelay();
   return config;
 }
@@ -3786,6 +3789,12 @@ std::optional<int> Boundary(Core::System& system,
     match.origin_rule = SelectOriginRule(mod ? &mod->manifest : nullptr,
                                         Orca::UX::Game().Read().FreshSupported(),
                                         Orca::Mod::GuardsFailed());
+    if (!match.joining && !match.replay_play && match.origin_rule != OriginRule::Frame0)
+    {
+      match.fast_boot = true;
+      match.port->SetCatchingUp(true);
+      NOTICE_LOG_FMT(ROLLBACK, "Drop-in: booting to the main menu unthrottled");
+    }
     if (match.origin_rule == OriginRule::Frame0)
     {
       NOTICE_LOG_FMT(ROLLBACK, "Drop-in: this game's main menu isn't read: its origin is its first "
@@ -3868,6 +3877,13 @@ std::optional<int> Boundary(Core::System& system,
       }
       break;
     }
+  }
+
+  if (match.fast_boot && !CanonicalBoot(match))
+  {
+    match.fast_boot = false;
+    match.port->SetCatchingUp(false);
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: boot done at frame {}", match.running + 1);
   }
 
   if (match.replay_play && OriginReady(match))
@@ -4567,11 +4583,135 @@ Pad SeenLocalPad(const Match& match, const std::function<Pad(int)>& sample, int 
 }
 }
 
+namespace
+{
+struct Ahead
+{
+  int count = 0;
+  int left = 0;
+  int base = -1;
+  bool real = false;
+  bool on = false;
+  int logged = 0;
+  u64 frames = 0;
+};
+Ahead s_ahead;
+
+int AheadFrames(const Match& match)
+{
+  if (!match.session || !match.port || match.replaying || match.finished || !match.started ||
+      (match.joining && !match.joined) || match.session->Resimulating() ||
+      match.port->Resimulating() || match.port->CatchingUp() || match.session->CatchingUp() ||
+      InTail(match) || CanonicalBoot(match) || Pausing() ||
+      match.session->GetStats().snapshot_every != 1 ||
+      match.running != match.session->CurrentFrame() - 1)
+  {
+    return 0;
+  }
+  return std::clamp(std::min(Orca::Online::Runahead(), match.session->Delay()), 0,
+                    Orca::Online::MAX_RUNAHEAD);
+}
+
+void AheadFrame(Match& match)
+{
+  const int frame = s_ahead.base + s_ahead.count - s_ahead.left;
+  match.port->SetAheadPads(match.session->PredictedPads(frame));
+  --s_ahead.left;
+  ++s_ahead.frames;
+  if (s_ahead.left > 0)
+    return;
+  match.port->SetHidden(false);
+  match.port->PaceShown();
+}
+
+void AheadOff(Match& match)
+{
+  const bool was_on = s_ahead.on;
+  const int logged = s_ahead.logged;
+  const u64 frames = s_ahead.frames;
+  s_ahead = {};
+  s_ahead.frames = frames;
+  if (match.port)
+  {
+    match.port->SetHidden(false);
+    if (was_on)
+      match.port->ResetPacing();
+  }
+  if (logged > 0)
+    NOTICE_LOG_FMT(ROLLBACK, "Runahead: off at frame {} ({} frames run ahead)", match.running, frames);
+}
+
+bool AheadBoundary(Core::System& system, Match& match)
+{
+  if (!s_ahead.real && s_ahead.left == 0 && s_ahead.base < 0)
+    return false;
+  if (!match.port || !match.session || match.finished)
+  {
+    AheadOff(match);
+    return false;
+  }
+  if (s_ahead.real)
+  {
+    s_ahead.real = false;
+    s_ahead.base = match.session->CurrentFrame();
+    if (match.running != s_ahead.base - 1 || !match.port->Save(s_ahead.base))
+    {
+      AheadOff(match);
+      return false;
+    }
+    s_ahead.left = s_ahead.count;
+    AheadFrame(match);
+    return true;
+  }
+  if (s_ahead.left > 0)
+  {
+    AheadFrame(match);
+    return true;
+  }
+  match.port->NoteShownEnd();
+  const int base = std::exchange(s_ahead.base, -1);
+  if (!match.port->LoadAhead(base))
+  {
+    ERROR_LOG_FMT(ROLLBACK, "Runahead: frame {} did not load back", base);
+    AheadOff(match);
+    End("runahead could not rewind");
+    StopEmulation(system, "Runahead could not rewind the game");
+    return true;
+  }
+  return false;
+}
+
+void AheadAfter(Match& match, bool rewound)
+{
+  if (s_ahead.on && !rewound && match.session && match.session->Resimulating())
+    return;
+  const int frames = rewound ? 0 : AheadFrames(match);
+  if (frames <= 0)
+  {
+    if (s_ahead.on || s_ahead.real)
+      AheadOff(match);
+    return;
+  }
+  if (s_ahead.logged != frames)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Runahead: {} frames from frame {} (input delay {})", frames,
+                   match.running, match.session->Delay());
+    s_ahead.logged = frames;
+  }
+  s_ahead.count = frames;
+  s_ahead.real = true;
+  s_ahead.on = true;
+  match.port->SetHidden(true);
+}
+}
+
 std::optional<int> OnBoundary(Core::System& system,
                               const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
                               const FrameHook& on_frame,
                               const std::function<void(int local_seat)>& local_pad_waiting)
 {
+  if (AheadBoundary(system, TheMatch()))
+    return std::nullopt;
   s_solo_idle = false;
   PerfBoundary(TheMatch());
   const bool was_replaying = TheMatch().replaying != nullptr;
@@ -4582,6 +4722,7 @@ std::optional<int> OnBoundary(Core::System& system,
   if (TheMatch().replaying || (was_replaying && !TheMatch().session))
   {
     s_solo_idle = SoloIdle(TheMatch());
+    AheadAfter(TheMatch(), true);
     return rewound_to;
   }
   ConfirmResults(TheMatch());
@@ -4589,6 +4730,8 @@ std::optional<int> OnBoundary(Core::System& system,
   SetOverLeave(TheMatch());
   Orca::UX::Game().SetLocalPort(Orca::Online::SeatPort(TheMatch().local_seat));
   s_solo_idle = SoloIdle(TheMatch());
+  AheadAfter(TheMatch(), rewound_to.has_value() && !(TheMatch().session &&
+                                                     TheMatch().session->Resimulating()));
   return rewound_to;
 }
 

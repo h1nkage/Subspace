@@ -75,6 +75,7 @@ signals:
   void Screenshot();
   void StartNetPlay();
   void BrowseNetPlay();
+  void FindMatch();
   void StateLoad();
   void StateSave();
   void StateLoadSlot();

@@ -205,6 +205,7 @@ private:
   int m_orca_corner_fps_sent = -1;
   int m_orca_corner_ping_sent = -1;
   int m_orca_frame_ms_sent = -1;
+  int m_orca_runahead_sent = -1;
   // The engine's output: copied to Logs/orca-engine.log, and scanned for its error line so the
   // lobby can say why a game closed.
   std::unique_ptr<QFile> m_orca_log;

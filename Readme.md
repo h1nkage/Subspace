@@ -30,17 +30,23 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 
 ### QoL 
 - Custom controls on CSS [NetPlay only]
+- Tags save between NetPlay sessions/each player gets his own tag list [NetPlay only]
 - Sfx/music slider locked [NetPlay only]
 - Boots to main menu (skips safety info/etc.) [offline]; boots directly to CSS [NetPlay]
+- Faster load times
+- Disable Music option in Audio Settings
+- Use JP Voices option in Audio Settings (requires jp-voices.brsar--not included)
 
 ### Connections
+- Buffer option 1-12 (highest needed is 6 for 200ms ping in 1v1)
+- Runahead to help minimize higher buffers (requires a decent CPU to handle it)
 - Connection indicator in top left uses Brawl's classic icon; also displays the numerical value of your ping with the slowest player in the room (e.g. in a 1v1 it's with your opp, in a 2v2 it could be with any of the other 3 players)
 - Connection indicators for every other player in the room so you can see how it is from their end(s)
 
 ### Extra
 - Works with both (unmodified) USA Rev 1 and Rev 2 discs (currently only tested with .iso format)
 - Fully unlocked save/included Gecko codes for identical offline play (includes a backup "everything unlocked" code in case save file is corrupted/missing)
-- Added the songs Boss Battle Song 1 to Battlefield, Boss Battle Song 2 to FD, DJ KK to Smashville, and Online Practice Stage to Menu
+- Added the songs Boss Battle Song 1 to Battlefield, Boss Battle Song 2 to FD, DJ KK to Smashville, and Online Practice Stage/Coin Launcher/Tournament Grid to Menu
 - The main menu's Wi-Fi button functionality is restored, and With Friends/With Anyone lead to the CSS (irrelevant for now, will matter for future matchmaking) [NetPlay only]
 
 
@@ -62,6 +68,7 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 
 ## Future Plans
 - Ranked/casual matchmaking
+- Seasonal ladder with elo
 - Wiimote + Nunchuk support
 - Allow disconnected player(s) to rejoin mid-game and not just on menus 
 - Linux support

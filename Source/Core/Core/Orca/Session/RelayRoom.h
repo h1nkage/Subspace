@@ -68,7 +68,7 @@ bool InlineKeyframe(u64 size);
 std::string EncodeInlineKeyframe(const std::vector<u8>& blob);
 std::optional<std::vector<u8>> DecodeInlineKeyframe(std::string_view text, u64 size);
 
-constexpr size_t MAX_CONTROLS = 64;
+constexpr size_t MAX_CONTROLS = 1536;
 constexpr size_t MAX_QUEUE = 32;
 
 struct PeerEvent
