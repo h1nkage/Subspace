@@ -24,6 +24,38 @@ namespace Common
 namespace
 {
 constexpr size_t MAX_MESSAGE = 1024 * 1024;
+constexpr int MAX_REFUSAL_DEPTH = 16;
+
+bool ShallowJson(std::string_view text)
+{
+  int depth = 0;
+  bool in_string = false;
+  for (size_t i = 0; i < text.size(); ++i)
+  {
+    const char c = text[i];
+    if (in_string)
+    {
+      if (c == '\\')
+        ++i;
+      else if (c == '"')
+        in_string = false;
+    }
+    else if (c == '"')
+    {
+      in_string = true;
+    }
+    else if (c == '[' || c == '{')
+    {
+      if (++depth > MAX_REFUSAL_DEPTH)
+        return false;
+    }
+    else if (c == ']' || c == '}')
+    {
+      --depth;
+    }
+  }
+  return true;
+}
 
 bool IsVersion(std::string_view version)
 {
@@ -203,7 +235,8 @@ bool WebSocket::Connect(const std::string& url, std::chrono::milliseconds timeou
     *error = fmt::format("WebSocket connect failed: {} (HTTP {})",
                          result == CURLE_OK ? "upgrade refused" : curl_easy_strerror(result), status);
     picojson::value body;
-    const bool object = picojson::parse(body, refusal).empty() && body.is<picojson::object>();
+    const bool object = ShallowJson(refusal) && picojson::parse(body, refusal).empty() &&
+                        body.is<picojson::object>();
     const auto field = [&](const char* name) {
       return object && body.get(name).is<std::string>() ? body.get(name).get<std::string>() :
                                                         std::string();

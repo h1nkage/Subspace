@@ -711,7 +711,6 @@ void MainWindow::ConnectToolBar()
   addToolBar(m_tool_bar);
 
   connect(m_tool_bar, &ToolBar::OpenPressed, this, &MainWindow::Open);
-  connect(m_tool_bar, &ToolBar::RefreshPressed, this, &MainWindow::RefreshGameList);
   connect(m_tool_bar, &ToolBar::NetPlayPressed, this, &MainWindow::ShowNetPlaySetupDialog);
   connect(m_tool_bar, &ToolBar::FindMatchPressed, this, &MainWindow::ShowMatchDialog);
 

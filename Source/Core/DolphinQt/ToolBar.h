@@ -22,7 +22,6 @@ public:
   void closeEvent(QCloseEvent*) override;
 signals:
   void OpenPressed();
-  void RefreshPressed();
   void NetPlayPressed();
   void FindMatchPressed();
   void PlayPressed();
@@ -51,7 +50,7 @@ private:
   void UpdatePausePlayButtonState(bool playing_state);
 
   QAction* m_open_action;
-  QAction* m_refresh_action;
+  QAction* m_replays_action;
   QAction* m_netplay_action;
   QAction* m_match_action;
   QAction* m_pause_play_action;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/Orca/UX/Overlay.h"
+#include "Core/Orca/Profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +29,8 @@
 #include "Core/Core.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/UX/Kit.h"
+#include "Core/Orca/UX/LoadCover.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/QueueApp.h"
 #include "Core/Orca/UX/RankedSteps.h"
@@ -406,7 +409,19 @@ OverlayModel::Frame OverlayModel::View(double now_ms, Stats stats, Perf perf) co
   f.show_ping = ::Orca::Online::ShowPing();
   f.hud_names = ::Orca::Online::HudNames();
   f.corner_sprite = ::Orca::Online::ShowCornerSprite();
-  f.corner_fps = ::Orca::Online::ShowCornerFps();
+  static const bool s_replay_session = !::Orca::GetEnv("ORCA_REPLAY_PLAY").empty();
+  f.corner_fps = ::Orca::Online::ShowCornerFps() && !s_replay_session;
+  if (s_replay_session && !m_link.online)
+  {
+    const std::array<std::string, 4> names = ReplayPlayback::PortNames();
+    for (int port = 0; port < 4; ++port)
+    {
+      if (names[port].empty())
+        continue;
+      f.port_names[port] = HudName(names[port]);
+      f.replay_names = true;
+    }
+  }
   f.frame_ms = ::Orca::Online::ShowFrameMs();
   f.corner_ping = ::Orca::Online::ShowCornerPing();
   for (const Events::PortInfo& p : m_ports)
@@ -487,6 +502,9 @@ std::array<std::string, 4> s_queue_labels;
 std::array<bool, 4> s_queue_locked{};
 bool s_demo = false;
 double s_demo_start = -1;
+std::mutex s_join_lock;
+std::string s_join_title, s_join_note;
+bool s_join_cover = false;
 
 LinkView DemoLink(double now)
 {
@@ -769,10 +787,12 @@ struct Scene
   std::string picker_ribbon;
   Orca::Engine::SetDots dots;
   bool searching = false;
+  std::string join_title, join_note;
+  bool join_cover = false;
 
   bool Empty() const
   {
-    return !f.show_signal && f.waiting.empty() && f.toasts.empty() && f.chats.empty() &&
+    return !f.show_signal && !f.replay_names && f.waiting.empty() && f.toasts.empty() && f.chats.empty() &&
            f.stats.empty() && f.perf.empty() && search.empty() && search_note.empty() &&
            rules.empty() && rules_note.empty() && hint.empty() &&
            std::all_of(labels.begin(), labels.end(),
@@ -780,7 +800,7 @@ struct Scene
            std::none_of(locked.begin(), locked.end(), [](bool l) { return l; }) &&
            !display.cursors.on &&
            picker < 0 && !dots.on && !searching && band_seconds < 0 && line_seconds < 0 &&
-           set_end.Empty();
+           set_end.Empty() && join_title.empty();
   }
 };
 
@@ -886,6 +906,17 @@ Scene Gather(double now)
   }
   if ((QueueApp::OnQueueCss() && !QueueApp::OnSoloCss()) || game.cursors.on)
     s.dots = game.dots;
+  {
+    std::lock_guard lk(s_join_lock);
+    s.join_title = s_join_title;
+    s.join_note = s_join_note;
+    s.join_cover = s_join_cover;
+  }
+  if (!s.join_title.empty())
+  {
+    s.search.clear();
+    s.search_note.clear();
+  }
   s.searching = QueueApp::OnSoloCss() && QueueApp::SoloReady();
   if (s.searching)
   {
@@ -1301,7 +1332,7 @@ void DrawScene()
     Kit::SetDots(dl, ImVec2(pic.x + pic_size.x / 2, pic.y + DOTS_Y * unit), unit, s.dots.games,
                  s.dots.current);
   }
-  if (f.show_signal && Config::Get(Config::SYSCONF_WIDESCREEN))
+  if ((f.show_signal || f.replay_names) && Config::Get(Config::SYSCONF_WIDESCREEN))
   {
     const u8 ports = s.display.hud_ports & 0x0F;
     const int count = std::popcount(static_cast<unsigned>(ports));
@@ -1342,8 +1373,14 @@ void DrawScene()
           {
             const HudNameFit fit =
                 FitHudName(f.port_names[port], name_px, name_px2, pic_size.x * HUD_NAME_MAX_W);
-            HudNameText(dl, pic.x + pic_size.x * (xs[slot] + HUD_NAME_DX), row, fit, name_px2,
-                        below ? -0.5f : -0.1f);
+            float name_x = pic.x + pic_size.x * (xs[slot] + HUD_NAME_DX);
+            if (f.replay_names && !f.show_signal)
+            {
+              const float lamp_left =
+                  pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX) - r * 32.0f / 30.0f;
+              name_x = (lamp_left + name_x) / 2;
+            }
+            HudNameText(dl, name_x, row, fit, name_px2, below ? -0.5f : -0.1f);
           }
           if (f.port_lamps[port] > 0 && f.show_ping)
           {
@@ -1509,6 +1546,156 @@ void DrawScene()
   }
   if (!s.set_end.Empty())
     SetEnd::Draw(dl, unit, vis.x, vis.y, vis_size.x, vis_size.y, s.set_end);
+  if (!s.join_title.empty())
+  {
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    Kit::TextLook title;
+    title.px = std::max(1.0f, 6.0f * unit);
+    Kit::TextLook note = title;
+    title.face = Kit::Face::Heavy;
+    note.px = std::max(1.0f, 6.0f * unit);
+    const std::string_view spin = LoadCover::SPINNER;
+    const std::string_view full_title = s.join_title;
+    const bool title_logo = full_title.starts_with(spin);
+    const std::string_view title_text = title_logo ? full_title.substr(spin.size()) : full_title;
+    const bool quoted =
+        title_text.size() >= 2 && title_text.front() == '"' && title_text.back() == '"';
+    if (quoted)
+      title.px = std::max(1.0f, 8.0f * unit);
+    const std::string_view inner = quoted ? title_text.substr(1, title_text.size() - 2) : title_text;
+    static const std::string quote_font =
+        File::GetSysDirectory() + "Subspace/Fonts/LiberationSerif-Bold.ttf";
+    constexpr std::string_view OPEN_QUOTE = "\xE2\x80\x9C";
+    constexpr std::string_view CLOSE_QUOTE = "\xE2\x80\x9D";
+    const auto quote_width = [](float px, std::string_view q) {
+      return HudNameFont()->CalcTextSizeA(px, FLT_MAX, 0, q.data(), q.data() + q.size()).x;
+    };
+    constexpr float LOGO_SCALE = 1.2f;
+    constexpr float LOGO_GAP = 0.4f;
+    const auto logo_of = [&](const Kit::TextLook& look) {
+      return LOGO_SCALE * Kit::Measure(look, "Ag").y;
+    };
+    const auto text_width = [&] {
+      return quoted ? quote_width(title.px, OPEN_QUOTE) + Kit::Measure(title, inner).x +
+                          quote_width(title.px, CLOSE_QUOTE) :
+                      Kit::Measure(title, inner).x;
+    };
+    const auto lead_of = [&](const Kit::TextLook& look, bool logo, bool text) {
+      return logo ? logo_of(look) * (text ? 1 + LOGO_GAP : 1) : 0.0f;
+    };
+    const auto title_width = [&] {
+      return lead_of(title, title_logo, !title_text.empty()) +
+             (title_text.empty() ? 0 : text_width());
+    };
+    const float title_room = 0.9f * vis_size.x;
+    if (const float wide = title_width(); wide > title_room)
+      title.px = std::max(1.0f, title.px * title_room / wide);
+    note.top = note.bottom = IM_COL32(200, 200, 200, 255);
+    std::vector<std::string> lines;
+    for (std::size_t at = 0; at < s.join_note.size();)
+    {
+      const std::size_t end = std::min(s.join_note.find('\n', at), s.join_note.size());
+      const std::string_view part = std::string_view(s.join_note).substr(at, end - at);
+      if (part.starts_with(spin))
+        lines.emplace_back(part);
+      else
+      {
+        for (std::string& line : Kit::Wrap(note, part, 0.8f * vis_size.x))
+          lines.push_back(std::move(line));
+      }
+      at = end + 1;
+    }
+    const float gap = 3.0f * unit;
+    const float title_text_h = Kit::Measure(title, "Ag").y;
+    const float title_h = std::max(title_logo ? logo_of(title) : 0.0f,
+                                   title_text.empty() ? 0.0f : Kit::Measure(title, title_text).y);
+    const float line_h = Kit::Measure(note, "Ag").y;
+    const auto line_logo = [&](const std::string& line) { return line.starts_with(spin); };
+    const auto line_text = [&](const std::string& line) {
+      return line_logo(line) ? std::string_view(line).substr(spin.size()) : std::string_view(line);
+    };
+    const auto height_of = [&](const std::string& line) {
+      return line_logo(line) ? std::max(logo_of(note), line_h) : line_h;
+    };
+    const auto width_of = [&](const std::string& line) {
+      const std::string_view t = line_text(line);
+      return lead_of(note, line_logo(line), !t.empty()) + (t.empty() ? 0 : Kit::Measure(note, t).x);
+    };
+    float lines_h = 0;
+    for (const std::string& line : lines)
+      lines_h += height_of(line);
+    const float total = title_h + (lines.empty() ? 0 : gap + lines_h);
+    const float cx = vis.x + vis_size.x / 2;
+    float card_y = vis.y + (vis_size.y - total) / 2;
+    if (s.join_cover)
+    {
+      dl->AddRectFilled(ImVec2(0, 0), display, IM_COL32(0, 0, 0, 255));
+    }
+    else
+    {
+      float width = title_width();
+      for (const std::string& line : lines)
+        width = std::max(width, width_of(line));
+      const float pad = 2.0f * unit;
+      dl->AddRectFilled(ImVec2(cx - width / 2 - pad, card_y - pad),
+                        ImVec2(cx + width / 2 + pad, card_y + total + pad), IM_COL32(0, 0, 0, 255));
+    }
+    const bool need_logo = title_logo || std::ranges::any_of(lines, line_logo);
+    if (Kit::HasGameFont(title.face) && Kit::HasGameFont(note.face) &&
+        (!need_logo || Kit::HasLoadingLogo()))
+    {
+      float left_x = cx - title_width() / 2;
+      if (title_logo)
+      {
+        const float size = logo_of(title);
+        Kit::LoadingLogo(dl, ImVec2(left_x + size / 2, card_y + title_h / 2), size, now_s,
+                         IM_COL32_WHITE);
+        left_x += lead_of(title, true, !title_text.empty());
+      }
+      const float text_y = card_y + (title_h - title_text_h) / 2;
+      const float open_w = quote_width(title.px, OPEN_QUOTE);
+      const float inner_w = Kit::Measure(title, inner).x;
+      const float quote_h =
+          HudNameFont()->CalcTextSizeA(title.px, FLT_MAX, 0, OPEN_QUOTE.data(),
+                                       OPEN_QUOTE.data() + OPEN_QUOTE.size()).y;
+      const float quote_y = std::floor(text_y + (title_text_h - quote_h) / 2 + 0.5f);
+      if (!title_text.empty())
+      {
+        if (quoted &&
+            Kit::OutlinedText(dl, quote_font, title.px, ImVec2(left_x, quote_y), OPEN_QUOTE, 0,
+                              IM_COL32_WHITE) &&
+            Kit::OutlinedText(dl, quote_font, title.px, ImVec2(left_x + open_w + inner_w, quote_y),
+                              CLOSE_QUOTE, 0, IM_COL32_WHITE))
+        {
+          Kit::Text(dl, ImVec2(left_x + open_w, text_y), title, inner, 1, Kit::Align::Left);
+        }
+        else
+        {
+          Kit::Text(dl, ImVec2(left_x, text_y), title, title_text, 1, Kit::Align::Left);
+        }
+      }
+      card_y += title_h + gap;
+      for (const std::string& line : lines)
+      {
+        const float h = height_of(line);
+        if (line_logo(line))
+        {
+          const std::string_view t = line_text(line);
+          float x = cx - width_of(line) / 2;
+          const float size = logo_of(note);
+          Kit::LoadingLogo(dl, ImVec2(x + size / 2, card_y + h / 2), size, now_s, IM_COL32_WHITE);
+          x += lead_of(note, true, !t.empty());
+          if (!t.empty())
+            Kit::Text(dl, ImVec2(x, card_y + (h - line_h) / 2), note, t, 1, Kit::Align::Left);
+        }
+        else
+        {
+          Kit::Text(dl, ImVec2(cx, card_y), note, line, 1, Kit::Align::Centre);
+        }
+        card_y += h;
+      }
+    }
+  }
   AppOrb::DrawButton(dl, orb_view);
   AppOrb::DrawHostControls(dl, orb_view);
 }
@@ -1695,6 +1882,37 @@ void RepresentDuringStall(int stalled_ms)
   if (took > 50)
     s_off_this_stall = true;
   s_last = NowMs();
+}
+
+void SetJoinCard(std::string title, std::string note, bool cover)
+{
+  std::lock_guard lk(s_join_lock);
+  s_join_title = std::move(title);
+  s_join_note = std::move(note);
+  s_join_cover = cover;
+}
+
+void ClearJoinCard()
+{
+  std::lock_guard lk(s_join_lock);
+  s_join_title.clear();
+  s_join_note.clear();
+  s_join_cover = false;
+}
+
+void RepresentForJoin()
+{
+  static double s_last = 0;
+  if (!s_visible.load(std::memory_order_relaxed) || !VideoCommon::Presenter::IsSurfaceVisible())
+    return;
+  const double now = NowMs();
+  if (now - s_last < 100)
+    return;
+  s_last = now;
+  AsyncRequests::GetInstance()->PushEvent([] {
+    if (g_presenter)
+      g_presenter->RepresentAny();
+  });
 }
 
 void InitOverlay()

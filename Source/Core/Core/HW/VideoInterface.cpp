@@ -29,6 +29,7 @@
 #include "Core/HW/SI/SI.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Movie.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 #include "DiscIO/Enums.h"
@@ -871,6 +872,7 @@ void VideoInterfaceManager::OutputField(FieldType field, u64 ticks)
 
 void VideoInterfaceManager::BeginField(FieldType field, u64 ticks)
 {
+  Rollback::OnScreenRefresh();
   // Outputting the frame at the beginning of scanout reduces latency. This assumes the game isn't
   // going to change the VI registers while a frame is scanning out.
   if (Config::Get(Config::GFX_HACK_EARLY_XFB_OUTPUT))

@@ -4,6 +4,9 @@
 #include "Core/Orca/PanicDiag.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <ctime>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +17,8 @@
 #include <fmt/format.h>
 #include <xxh3.h>
 
+#include "Common/FileUtil.h"
+#include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Core/Core.h"
@@ -21,6 +26,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/Orca/GpuDiagnostics.h"
 #include "Core/Orca/JitWarm.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/JitInterface.h"
@@ -336,6 +342,74 @@ std::string s_scene;
 int s_scene_frame = 0;
 int s_scene_changes = 0;
 std::optional<JitWarm::Scene> s_scene_key;
+int s_fight_since = -1;
+int s_fight_number = 0;
+
+constexpr std::array<int, 3> FIGHT_STATE_OFFSETS{0, 300, 600};
+
+bool FightStateWanted()
+{
+  static const bool wanted = GetEnv("ORCA_FIGHTSTATE") == "1";
+  return wanted;
+}
+
+std::string FightStateStamp()
+{
+  static const std::string stamp = [] {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    char buffer[32];
+    std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", &local);
+    return std::string(buffer);
+  }();
+  return stamp;
+}
+
+void DumpFightState(const Core::CPUThreadGuard& guard, int frame, int offset)
+{
+  auto& memory = guard.GetSystem().GetMemory();
+  const std::string dir = File::GetUserPath(D_LOGS_IDX) + "fightstate/";
+  File::CreateFullPath(dir);
+  const std::string path = fmt::format("{}{}-fight{}-plus{}.mem", dir, FightStateStamp(),
+                                       s_fight_number, offset);
+  File::IOFile file(path, "wb");
+  const bool ok = file.IsOpen() && file.WriteBytes(memory.GetRAM(), memory.GetRamSize()) &&
+                  (!memory.GetEXRAM() ||
+                   file.WriteBytes(memory.GetEXRAM(), memory.GetExRamSize()));
+  const u64 ram_hash = XXH3_64bits(memory.GetRAM(), memory.GetRamSize());
+  const u64 exram_hash =
+      memory.GetEXRAM() ? XXH3_64bits(memory.GetEXRAM(), memory.GetExRamSize()) : 0;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Fight state: fight {} +{} at frame {}: MEM1 {:016x} MEM2 {:016x} -> {}{}",
+                 s_fight_number, offset, frame, ram_hash, exram_hash, path,
+                 ok ? "" : " (write failed)");
+}
+
+void FightStateFrame(const Core::CPUThreadGuard& guard, int frame, bool entered_fight)
+{
+  if (!FightStateWanted())
+    return;
+  if (entered_fight)
+  {
+    ++s_fight_number;
+    s_fight_since = 0;
+  }
+  else if (s_fight_since >= 0)
+  {
+    ++s_fight_since;
+  }
+  if (s_fight_since < 0)
+    return;
+  if (std::ranges::find(FIGHT_STATE_OFFSETS, s_fight_since) != FIGHT_STATE_OFFSETS.end())
+    DumpFightState(guard, frame, s_fight_since);
+  if (s_fight_since >= FIGHT_STATE_OFFSETS.back())
+    s_fight_since = -1;
+}
 }
 
 void NoteScene(const Core::CPUThreadGuard& guard, int frame)
@@ -345,10 +419,14 @@ void NoteScene(const Core::CPUThreadGuard& guard, int frame)
 #endif
   const std::optional<JitWarm::Scene> now = JitWarm::CurrentScene(guard);
   if (!now || now == s_scene_key)
+  {
+    FightStateFrame(guard, frame, false);
     return;
+  }
   s_scene_key = now;
   s_scene = JitWarm::SceneName(guard, now->name);
   s_scene_frame = frame;
+  FightStateFrame(guard, frame, s_scene == "scMelee");
 #ifdef _WIN32
   GpuDiagnostics::NoteScene(s_scene.empty() ? "unknown" : s_scene, frame);
 #endif

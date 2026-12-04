@@ -1464,7 +1464,7 @@ void NetPlayServer::StopOrcaRoom()
 unsigned int NetPlayServer::OnOrcaRoom(sf::Packet& packet, Client& player)
 {
   using Orca::Local::Op;
-  Op op;
+  Op op{};
   packet >> op;
   switch (op)
   {
@@ -1509,6 +1509,15 @@ unsigned int NetPlayServer::OnOrcaRoom(sf::Packet& packet, Client& player)
     size_t size = 0;
     const u8* data = Orca::Local::RestOfPacketData(packet, &size);
     const auto key = std::make_pair(player.pid, req);
+    if (!m_orca_uploads.contains(key) &&
+        std::ranges::count_if(m_orca_uploads, [&](const auto& entry) {
+          return entry.first.first == player.pid;
+        }) >= static_cast<std::ptrdiff_t>(Orca::Local::MAX_PARTIAL_TRANSFERS))
+    {
+      const std::string refusal = R"({"code":"too_large"})";
+      m_orca_sink->KfResult(player.pid, req, 413, {refusal.begin(), refusal.end()});
+      break;
+    }
     Orca::Local::PartAssembly& upload = m_orca_uploads[key];
     if (!upload.Add(total, offset, data, size))
     {

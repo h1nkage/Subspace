@@ -901,6 +901,9 @@ template <typename Context, typename Iter> inline bool _parse(Context &ctx, inpu
 #endif
       f = strtod(num_str.c_str(), &endp);
       if (endp == num_str.c_str() + num_str.size()) {
+        if (!std::isfinite(f)) {
+          return false;
+        }
         ctx.set_number(f);
         return true;
       }

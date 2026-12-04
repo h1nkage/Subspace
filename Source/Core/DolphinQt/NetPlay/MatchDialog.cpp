@@ -34,6 +34,7 @@
 #include "Common/WebSocket.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/NetplaySettings.h"
+#include "Core/Orca/SafeJson.h"
 #include "DolphinQt/GameList/GameListModel.h"
 #include "DolphinQt/NetPlay/OrcaEngine.h"
 #include "DolphinQt/QtUtils/QueueOnObject.h"
@@ -63,13 +64,16 @@ std::optional<int> Number(const picojson::object& object, const char* key)
   const auto it = object.find(key);
   if (it == object.end() || !it->second.is<double>())
     return std::nullopt;
-  return static_cast<int>(it->second.get<double>());
+  const double value = it->second.get<double>();
+  if (!(value >= -2147483648.0 && value <= 2147483647.0))
+    return std::nullopt;
+  return static_cast<int>(value);
 }
 
 std::optional<picojson::object> Parse(const std::string& text)
 {
   picojson::value value;
-  if (!picojson::parse(value, text).empty() || !value.is<picojson::object>())
+  if (!Orca::Json::ParseJson(text, &value) || !value.is<picojson::object>())
     return std::nullopt;
   return value.get<picojson::object>();
 }
@@ -259,6 +263,11 @@ void MatchDialog::CreateLayout()
   m_max_ping->setValue(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MAX_PING), 20, 500));
   m_max_ping->setToolTip(tr("Only match with opponents whose connection to you is at most this "
                             "slow."));
+  m_buffer = new QSpinBox;
+  m_buffer->setRange(1, 12);
+  m_buffer->setValue(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_BUFFER), 1, 12));
+  m_buffer->setToolTip(tr("Your own input delay in frames. 2 suits most connections up to about "
+                          "130 ms of ping."));
   m_status = new QLabel;
   m_status->setWordWrap(true);
   m_status->setMinimumWidth(320);
@@ -267,6 +276,7 @@ void MatchDialog::CreateLayout()
   form->addRow(tr("Name:"), m_name);
   form->addRow(tr("Server:"), m_server);
   form->addRow(tr("Max Ping:"), m_max_ping);
+  form->addRow(tr("My Buffer:"), m_buffer);
 
   auto* buttons = new QDialogButtonBox;
   m_find = buttons->addButton(tr("Find Match"), QDialogButtonBox::AcceptRole);
@@ -341,6 +351,7 @@ void MatchDialog::SetBusy(bool searching, bool playing)
   m_name->setEnabled(idle);
   m_server->setEnabled(idle);
   m_max_ping->setEnabled(idle);
+  m_buffer->setEnabled(idle);
   if (idle && m_status->text().isEmpty())
   {
     m_status->setText(Ranked() ? tr("Press Find Match to look for a ranked opponent.") :
@@ -365,6 +376,7 @@ void MatchDialog::StartSearch()
   Config::SetBaseOrCurrent(Config::NETPLAY_NICKNAME, name);
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_SERVER, server);
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MAX_PING, m_max_ping->value());
+  Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_BUFFER, m_buffer->value());
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_MODE, Ranked() ? 1 : 0);
   Config::Save();
   const bool ranked = Ranked();
@@ -567,11 +579,13 @@ void MatchDialog::Launch(const MatchFound& match)
 
   QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
   for (const char* name : {"YOUGAME_STDIO", "YOUGAME_BRIDGE", "YOUGAME_TOKEN", "YOUGAME_GAME",
-                           "ORCA_TEST_ROOM", "ORCA_LOCAL_ROOM", "ORCA_INPUT_DELAY"})
+                           "ORCA_TEST_ROOM", "ORCA_LOCAL_ROOM", "ORCA_FRIENDS_HOST",
+                           "ORCA_REPLAY_PLAY"})
   {
     env.remove(QString::fromLatin1(name));
   }
   env.insert(QStringLiteral("ORCA_SESSION"), QStringLiteral("1"));
+  env.insert(QStringLiteral("ORCA_QUEUED_MATCH"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_SITE"), QStringLiteral("http://") + QString::fromStdString(match.server));
   env.insert(QStringLiteral("ORCA_ROOM"), QString::fromStdString(match.room));
   env.insert(QStringLiteral("ORCA_JOIN"), match.host ? QStringLiteral("0") : QStringLiteral("1"));
@@ -579,11 +593,11 @@ void MatchDialog::Launch(const MatchFound& match)
   env.insert(QStringLiteral("ORCA_TEST_PLAYER"), QString::fromStdString(match.player));
   env.insert(QStringLiteral("ORCA_NAME"), m_name->text().trimmed().left(32));
   env.insert(QStringLiteral("ORCA_HOST_PORT"), QStringLiteral("0"));
+  env.insert(QStringLiteral("ORCA_INPUT_DELAY"),
+             QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_BUFFER), 1, 12)));
   env.insert(QStringLiteral("ORCA_SUBSPACE_COMMANDS"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_SUBSPACE_HUD_NAMES"),
              QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
-  env.insert(QStringLiteral("ORCA_RUNAHEAD"),
-             QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_RUNAHEAD), 0, 3)));
   env.insert(QStringLiteral("ORCA_MUSIC"), Config::Get(Config::MAIN_DISABLE_MUSIC) ?
                                                 QStringLiteral("off") :
                                                 QStringLiteral("on"));
@@ -683,7 +697,6 @@ void MatchDialog::SendSettings()
   send("cornerfps", number(Config::Get(Config::NETPLAY_SUBSPACE_CORNER_FPS) ? 1 : 0));
   send("framems", number(Config::Get(Config::NETPLAY_SUBSPACE_FRAME_MS) ? 1 : 0));
   send("cornerping", number(Config::Get(Config::NETPLAY_SUBSPACE_CORNER_PING) ? 1 : 0));
-  send("runahead", number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_RUNAHEAD), 0, 3)));
 }
 
 void MatchDialog::EngineFinished(int code)

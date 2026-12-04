@@ -93,6 +93,7 @@ std::optional<GCPadStatus> InputOverride(int port);
 std::optional<GCPadStatus> RawInputOverride(int port);
 
 void OnFrameBoundary(const Core::CPUThreadGuard& guard);
+void OnScreenRefresh();
 u64 HostFloatControlForTests();
 double LastFrameHeldMs();
 int LastFrameHeldFrames();

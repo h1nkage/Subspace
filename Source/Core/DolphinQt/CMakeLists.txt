@@ -304,6 +304,8 @@ add_executable(dolphin-emu
   InfinityBase/InfinityBaseWindow.h
   Main.cpp
   MainWindow.cpp
+  ReplayLaunch.cpp
+  ReplayLaunch.h
   MainWindow.h
   MenuBar.cpp
   MenuBar.h

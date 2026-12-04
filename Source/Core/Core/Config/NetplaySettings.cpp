@@ -38,9 +38,9 @@ const Info<bool> NETPLAY_SUBSPACE_CORNER_PING{{System::Main, "NetPlay", "Subspac
 const Info<bool> NETPLAY_SUBSPACE_DIRECT_LINKS{{System::Main, "NetPlay", "SubspaceDirectLinks"},
                                                true};
 const Info<bool> NETPLAY_SUBSPACE_FRAME_MS{{System::Main, "NetPlay", "SubspaceFrameMs"}, false};
-const Info<int> NETPLAY_SUBSPACE_RUNAHEAD{{System::Main, "NetPlay", "SubspaceRunahead"}, 0};
 const Info<std::string> NETPLAY_SUBSPACE_MATCH_SERVER{
     {System::Main, "NetPlay", "SubspaceMatchServer"}, "127.0.0.1:8765"};
+const Info<int> NETPLAY_SUBSPACE_BUFFER{{System::Main, "NetPlay", "SubspaceBuffer"}, 2};
 const Info<int> NETPLAY_SUBSPACE_MAX_PING{{System::Main, "NetPlay", "SubspaceMaxPing"}, 120};
 const Info<std::string> NETPLAY_SUBSPACE_RANKED_KEY{
     {System::Main, "NetPlay", "SubspaceRankedKey"}, ""};
@@ -60,7 +60,7 @@ const Info<bool> NETPLAY_ENABLE_CHUNKED_UPLOAD_LIMIT{
     {System::Main, "NetPlay", "EnableChunkedUploadLimit"}, false};
 const Info<u32> NETPLAY_CHUNKED_UPLOAD_LIMIT{{System::Main, "NetPlay", "ChunkedUploadLimit"}, 3000};
 
-const Info<u32> NETPLAY_BUFFER_SIZE{{System::Main, "NetPlay", "BufferSize"}, 3};
+const Info<u32> NETPLAY_BUFFER_SIZE{{System::Main, "NetPlay", "BufferSize"}, 2};
 const Info<u32> NETPLAY_CLIENT_BUFFER_SIZE{{System::Main, "NetPlay", "BufferSizeClient"}, 1};
 
 const Info<bool> NETPLAY_SAVEDATA_LOAD{{System::Main, "NetPlay", "SyncSaves"}, true};

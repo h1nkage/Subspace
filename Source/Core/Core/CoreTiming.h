@@ -111,6 +111,7 @@ public:
   std::pair<s64, TimePoint> GetThrottleReference() const;
   void SetThrottleReference(const std::pair<s64, TimePoint>& reference);
   void ResetThrottleToNow();
+  void SetTimesyncScale(float scale);
 
   void RefreshConfig();
 
@@ -222,6 +223,7 @@ private:
   s64 m_throttle_reference_cycle = 0;
   TimePoint m_throttle_reference_time = Clock::now();
   u32 m_throttle_adj_clock_per_sec = 0;
+  float m_timesync_scale = 1.0f;
   bool m_throttle_disable_vi_int = false;
 
   DT m_max_fallback = {};

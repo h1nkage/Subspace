@@ -44,6 +44,7 @@
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
 #include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Perf.h"
 #include "Core/Orca/Profile.h"
@@ -55,6 +56,7 @@
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Orca/UX/ControllerSource.h"
+#include "Core/Orca/UX/LoadCover.h"
 #include "Core/Orca/UX/Probe.h"
 #include "Core/Orca/UX/MenuEvents.h"
 #include "Core/Orca/UX/QueueApp.h"
@@ -600,9 +602,10 @@ Orca::Net::Config SessionConfig()
   config.per_peer_inputs = Orca::Online::RoomDoubles();
   config.max_rollback = MAX_ROLLBACK;
   config.snapshot_every = Orca::TestSnapshotEvery();
-  if (config.snapshot_every <= 0 && Orca::Online::Runahead() > 0)
-    config.snapshot_every = 1;
   config.fixed_delay = ChosenDelay();
+  config.smooth_time_sync = true;
+  static const bool late_off = Orca::GetEnv("ORCA_LATE_INPUT") == "0";
+  config.late_local_sample = !late_off;
   return config;
 }
 
@@ -1971,6 +1974,40 @@ enum class JoinPump
   Failed,
 };
 
+void UpdateJoinCard(const Match& match, bool blocked)
+{
+  if (!match.joining || match.joined || !match.host_here)
+  {
+    if (!Orca::UX::LoadCover::Active())
+      Orca::UX::ClearJoinCard();
+    return;
+  }
+  const bool named = !match.host_name.empty() && match.host_name != "your friend";
+  const std::string title = Orca::UX::LoadCover::Active() ? Orca::UX::LoadCover::Text() :
+                                                            std::string("Connected to host.");
+  std::string note;
+  if (match.host_holding)
+  {
+    note = fmt::format("{} is in a game--you will join when he/she returns to the menu.",
+                       named ? match.host_name : std::string("The host"));
+  }
+  else
+  {
+    note = std::string(Orca::UX::LoadCover::SPINNER);
+    if (match.last_percent >= 95)
+      note += "Link established!!";
+    else if (match.last_percent > 0)
+      note += fmt::format("Loading...! {}%", match.last_percent);
+    else
+      note += "Loading...!";
+  }
+  const bool cover = Orca::UX::LoadCover::Active() || blocked || !match.join_in_play ||
+                     (match.port && match.port->CatchingUp());
+  Orca::UX::SetJoinCard(title, std::move(note), cover);
+  if (cover)
+    Orca::UX::RepresentForJoin();
+}
+
 JoinPump PumpJoin(Match& match, std::string* last_status)
 {
   {
@@ -1989,8 +2026,6 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
         match.host_here = true;
         match.host_seat = event.seat;
         match.host_name = event.name.empty() ? "your friend" : event.name;
-        ShowJoinMessage(fmt::format("Joining {}'s game...", match.host_name),
-                        static_cast<u32>(std::chrono::milliseconds(JOIN_LIMIT).count()));
       }
       else if (event.kind == Orca::Net::PeerEvent::Kind::Left && event.host)
       {
@@ -2029,10 +2064,6 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
           {
             Orca::Status::State("joining 0");
             match.last_percent = std::max(match.last_percent, 0);
-            ShowJoinMessage(fmt::format("Joining {}'s game...", match.host_name.empty() ?
-                                                                    "your friend" :
-                                                                    match.host_name),
-                            static_cast<u32>(std::chrono::milliseconds(JOIN_LIMIT).count()));
           }
         }
       }
@@ -2056,7 +2087,9 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
     if (Orca::Online::RoomEnded())
     {
       match.join_error_code.clear();
-      match.join_error = fmt::format("Couldn't join: {}", Orca::Online::StatusLine());
+      NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the room ended before the join: {}", Orca::Online::StatusLine());
+      match.join_error = fmt::format("Couldn't join: Room {}: failed to establish connection",
+                                     Orca::Online::Code());
       return JoinPump::Failed;
     }
     if (match.host_room_wait.Expired(Clock::now()))
@@ -2086,12 +2119,6 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
     if (match.host_holding)
     {
       match.boot_time = Clock::now();
-      if (match.host_hold_message.Due(match.boot_time, JOIN_LIMIT))
-        ShowJoinMessage(
-            fmt::format("{} is playing {}: you'll join when they're back in the menus",
-                        match.host_name.empty() ? "Your friend" : match.host_name,
-                        match.host_hold_fight ? "a match" : "a single-player mode"),
-            static_cast<u32>(std::chrono::milliseconds(JOIN_LIMIT).count()));
     }
     if (!match.host_room_wait.until && Clock::now() - match.boot_time > JOIN_LIMIT)
     {
@@ -2469,7 +2496,9 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
     if (Orca::Online::RoomEnded())
     {
       match.join_error_code.clear();
-      match.join_error = fmt::format("Couldn't join: {}", Orca::Online::StatusLine());
+      NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the room ended before the join: {}", Orca::Online::StatusLine());
+      match.join_error = fmt::format("Couldn't join: Room {}: failed to establish connection",
+                                     Orca::Online::Code());
     }
     else if (Orca::Online::HostLeftPending())
     {
@@ -2636,6 +2665,7 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
     pump = PumpJoin(match, &match.join_status);
     if (pump != JoinPump::Waiting)
       break;
+    UpdateJoinCard(match, true);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   if (pump == JoinPump::Waiting)
@@ -3525,6 +3555,8 @@ void ConfirmResults(Match& match)
                        fmt::format("a draw, {}", report.detail) :
                        fmt::format("void ({})", report.why));
     Orca::Online::ReportGame(report);
+    if (Orca::Online::InRoom())
+      Orca::UX::ReplayCapture::GameEnded(r.frame);
     if (match.replay_out)
       match.replay_out->SendPacked();
   }
@@ -4583,126 +4615,20 @@ Pad SeenLocalPad(const Match& match, const std::function<Pad(int)>& sample, int 
 }
 }
 
-namespace
+void OnScreenRefresh(const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
+                     double ms_after_boundary)
 {
-struct Ahead
-{
-  int count = 0;
-  int left = 0;
-  int base = -1;
-  bool real = false;
-  bool on = false;
-  int logged = 0;
-  u64 frames = 0;
-};
-Ahead s_ahead;
-
-int AheadFrames(const Match& match)
-{
-  if (!match.session || !match.port || match.replaying || match.finished || !match.started ||
-      (match.joining && !match.joined) || match.session->Resimulating() ||
-      match.port->Resimulating() || match.port->CatchingUp() || match.session->CatchingUp() ||
-      InTail(match) || CanonicalBoot(match) || Pausing() ||
-      match.session->GetStats().snapshot_every != 1 ||
-      match.running != match.session->CurrentFrame() - 1)
-  {
-    return 0;
-  }
-  return std::clamp(std::min(Orca::Online::Runahead(), match.session->Delay()), 0,
-                    Orca::Online::MAX_RUNAHEAD);
-}
-
-void AheadFrame(Match& match)
-{
-  const int frame = s_ahead.base + s_ahead.count - s_ahead.left;
-  match.port->SetAheadPads(match.session->PredictedPads(frame));
-  --s_ahead.left;
-  ++s_ahead.frames;
-  if (s_ahead.left > 0)
+  Match& match = TheMatch();
+  if (!match.session || !match.port || match.replaying || match.port->Resimulating() ||
+      match.port->CatchingUp() || !match.session->LateSampleDue())
     return;
-  match.port->SetHidden(false);
-  match.port->PaceShown();
-}
-
-void AheadOff(Match& match)
-{
-  const bool was_on = s_ahead.on;
-  const int logged = s_ahead.logged;
-  const u64 frames = s_ahead.frames;
-  s_ahead = {};
-  s_ahead.frames = frames;
-  if (match.port)
+  Orca::Net::Pads pads{};
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
   {
-    match.port->SetHidden(false);
-    if (was_on)
-      match.port->ResetPacing();
+    if (match.session->IsLocal(seat))
+      pads[seat] = SeenLocalPad(match, local_pad, seat);
   }
-  if (logged > 0)
-    NOTICE_LOG_FMT(ROLLBACK, "Runahead: off at frame {} ({} frames run ahead)", match.running, frames);
-}
-
-bool AheadBoundary(Core::System& system, Match& match)
-{
-  if (!s_ahead.real && s_ahead.left == 0 && s_ahead.base < 0)
-    return false;
-  if (!match.port || !match.session || match.finished)
-  {
-    AheadOff(match);
-    return false;
-  }
-  if (s_ahead.real)
-  {
-    s_ahead.real = false;
-    s_ahead.base = match.session->CurrentFrame();
-    if (match.running != s_ahead.base - 1 || !match.port->Save(s_ahead.base))
-    {
-      AheadOff(match);
-      return false;
-    }
-    s_ahead.left = s_ahead.count;
-    AheadFrame(match);
-    return true;
-  }
-  if (s_ahead.left > 0)
-  {
-    AheadFrame(match);
-    return true;
-  }
-  match.port->NoteShownEnd();
-  const int base = std::exchange(s_ahead.base, -1);
-  if (!match.port->LoadAhead(base))
-  {
-    ERROR_LOG_FMT(ROLLBACK, "Runahead: frame {} did not load back", base);
-    AheadOff(match);
-    End("runahead could not rewind");
-    StopEmulation(system, "Runahead could not rewind the game");
-    return true;
-  }
-  return false;
-}
-
-void AheadAfter(Match& match, bool rewound)
-{
-  if (s_ahead.on && !rewound && match.session && match.session->Resimulating())
-    return;
-  const int frames = rewound ? 0 : AheadFrames(match);
-  if (frames <= 0)
-  {
-    if (s_ahead.on || s_ahead.real)
-      AheadOff(match);
-    return;
-  }
-  if (s_ahead.logged != frames)
-  {
-    NOTICE_LOG_FMT(ROLLBACK, "Runahead: {} frames from frame {} (input delay {})", frames,
-                   match.running, match.session->Delay());
-    s_ahead.logged = frames;
-  }
-  s_ahead.count = frames;
-  s_ahead.real = true;
-  s_ahead.on = true;
-  match.port->SetHidden(true);
-}
+  match.session->SampleLate(pads, ms_after_boundary);
 }
 
 std::optional<int> OnBoundary(Core::System& system,
@@ -4710,9 +4636,8 @@ std::optional<int> OnBoundary(Core::System& system,
                               const FrameHook& on_frame,
                               const std::function<void(int local_seat)>& local_pad_waiting)
 {
-  if (AheadBoundary(system, TheMatch()))
-    return std::nullopt;
   s_solo_idle = false;
+  UpdateJoinCard(TheMatch(), false);
   PerfBoundary(TheMatch());
   const bool was_replaying = TheMatch().replaying != nullptr;
   const std::function<Orca::Net::Pad(int)> seen = [&local_pad](int local_seat) {
@@ -4722,7 +4647,6 @@ std::optional<int> OnBoundary(Core::System& system,
   if (TheMatch().replaying || (was_replaying && !TheMatch().session))
   {
     s_solo_idle = SoloIdle(TheMatch());
-    AheadAfter(TheMatch(), true);
     return rewound_to;
   }
   ConfirmResults(TheMatch());
@@ -4730,8 +4654,6 @@ std::optional<int> OnBoundary(Core::System& system,
   SetOverLeave(TheMatch());
   Orca::UX::Game().SetLocalPort(Orca::Online::SeatPort(TheMatch().local_seat));
   s_solo_idle = SoloIdle(TheMatch());
-  AheadAfter(TheMatch(), rewound_to.has_value() && !(TheMatch().session &&
-                                                     TheMatch().session->Resimulating()));
   return rewound_to;
 }
 
@@ -4745,18 +4667,22 @@ void LogStats(const char* when)
       ROLLBACK,
       "Online match {}: frame {}, {} rollbacks, {} re-run frames, deepest {}, {} stalls ({} "
       "counted), {} waits, {} hitches here ({} more in game loads), {} there, frame advantage "
-      "{:.2f}, input delay {}{} "
+      "{:.2f} (speed {:.3f}), input delay {}{} "
       "(+{} -{} reverted {}), {} counted stalls a frame more would have spared, {} checksums "
       "matched, confirmed frame {}, round trip {} ms (median {} ms here, {} ms there), link {}, "
-      "{} snapshots (every {}, {:.2f} ms each), {} found late{}{}",
+      "{} snapshots (every {}, {:.2f} ms each), {} found late, input read late {} times and at "
+      "the boundary {} times ({:.2f} ms after the boundary on average){}{}",
       when, match.session->CurrentFrame(), stats.rollbacks, stats.resimulated_frames,
       stats.deepest_rollback, stats.stalls, stats.counted_stalls, stats.waits, stats.hitches,
-      stats.load_hitches, stats.peer_hitches, stats.frame_advantage, stats.delay,
+      stats.load_hitches, stats.peer_hitches, stats.frame_advantage,
+      match.session->SpeedScale(), stats.delay,
       stats.delay_fixed ? " (chosen)" : "", stats.delay_raises, stats.delay_lowers,
       stats.delay_reverts, stats.spared_stalls, stats.checksums_matched, stats.confirmed_frame,
       Orca::Online::RoundTripMs(), stats.rtt_median, stats.peer_rtt_median,
       Orca::Online::Direct().line, stats.saves, stats.snapshot_every,
-      match.port ? match.port->SaveMs() : 0.0, stats.late_seats,
+      match.port ? match.port->SaveMs() : 0.0, stats.late_seats, stats.late_samples,
+      stats.boundary_samples,
+      stats.late_samples > 0 ? stats.late_sample_ms / stats.late_samples : 0.0,
       match.session->Error().empty() ? "" : "; ", match.session->Error());
 }
 

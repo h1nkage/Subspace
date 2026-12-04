@@ -400,8 +400,15 @@ void CoreTimingManager::Advance()
 TimePoint CoreTimingManager::CalculateTargetHostTimeInternal(s64 target_cycle)
 {
   const s64 elapsed_cycles = target_cycle - m_throttle_reference_cycle;
+  if (m_timesync_scale == 1.0f)
+  {
+    return m_throttle_reference_time +
+           Clock::duration{std::chrono::seconds{elapsed_cycles}} / m_throttle_adj_clock_per_sec;
+  }
+  const double clock = static_cast<double>(m_throttle_adj_clock_per_sec) * m_timesync_scale;
   return m_throttle_reference_time +
-         Clock::duration{std::chrono::seconds{elapsed_cycles}} / m_throttle_adj_clock_per_sec;
+         std::chrono::duration_cast<Clock::duration>(
+             std::chrono::duration<double>(static_cast<double>(elapsed_cycles) / clock));
 }
 
 bool CoreTimingManager::IsSpeedUnlimited() const
@@ -424,6 +431,20 @@ void CoreTimingManager::SetThrottleReference(const std::pair<s64, TimePoint>& re
 void CoreTimingManager::ResetThrottleToNow()
 {
   ResetThrottle(static_cast<s64>(GetTicks()));
+}
+
+void CoreTimingManager::SetTimesyncScale(float scale)
+{
+  const float clamped = std::clamp(scale, 0.97f, 1.03f);
+  if (clamped == m_timesync_scale)
+    return;
+  if (m_throttle_adj_clock_per_sec != 0)
+  {
+    const s64 cycle = static_cast<s64>(GetTicks());
+    m_throttle_reference_time = CalculateTargetHostTimeInternal(cycle);
+    m_throttle_reference_cycle = cycle;
+  }
+  m_timesync_scale = clamped;
 }
 
 TimePoint CoreTimingManager::GetTargetHostTime(s64 target_cycle)
@@ -497,8 +518,10 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
     const s64 sec_adj = (target_cycle - m_throttle_reference_cycle) / m_throttle_adj_clock_per_sec;
     const s64 cycle_adj = sec_adj * m_throttle_adj_clock_per_sec;
 
+    const TimePoint adjusted_time =
+        CalculateTargetHostTimeInternal(m_throttle_reference_cycle + cycle_adj);
     m_throttle_reference_cycle += cycle_adj;
-    m_throttle_reference_time += std::chrono::seconds{sec_adj};
+    m_throttle_reference_time = adjusted_time;
   }
 
   TimePoint target_time = CalculateTargetHostTimeInternal(target_cycle);

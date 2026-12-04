@@ -147,7 +147,14 @@ void NetPlayDialog::CreateMainLayout()
   m_buffer_size_box = new QSpinBox;
   m_buffer_size_box->setMinimum(1);
   m_buffer_size_box->setMaximum(12);
-  m_buffer_label = new QLabel(tr("Buffer:"));
+  m_buffer_label = new QLabel(tr("Min Buffer:"));
+  m_own_buffer_box = new QSpinBox;
+  m_own_buffer_box->setMinimum(1);
+  m_own_buffer_box->setMaximum(12);
+  m_own_buffer_box->setToolTip(
+      tr("Your own input delay in frames. You play at this or the room's minimum, whichever is "
+         "higher. 2 suits most connections up to about 130 ms of ping."));
+  m_own_buffer_label = new QLabel(tr("My Buffer:"));
   m_quit_button = new QPushButton(tr("Quit"));
   m_splitter = new QSplitter(Qt::Horizontal);
   m_menu_bar = new QMenuBar(this);
@@ -268,8 +275,10 @@ void NetPlayDialog::CreateMainLayout()
   options_widget->addWidget(m_start_button, 0, 0, Qt::AlignVCenter);
   options_widget->addWidget(m_buffer_label, 0, 1, Qt::AlignVCenter);
   options_widget->addWidget(m_buffer_size_box, 0, 2, Qt::AlignVCenter);
-  options_widget->addWidget(m_quit_button, 0, 3, Qt::AlignVCenter | Qt::AlignRight);
-  options_widget->setColumnStretch(3, 1000);
+  options_widget->addWidget(m_own_buffer_label, 0, 3, Qt::AlignVCenter);
+  options_widget->addWidget(m_own_buffer_box, 0, 4, Qt::AlignVCenter);
+  options_widget->addWidget(m_quit_button, 0, 5, Qt::AlignVCenter | Qt::AlignRight);
+  options_widget->setColumnStretch(5, 1000);
 
   m_main_layout->addLayout(options_widget, 2, 0, 1, -1, Qt::AlignRight);
   m_main_layout->setRowStretch(1, 1000);
@@ -377,6 +386,11 @@ void NetPlayDialog::ConnectWidgets()
       server->AdjustPadBufferSize(value);
     else
       client->AdjustPadBufferSize(value);
+  });
+
+  connect(m_own_buffer_box, &QSpinBox::valueChanged, this, [this](int value) {
+    Config::SetBase(Config::NETPLAY_SUBSPACE_BUFFER, value);
+    SendOrcaBuffer();
   });
 
   const auto hia_function = [this](bool enable) {
@@ -944,15 +958,29 @@ void NetPlayDialog::OnPadBufferChanged(u32 buffer)
     m_buffer_size_box->setValue(buffer);
   });
   DisplayMessage(m_host_input_authority ? tr("Max buffer size changed to %1").arg(buffer) :
-                                          tr("Buffer changed to %1").arg(buffer),
+                                          tr("Minimum buffer changed to %1").arg(buffer),
                  "darkcyan");
 
   m_buffer_size = static_cast<int>(buffer);
 
-  QueueOnObject(this, [this, buffer] {
-    if (IsHosting() && m_orca_process && m_orca_process->state() == QProcess::Running)
-      m_orca_process->write(QStringLiteral("delay %1\n").arg(buffer).toUtf8());
-  });
+  QueueOnObject(this, [this] { SendOrcaBuffer(); });
+}
+
+int NetPlayDialog::OwnBuffer() const
+{
+  return std::clamp(std::max(m_own_buffer_box->value(), m_buffer_size), 1, 12);
+}
+
+void NetPlayDialog::SendOrcaBuffer()
+{
+  const int frames = OwnBuffer();
+  if (!m_orca_process || m_orca_process->state() != QProcess::Running ||
+      frames == m_orca_delay_sent)
+  {
+    return;
+  }
+  m_orca_delay_sent = frames;
+  m_orca_process->write(QStringLiteral("delay %1\n").arg(frames).toUtf8());
 }
 
 void NetPlayDialog::SendOrcaShowPing(bool force)
@@ -976,8 +1004,6 @@ void NetPlayDialog::SendOrcaShowPing(bool force)
   send("framems", Config::Get(Config::NETPLAY_SUBSPACE_FRAME_MS) ? 1 : 0, &m_orca_frame_ms_sent);
   send("cornerping", Config::Get(Config::NETPLAY_SUBSPACE_CORNER_PING) ? 1 : 0,
        &m_orca_corner_ping_sent);
-  send("runahead", std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_RUNAHEAD), 0, 3),
-       &m_orca_runahead_sent);
 }
 
 void NetPlayDialog::SendOrcaVolume(bool force)
@@ -1016,13 +1042,8 @@ void NetPlayDialog::SendOrcaVoices(bool force)
                                 QByteArrayLiteral("voices off\n"));
 }
 
-void NetPlayDialog::OrcaDelay(u32 frames, s32 at)
+void NetPlayDialog::OrcaDelay(u32, s32)
 {
-  // The host's own game already switches on that frame.
-  QueueOnObject(this, [this, frames, at] {
-    if (!IsHosting() && m_orca_process && m_orca_process->state() == QProcess::Running)
-      m_orca_process->write(QStringLiteral("delay %1 %2\n").arg(frames).arg(at).toUtf8());
-  });
 }
 
 void NetPlayDialog::OnHostInputAuthorityChanged(bool enabled)
@@ -1050,7 +1071,7 @@ void NetPlayDialog::OnHostInputAuthorityChanged(bool enabled)
       m_buffer_label->setHidden(!enable_buffer);
     }
 
-    m_buffer_label->setText(enabled ? tr("Max Buffer:") : tr("Buffer:"));
+    m_buffer_label->setText(enabled ? tr("Max Buffer:") : tr("Min Buffer:"));
     if (enabled)
     {
       const QSignalBlocker blocker(m_buffer_size_box);
@@ -1251,6 +1272,10 @@ void NetPlayDialog::LoadSettings()
   const bool hide_remote_gbas = Config::Get(Config::NETPLAY_HIDE_REMOTE_GBAS);
 
   m_buffer_size_box->setValue(buffer_size);
+  {
+    const QSignalBlocker blocker(m_own_buffer_box);
+    m_own_buffer_box->setValue(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_BUFFER), 1, 12));
+  }
 
   if (!savedata_load)
     m_savedata_none_action->setChecked(true);
@@ -1445,7 +1470,8 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
   // Never inherit YouGame's or a test's variables from the shell Dolphin started in.
   for (const char* name : {"YOUGAME_STDIO", "YOUGAME_BRIDGE", "YOUGAME_TOKEN", "YOUGAME_GAME",
-                           "ORCA_TEST_DEV_GAME", "ORCA_TEST_PLAYER", "ORCA_TEST_ROOM"})
+                           "ORCA_TEST_DEV_GAME", "ORCA_TEST_PLAYER", "ORCA_TEST_ROOM",
+                           "ORCA_FRIENDS_HOST", "ORCA_QUEUED_MATCH", "ORCA_REPLAY_PLAY"})
   {
     env.remove(QString::fromLatin1(name));
   }
@@ -1454,17 +1480,15 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   env.insert(QStringLiteral("ORCA_SITE"), QString::fromStdString(launch.site));
   env.insert(QStringLiteral("ORCA_ROOM"), QString::fromStdString(launch.room));
   env.insert(QStringLiteral("ORCA_JOIN"), launch.joining ? QStringLiteral("1") : QStringLiteral("0"));
+  if (!launch.joining)
+    env.insert(QStringLiteral("ORCA_FRIENDS_HOST"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_NAME"), QString::fromStdString(launch.name).left(32));
   // The host's GameCube port: every game in the room maps seats to ports with it.
   env.insert(QStringLiteral("ORCA_HOST_PORT"), QString::number(launch.host_port));
-  // Buffer changes reach the running game on stdin (OnPadBufferChanged, OrcaDelay).
+  // Buffer changes reach the running game on stdin (SendOrcaBuffer).
   env.insert(QStringLiteral("ORCA_SUBSPACE_COMMANDS"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_SUBSPACE_HUD_NAMES"),
              QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
-  // The lobby's Buffer is this player's rollback input delay, in frames (the game keeps it within
-  // 1 to 12). The Buffer is never below 1; none yet leaves the game's default, 3.
-  env.insert(QStringLiteral("ORCA_RUNAHEAD"),
-             QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_RUNAHEAD), 0, 3)));
   env.insert(QStringLiteral("ORCA_MUSIC"), Config::Get(Config::MAIN_DISABLE_MUSIC) ?
                                                 QStringLiteral("off") :
                                                 QStringLiteral("on"));
@@ -1473,10 +1497,8 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
                                                         QStringLiteral("off"));
   env.insert(QStringLiteral("SUBSPACE_JP_VOICES_FILE"),
              QString::fromStdString(File::GetUserPath(D_USER_IDX) + "jp-voices.brsar"));
-  if (m_buffer_size > 0)
-    env.insert(QStringLiteral("ORCA_INPUT_DELAY"), QString::number(m_buffer_size));
-  else
-    env.remove(QStringLiteral("ORCA_INPUT_DELAY"));
+  m_orca_delay_sent = OwnBuffer();
+  env.insert(QStringLiteral("ORCA_INPUT_DELAY"), QString::number(m_orca_delay_sent));
   m_orca_process->setProcessEnvironment(env);
 
   // The engine's output goes to Logs/orca-engine.log, and its "orca error <code> <sentence>" line,
@@ -1517,20 +1539,6 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
         const qsizetype sentence = line.indexOf(QLatin1Char(' '), 11);
         m_orca_error = sentence > 0 ? line.mid(sentence + 1) : line.mid(11);
         m_orca_error_passed = false;
-      }
-      // "orca delay <frames> <frame>": the host's game switches its delay on that frame; so do
-      // the other players' games.
-      else if (line.startsWith(QStringLiteral("orca delay ")))
-      {
-        const QStringList parts = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-        bool frames_ok = false, at_ok = false;
-        const uint frames = parts.size() == 4 ? parts[2].toUInt(&frames_ok) : 0;
-        const int at = parts.size() == 4 ? parts[3].toInt(&at_ok) : -1;
-        if (frames_ok && at_ok && frames >= 1 && frames <= 12 && at >= 0 && IsHosting())
-        {
-          if (const auto server = Settings::Instance().GetNetPlayServer())
-            server->SendOrcaDelay(frames, at);
-        }
       }
       // A non-fatal error (an assert the game survives) is followed by more of the game's states.
       else if (!m_orca_error.isEmpty() && line.startsWith(QStringLiteral("orca state ")) &&

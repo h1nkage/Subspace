@@ -141,6 +141,8 @@ Box Guide(ImDrawList* dl, float right, float cy, float unit, const std::vector<G
 void Frame(ImDrawList* dl, ImVec2 min, ImVec2 max, float unit, Tone tone, std::string_view tag,
            bool tag_left, float inset = 0);
 void NameStroke(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 colour);
+bool HasLoadingLogo();
+bool LoadingLogo(ImDrawList* dl, ImVec2 centre, float size, double seconds, ImU32 colour);
 bool OutlinedText(ImDrawList* dl, const std::string& font_path, float size, ImVec2 at,
                   std::string_view text, float outline, ImU32 tint);
 void Connection(ImDrawList* dl, ImVec2 centre, float radius, float unit, int bars,

@@ -99,6 +99,52 @@ bool PressesJoin(const Rules::CssHand& hand, int port, u32 kind, bool token_in_h
          kind == AREA_KIND_NONE && !token_in_hand && !token_flying;
 }
 
+bool MayClose(int port, u8 plugged)
+{
+  return std::popcount(plugged) > 2 && port >= 0 && port < 4 && ((plugged >> port) & 1);
+}
+
+u8 ClosedPorts(const GuestMemory& m)
+{
+  if (!m.Valid(B::FRIENDS_SEATS) || m.Read8(B::FRIENDS_TAG) != B::FRIENDS_TAG_VALUE)
+    return 0;
+  return m.Read8(B::FRIENDS_SEATS) & 0x0F;
+}
+
+int UpdateClosed(GuestMemory& m, u8 plugged)
+{
+  if (!m.Valid(B::FRIENDS_SEATS) || m.Read8(B::FRIENDS_TAG) != B::FRIENDS_TAG_VALUE)
+    return 0;
+  const u8 before = m.Read8(B::FRIENDS_SEATS);
+  const bool css = ReadSceneName(m) == SCENE_CSS && ReadOnline(m, plugged);
+  u8 closed = 0;
+  u8 cpu = 0;
+  for (int port = 0; port < 4; ++port)
+  {
+    if (!MayClose(port, plugged))
+      continue;
+    const u8 bit = static_cast<u8>(1 << port);
+    const bool was_closed = (before & bit) != 0;
+    const u32 area = css ? Area(m, port) : 0;
+    if (!area)
+    {
+      if (was_closed)
+        closed |= bit;
+      continue;
+    }
+    const u32 kind = m.Read32(area + AREA_KIND);
+    if (kind == AREA_KIND_CPU)
+      cpu |= bit;
+    else if (kind == AREA_KIND_NONE && (was_closed || ((before >> 4) & bit)))
+      closed |= bit;
+  }
+  const u8 after = static_cast<u8>(closed | (cpu << 4));
+  if (after == before)
+    return 0;
+  m.Write8(B::FRIENDS_SEATS, after);
+  return 1;
+}
+
 u8 PluggedInMemory(const GuestMemory& m)
 {
   if (m.Valid(B::FRIENDS_SEEN) && m.Read8(B::FRIENDS_TAG) == B::FRIENDS_TAG_VALUE)
@@ -125,7 +171,9 @@ int ClearRecord(GuestMemory& m, u8 plugged)
     if (!m.Valid(at))
       continue;
     const u8 state = m.Read8(at);
-    const u8 want = RecordStateFor(state, (plugged >> port) & 1);
+    const u8 want = state == STATE_CPU && MayClose(static_cast<int>(port), plugged) ?
+                        state :
+                        RecordStateFor(state, (plugged >> port) & 1);
     if (want != state)
     {
       m.Write8(at, want);
@@ -146,7 +194,7 @@ int ClearPanels(GuestMemory& m, u8 plugged)
     if (!area)
       continue;
     const u32 kind = m.Read32(area + AREA_KIND);
-    const u32 want = PanelKindFor(kind);
+    const u32 want = kind == AREA_KIND_CPU && MayClose(port, plugged) ? kind : PanelKindFor(kind);
     if (want != kind)
     {
       m.Write32(area + AREA_KIND, want);
@@ -213,6 +261,7 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
   const u8 plugged = PluggedInMemory(m);
   if (header.Locked() || !Online(header, CssTitle::ReadPick(m), std::popcount(plugged)))
     return masks;
+  const u8 closed = ClosedPorts(m);
   for (int port = 0; port < Rollback::InputGate::PORTS; ++port)
   {
     const Rules::CssHand hand = Rules::ReadCssHand(m, port);
@@ -223,8 +272,18 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
                               token.in_hand && !token.flying && hand.valid &&
                               hand.target == Rules::CSS_HAND_BUTTON &&
                               hand.button == Rules::CSS_BUTTON_PLAYER_TYPE && hand.panel == port;
+    const u32 kind = area ? m.Read32(area + AREA_KIND) : AREA_KIND_NONE;
+    const bool own_type_button = hand.valid && hand.target == Rules::CSS_HAND_BUTTON &&
+                                 hand.button == Rules::CSS_BUTTON_PLAYER_TYPE &&
+                                 hand.panel == port;
+    const bool port_closed = ((closed >> port) & 1) != 0;
+    const bool switch_type = MayClose(port, plugged) && own_type_button && token.valid &&
+                             !token.flying &&
+                             ((kind == AREA_KIND_HUMAN && !token.in_hand && !port_closed) ||
+                              (kind == AREA_KIND_CPU && !port_closed) ||
+                              (kind == AREA_KIND_NONE && port_closed));
     const bool list = Rules::ReadCssNameList(m, port);
-    if (return_token)
+    if (return_token || switch_type)
     {
       masks[port].a_centres_stick = true;
     }
@@ -238,7 +297,7 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
     {
       masks[port].buttons |= PAD_BUTTON_A;
     }
-    if (((plugged >> port) & 1) && area && token.valid &&
+    if (((plugged >> port) & 1) && !((closed >> port) & 1) && area && token.valid &&
         PressesJoin(hand, port, m.Read32(area + AREA_KIND), token.in_hand, token.flying))
     {
       masks[port].press |= PAD_BUTTON_A;
@@ -268,6 +327,14 @@ void SeatsFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
   if (!Supported())
     return;
   GuardMemory m(guard);
+  const u8 closed_before = ClosedPorts(m);
+  UpdateClosed(m, plugged);
+  const u8 closed_after = ClosedPorts(m);
+  if (closed_after != closed_before && !resimulating)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Online seats: frame {}: closed ports {:#x} (was {:#x})", frame,
+                   closed_after, closed_before);
+  }
   u8 hidden = 0;
   const int written = ApplySeats(m, plugged, &hidden);
   if (written > 0 && !resimulating)

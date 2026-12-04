@@ -50,7 +50,6 @@ bool PartAssembly::Add(u64 total, u64 offset, const u8* data, size_t size, u64 c
       return false;
     m_started = true;
     m_total = total;
-    m_data.reserve(static_cast<size_t>(total));
   }
   if (total != m_total || offset != m_data.size() || size > m_total - m_data.size())
   {

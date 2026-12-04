@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/HLE/HLE_Misc.h"
+#include "Core/HLE/HLE.h"
 #include "Core/Rollback/Diag.h"
 #include "Core/Rollback/Rollback.h"
 
@@ -87,6 +88,15 @@ void GeckoReturnTrampoline(const Core::CPUThreadGuard& guard)
 // normally. Snapshots are saved and loaded here.
 void OrcaFrameBoundary(const Core::CPUThreadGuard& guard)
 {
+  if (Rollback::Diag::FrameSplit())
+    Rollback::Diag::FrameMark(Rollback::Diag::FRAME_SPLIT_BOUNDARY);
   Rollback::OnFrameBoundary(guard);
+  if (Rollback::Diag::FrameSplit())
+    Rollback::Diag::FrameMark(Rollback::Diag::FRAME_SPLIT_BOUNDARY_DONE);
+}
+
+void OrcaFrameMark(const Core::CPUThreadGuard&)
+{
+  Rollback::Diag::FrameMark(HLE::CurrentHookAddress());
 }
 }  // namespace HLE_Misc

@@ -430,10 +430,13 @@ bool Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
   const Outputs out = Decide(in);
   if (!out.keep)
     return false;
+  const bool kept_tag = in.tag == B::FRIENDS_TAG_VALUE;
   const auto put8 = [&](u32 address, u8 value) {
     if (m.Read8(address) != value)
       m.Write8(address, value);
   };
+  if (!kept_tag)
+    put8(B::FRIENDS_SEATS, 0);
   put8(B::FRIENDS_SEEN, out.seen);
   put8(B::FRIENDS_PENDING, out.pending);
   if (m.Read32(B::FRIENDS_MENU_SINCE) != out.menu_since)

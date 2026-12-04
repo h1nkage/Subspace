@@ -175,24 +175,6 @@ void NetPlayPane::CreateLayout()
                         "the room host, which may add lag."));
   link_layout->addWidget(direct);
 
-  auto* runahead = new ConfigChoiceMap<int>({{QStringLiteral("0"), 0},
-                                             {QStringLiteral("1"), 1},
-                                             {QStringLiteral("2"), 2},
-                                             {QStringLiteral("3"), 3}},
-                                            Config::NETPLAY_SUBSPACE_RUNAHEAD);
-  runahead->SetDescription(
-      tr("Shows the game the desired number of frames ahead, so your own inputs appear sooner. It "
-         "never goes above your input delay (buffer), so runahead equal to your buffer removes "
-         "the delay you see.\nYour computer runs that many extra frames every frame, so turn it "
-         "down if your FPS drops. Opponents may jitter a little more on screen, because "
-         "their inputs are guessed further ahead.\nOnly your screen changes; other players are "
-         "unaffected."));
-  auto* runahead_row = new QHBoxLayout();
-  runahead_row->addWidget(new QLabel(tr("Runahead:")));
-  runahead_row->addWidget(runahead);
-  runahead_row->addWidget(new QLabel(tr("frames")));
-  runahead_row->addStretch();
-  link_layout->addLayout(runahead_row);
 
   auto* main_layout = new QVBoxLayout;
   main_layout->addWidget(netplay_box);

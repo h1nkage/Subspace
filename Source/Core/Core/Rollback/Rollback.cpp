@@ -30,6 +30,8 @@
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
 #include "Core/Orca/Activity.h"
+#include "Core/Orca/Games/Brawl/RankedSet.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/JitWarm.h"
 #include "Core/Orca/Perf.h"
 #include "Core/Orca/Profile.h"
@@ -37,6 +39,7 @@
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Status.h"
+#include "Core/Orca/UX/GamePatches.h"
 #include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/Controllers.h"
 #include "Core/Orca/UX/ControllerSource.h"
@@ -472,6 +475,8 @@ std::optional<GCPadStatus> RawInputOverride(int port)
     return session_port->Pad(port);
   if (auto pad = Harness::InputOverride(port))
     return pad;
+  if (auto pad = Orca::UX::ReplayPlayback::PadOverride(port))
+    return pad;
   if (Orca::SessionActive())
     return Orca::Net::DecodePad(Orca::Net::Pad{});
   return std::nullopt;
@@ -520,6 +525,52 @@ private:
 };
 }
 
+namespace
+{
+Orca::Net::Pad ReadLocalPad(int local_seat)
+{
+  const bool lead = local_seat == OnlineMatch::LocalSeat();
+  int ordinal = lead ? 0 : Orca::Online::LocalIndex(local_seat);
+  if (!lead && ordinal < 0 && !Orca::Online::InRoom())
+    ordinal = OnlineMatch::LocalOrdinal(local_seat);
+  if (ordinal < 0)
+    return Orca::Net::EncodePad(Orca::UX::NeutralPad());
+  static std::array<Orca::UX::OrbCombo, Orca::UX::MAX_LOCAL> co_combos{};
+  const auto filter = [&](GCPadStatus pad, bool first, bool live) {
+    return lead ? Orca::UX::FilterLocalPad(pad, first, live) :
+        Orca::UX::FilterCoSeatPad(pad, co_combos[std::min(ordinal, Orca::UX::MAX_LOCAL - 1)],
+                                first, live);
+  };
+  const RingPort* const ring = RingPort::Active();
+  const bool first_run = ring ? !ring->Resimulating() : !IsResimulating();
+  if (const auto scripted = Harness::InputOverride(local_seat))
+  {
+    if (!IsResimulating())
+      Orca::Activity::NoteLocalPad(
+          Orca::Activity::PAD_SCRIPT | static_cast<u32>(local_seat), *scripted);
+    return Orca::Net::EncodePad(filter(*scripted, first_run, true));
+  }
+  const bool live = ControlReference::GetInputGate();
+  if (const auto from_app = Orca::Events::LocalPad(ordinal, !IsResimulating()))
+    return Orca::Net::EncodePad(filter(
+        *from_app, first_run, live || InputCommon::VirtualPadOnly()));
+  if (!lead)
+    return Orca::Net::EncodePad(Orca::UX::NeutralPad());
+  if (const auto adapter = Orca::UX::OwnAdapterPad())
+  {
+    if (!IsResimulating())
+      Orca::Activity::NoteLocalPad(Orca::Activity::PAD_DOLPHIN, *adapter);
+    return Orca::Net::EncodePad(filter(*adapter, first_run, true));
+  }
+  g_controller_interface.SetCurrentInputChannel(ciface::InputChannel::SerialInterface);
+  g_controller_interface.UpdateInput();
+  const GCPadStatus pad = Pad::GetStatus(0);
+  if (!IsResimulating())
+    Orca::Activity::NoteLocalPad(Orca::Activity::PAD_DOLPHIN, pad);
+  return Orca::Net::EncodePad(filter(pad, first_run, live));
+}
+}
+
 u64 HostFloatControlForTests()
 {
   return HostFloatControl();
@@ -533,6 +584,20 @@ double LastFrameHeldMs()
 int LastFrameHeldFrames()
 {
   return s_frame_held_frames;
+}
+
+void OnScreenRefresh()
+{
+  if (!Orca::Online::Enabled() || IsResimulating() ||
+      s_frame_start_wall == std::chrono::steady_clock::time_point{})
+  {
+    return;
+  }
+  HostFloatScope host_float(Core::System::GetInstance().GetPPCState());
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              s_frame_start_wall)
+                        .count();
+  OnlineMatch::OnScreenRefresh(ReadLocalPad, ms);
 }
 
 void OnFrameBoundary(const Core::CPUThreadGuard& guard)
@@ -566,47 +631,7 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
 
   if (Orca::Online::Enabled())
   {
-    const auto local_pad = [](int local_seat) {
-      const bool lead = local_seat == OnlineMatch::LocalSeat();
-      int ordinal = lead ? 0 : Orca::Online::LocalIndex(local_seat);
-      if (!lead && ordinal < 0 && !Orca::Online::InRoom())
-        ordinal = OnlineMatch::LocalOrdinal(local_seat);
-      if (ordinal < 0)
-        return Orca::Net::EncodePad(Orca::UX::NeutralPad());
-      static std::array<Orca::UX::OrbCombo, Orca::UX::MAX_LOCAL> co_combos{};
-      const auto filter = [&](GCPadStatus pad, bool first, bool live) {
-        return lead ? Orca::UX::FilterLocalPad(pad, first, live) :
-            Orca::UX::FilterCoSeatPad(pad, co_combos[std::min(ordinal, Orca::UX::MAX_LOCAL - 1)],
-                                    first, live);
-      };
-      const RingPort* const ring = RingPort::Active();
-      const bool first_run = ring ? !ring->Resimulating() : !IsResimulating();
-      if (const auto scripted = Harness::InputOverride(local_seat))
-      {
-        if (!IsResimulating())
-          Orca::Activity::NoteLocalPad(
-              Orca::Activity::PAD_SCRIPT | static_cast<u32>(local_seat), *scripted);
-        return Orca::Net::EncodePad(filter(*scripted, first_run, true));
-      }
-      const bool live = ControlReference::GetInputGate();
-      if (const auto from_app = Orca::Events::LocalPad(ordinal, !IsResimulating()))
-        return Orca::Net::EncodePad(filter(
-            *from_app, first_run, live || InputCommon::VirtualPadOnly()));
-      if (!lead)
-        return Orca::Net::EncodePad(Orca::UX::NeutralPad());
-      if (const auto adapter = Orca::UX::OwnAdapterPad())
-      {
-        if (!IsResimulating())
-          Orca::Activity::NoteLocalPad(Orca::Activity::PAD_DOLPHIN, *adapter);
-        return Orca::Net::EncodePad(filter(*adapter, first_run, true));
-      }
-      g_controller_interface.SetCurrentInputChannel(ciface::InputChannel::SerialInterface);
-      g_controller_interface.UpdateInput();
-      const GCPadStatus pad = Pad::GetStatus(0);
-      if (!IsResimulating())
-        Orca::Activity::NoteLocalPad(Orca::Activity::PAD_DOLPHIN, pad);
-      return Orca::Net::EncodePad(filter(pad, first_run, live));
-    };
+    const auto local_pad = [](int local_seat) { return ReadLocalPad(local_seat); };
     const auto local_pad_waiting = [](int local_seat) {
       if (!Orca::UX::OverlayKey::Pad().IsDown())
         return;
@@ -633,6 +658,14 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     if (const auto rewound_to =
             OnlineMatch::OnBoundary(guard.GetSystem(), local_pad, on_frame, local_pad_waiting))
       Harness::RewindTo(*rewound_to);
+  }
+  else if (Orca::UX::ReplayPlayback::Pending())
+  {
+    static int s_replay_frame = 0;
+    Orca::UX::ApplyGamePatches(guard);
+    Orca::UX::ReplayPlayback::Frame(guard, s_replay_frame++);
+    Orca::UX::RankedSet::HudFrame(guard, false);
+    Orca::UX::ApplyToggledGamePatches(guard);
   }
 
   Harness::OnFrameBoundary(guard);

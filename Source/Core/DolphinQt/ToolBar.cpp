@@ -4,12 +4,17 @@
 #include "DolphinQt/ToolBar.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <system_error>
 #include <vector>
 
 #include <QAction>
+#include <QDesktopServices>
 #include <QIcon>
+#include <QUrl>
 
 #include "Core/Core.h"
+#include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/System.h"
 #include "DolphinQt/Host.h"
 #include "DolphinQt/Resources.h"
@@ -45,11 +50,6 @@ ToolBar::ToolBar(QWidget* parent) : QToolBar(parent)
 
   connect(&Settings::Instance(), &Settings::WidgetLockChanged, this,
           [this](bool locked) { setMovable(!locked); });
-
-  connect(&Settings::Instance(), &Settings::GameListRefreshRequested, this,
-          [this] { m_refresh_action->setEnabled(false); });
-  connect(&Settings::Instance(), &Settings::GameListRefreshStarted, this,
-          [this] { m_refresh_action->setEnabled(true); });
 
   OnEmulationStateChanged(Core::GetState(Core::System::GetInstance()));
   OnDebugModeToggled(Settings::Instance().IsDebugModeEnabled());
@@ -112,9 +112,13 @@ void ToolBar::MakeActions()
   // i18n: Here, PC is an acronym for program counter, not personal computer.
   m_set_pc_action = addAction(tr("Set PC"), this, &ToolBar::SetPCPressed);
 
-  m_open_action = addAction(tr("Open"), this, &ToolBar::OpenPressed);
-  m_refresh_action = addAction(tr("Refresh"), [this] { emit RefreshPressed(); });
-  m_refresh_action->setEnabled(false);
+  m_open_action = addAction(tr("Games"), this, &ToolBar::OpenPressed);
+  m_replays_action = addAction(tr("Replays"), [] {
+    const std::string folder = Orca::UX::ReplayCapture::ReplayFolder();
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(folder)));
+  });
 
   addSeparator();
 
@@ -132,11 +136,14 @@ void ToolBar::MakeActions()
   m_netplay_action = addAction(tr("NetPlay"), this, &ToolBar::NetPlayPressed);
   m_match_action = addAction(tr("Matchmaking"), this, &ToolBar::FindMatchPressed);
   m_match_action->setVisible(false);
+  m_pause_play_action->setVisible(false);
+  m_stop_action->setVisible(false);
+  m_graphics_action->setVisible(false);
 
   // Ensure every button has about the same width
   std::vector<QWidget*> items;
   for (const auto& action :
-       {m_open_action, m_netplay_action, m_pause_play_action, m_stop_action, m_stop_action, m_fullscreen_action,
+       {m_open_action, m_replays_action, m_netplay_action, m_pause_play_action, m_stop_action, m_stop_action, m_fullscreen_action,
         m_screenshot_action, m_config_action, m_graphics_action, m_controllers_action,
         m_step_action, m_step_over_action, m_step_out_action, m_skip_action, m_show_pc_action,
         m_set_pc_action})
@@ -181,7 +188,7 @@ void ToolBar::UpdateIcons()
   m_set_pc_action->setIcon(Resources::GetThemeIcon("debugger_set_pc"));
 
   m_open_action->setIcon(Resources::GetThemeIcon("open"));
-  m_refresh_action->setIcon(Resources::GetThemeIcon("refresh"));
+  m_replays_action->setIcon(Resources::GetThemeIcon("assembler_openasm"));
   m_netplay_action->setIcon(Resources::GetThemeIcon("netplay"));
   m_match_action->setIcon(Resources::GetThemeIcon("match"));
 

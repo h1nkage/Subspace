@@ -21,15 +21,17 @@
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 namespace HLE
 {
 // Map addresses to the HLE hook index
 static std::map<u32, u32> s_hooked_addresses;
+static u32 s_current_hook_address = 0;
 
 // clang-format off
-constexpr std::array<Hook, 24> os_patches{{
+constexpr std::array<Hook, 25> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -64,6 +66,7 @@ constexpr std::array<Hook, 24> os_patches{{
     {"AppLoaderReport",              HLE_OS::HLE_GeneralDebugPrint,         HookType::Start,   HookFlag::Fixed}, // apploader needs OSReport-like function
 
     {"OrcaFrameBoundary",            HLE_Misc::OrcaFrameBoundary,           HookType::Start,   HookFlag::Fixed},
+    {"OrcaFrameMark",                HLE_Misc::OrcaFrameMark,               HookType::Start,   HookFlag::Fixed},
 }};
 // clang-format on
 
@@ -121,6 +124,13 @@ void PatchFixedFunctions(Core::System& system)
       Patch(system, hook, "OrcaFrameBoundary");
       NOTICE_LOG_FMT(ROLLBACK, "{}: frame boundary hook at {:08x}{}", profile->game_id, hook,
                      word == profile->frame_hook_word ? "" : " (live once the game is loaded)");
+      if (Rollback::Diag::FrameSplit() && hook == Rollback::Diag::FRAME_SPLIT_BOUNDARY)
+      {
+        for (const u32 mark : Rollback::Diag::FrameSplitMarks())
+          Patch(system, mark, "OrcaFrameMark");
+        NOTICE_LOG_FMT(ROLLBACK, "{}: frame split marks at {} addresses", profile->game_id,
+                       Rollback::Diag::FrameSplitMarks().size());
+      }
     }
     else
     {
@@ -189,6 +199,7 @@ void Execute(const Core::CPUThreadGuard& guard, u32 current_pc, u32 hook_index)
   hook_index &= 0xFFFFF;
   if (hook_index > 0 && hook_index < os_patches.size())
   {
+    s_current_hook_address = current_pc;
     os_patches[hook_index].function(guard);
   }
   else
@@ -202,6 +213,11 @@ void ExecuteFromJIT(u32 current_pc, u32 hook_index, Core::System& system)
   ASSERT(Core::IsCPUThread());
   Core::CPUThreadGuard guard(system);
   Execute(guard, current_pc, hook_index);
+}
+
+u32 CurrentHookAddress()
+{
+  return s_current_hook_address;
 }
 
 u32 GetHookByAddress(u32 address)

@@ -1028,6 +1028,12 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
   }
 }
 
+void Presenter::RepresentAny()
+{
+  if (g_vertex_manager->IsFlushed())
+    Present();
+}
+
 void Presenter::RepresentLast()
 {
   // Present() flushes any pending vertex batch, so only redraw when nothing is pending. Otherwise

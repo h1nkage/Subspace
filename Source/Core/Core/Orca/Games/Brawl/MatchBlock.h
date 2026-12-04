@@ -80,6 +80,7 @@ constexpr u32 FRIENDS_TAG = FRIENDS + 0;
 constexpr u8 FRIENDS_TAG_VALUE = 0xF5;
 constexpr u32 FRIENDS_SEEN = FRIENDS + 1;
 constexpr u32 FRIENDS_PENDING = FRIENDS + 2;
+constexpr u32 FRIENDS_SEATS = FRIENDS + 3;
 constexpr u32 FRIENDS_MENU_SINCE = FRIENDS + 4;
 constexpr u32 FRIENDS_END = FRIENDS + 8;
 
@@ -92,6 +93,7 @@ static_assert(SAVED_RSS + SAVED_RSS_SIZE <= STAGE_CURSORS &&
 static_assert(SAVED_RSS + SAVED_RSS_SIZE <= ROOM_TEAMS && ROOM_TEAMS + 8 <= STAGE_CURSORS);
 static_assert(RANKED_SET + 0x80 <= FRIENDS && FRIENDS_END <= FreeSpace::kMatchBlockLimit);
 static_assert(FRIENDS_MENU_SINCE % 4 == 0);
+static_assert(FRIENDS_PENDING < FRIENDS_SEATS && FRIENDS_SEATS < FRIENDS_MENU_SINCE);
 static_assert(SAVED_RSS + SAVED_RSS_SIZE <= QUEUE && QUEUE + QUEUE_SIZE <= SAVED_FLAGS);
 static_assert(SAVED_FLAGS < BASE + SIZE);
 static_assert(CHAR_ORDER + CHAR_ORDER_SIZE <= RANKED_SET);

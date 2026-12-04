@@ -85,6 +85,10 @@ constexpr const char* STROKE_FILE = "menu/main/MenuMain_en.pac";
 constexpr std::string_view STROKE_NAME = "MenMainFrontMlti01Icon";
 std::optional<SignalImage> s_read_stroke;
 GpuSignal s_gpu_stroke;
+constexpr const char* LOGO_FILE = "menu/common/now_loading_en.brres";
+constexpr std::string_view LOGO_NAME = "nowloading2";
+std::optional<SignalImage> s_read_logo;
+GpuSignal s_gpu_logo;
 struct NameTexture
 {
   std::string key;
@@ -319,6 +323,43 @@ std::optional<SignalImage> ReadStroke(const std::string& disc, std::string* erro
   return std::nullopt;
 }
 
+std::optional<SignalImage> ReadLogo(const std::string& disc, std::string* error)
+{
+  const std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(disc);
+  if (!volume)
+  {
+    *error = "can't open the disc";
+    return std::nullopt;
+  }
+  const DiscIO::Partition partition = volume->GetGamePartition();
+  const DiscIO::FileSystem* fs = volume->GetFileSystem(partition);
+  if (!fs || volume->GetGameID(partition) != GAME_ID)
+  {
+    *error = "not RSBE01";
+    return std::nullopt;
+  }
+  const std::unique_ptr<DiscIO::FileInfo> info = fs->FindFileInfo(LOGO_FILE);
+  if (!info || info->GetSize() < 0x20 || info->GetSize() > (1u << 20))
+  {
+    *error = fmt::format("{} not on the disc", LOGO_FILE);
+    return std::nullopt;
+  }
+  std::vector<u8> b(info->GetSize());
+  if (DiscIO::ReadFile(*volume, partition, info.get(), b.data(), b.size()) != b.size() ||
+      std::memcmp(b.data(), "bres", 4) != 0)
+  {
+    *error = fmt::format("{} unreadable", LOGO_FILE);
+    return std::nullopt;
+  }
+  const std::size_t top = std::size_t{Be16(b, 0x0C)} + 8;
+  const std::size_t textures = BrresFind(b, top, "Textures(NW4R)");
+  const std::size_t tex = textures ? BrresFind(b, textures, LOGO_NAME) : 0;
+  if (std::optional<SignalImage> image = tex ? DecodeTex(b, tex, 0) : std::nullopt)
+    return image;
+  *error = fmt::format("{}: {} not decoded", LOGO_FILE, LOGO_NAME);
+  return std::nullopt;
+}
+
 void ReadFonts(std::string path)
 {
   std::array<std::optional<GameFont::Atlas>, FACES> atlases;
@@ -345,11 +386,16 @@ void ReadFonts(std::string path)
   std::optional<SignalImage> stroke = ReadStroke(path, &stroke_error);
   if (!stroke_error.empty())
     WARN_LOG_FMT(ROLLBACK, "Orca kit: the name stroke: {}", stroke_error);
+  std::string logo_error;
+  std::optional<SignalImage> logo = ReadLogo(path, &logo_error);
+  if (!logo_error.empty())
+    WARN_LOG_FMT(ROLLBACK, "Orca kit: the loading logo: {}", logo_error);
   {
     std::lock_guard lk(s_lock);
     s_read_atlases = std::move(atlases);
     s_read_signals = std::move(signals);
     s_read_stroke = std::move(stroke);
+    s_read_logo = std::move(logo);
   }
   s_read = true;
 }
@@ -716,6 +762,28 @@ void BeginFrame()
       }
     }
   }
+  if (GpuSignal& g = s_gpu_logo; g.gfx != g_gfx.get())
+  {
+    (void)g.texture.release();
+    g.gfx = g_gfx.get();
+    g.tried = false;
+  }
+  if (GpuSignal& g = s_gpu_logo; !g.tried)
+  {
+    g.tried = true;
+    std::lock_guard lk(s_lock);
+    if (const std::optional<SignalImage>& read = s_read_logo)
+    {
+      const TextureConfig config(read->width, read->height, 1, 1, 1, AbstractTextureFormat::RGBA8,
+                                 0, AbstractTextureType::Texture_2DArray);
+      g.texture = g_gfx->CreateTexture(config, "Orca loading logo");
+      if (g.texture)
+      {
+        g.texture->Load(0, read->width, read->height, read->width, read->rgba.data(),
+                        read->rgba.size());
+      }
+    }
+  }
 }
 
 void ReleaseGpu()
@@ -735,6 +803,9 @@ void ReleaseGpu()
   s_gpu_stroke.texture.reset();
   s_gpu_stroke.gfx = nullptr;
   s_gpu_stroke.tried = false;
+  s_gpu_logo.texture.reset();
+  s_gpu_logo.gfx = nullptr;
+  s_gpu_logo.tried = false;
   s_name_textures.clear();
   s_faces_ready = 0;
 }
@@ -1786,6 +1857,30 @@ void NameStroke(ImDrawList* dl, ImVec2 min, ImVec2 max, ImU32 colour)
   dl->AddCallback(&LinearSampler, nullptr);
   dl->AddImage(*g.texture, min, max, ImVec2(0, 0), ImVec2(1, 1), colour);
   dl->AddCallback(&PointSampler, nullptr);
+}
+
+bool HasLoadingLogo()
+{
+  const GpuSignal& g = s_gpu_logo;
+  return g.texture && g_gfx && g.gfx == g_gfx.get();
+}
+
+bool LoadingLogo(ImDrawList* dl, ImVec2 centre, float size, double seconds, ImU32 colour)
+{
+  if (!HasLoadingLogo() || !(size > 0))
+    return false;
+  constexpr double TURN_SECONDS = 300.0 / 60.0;
+  const double turns = seconds / TURN_SECONDS;
+  const float angle = static_cast<float>(-(turns - std::floor(turns)) * 6.283185307179586);
+  const float c = std::cos(angle) * size / 2, s = std::sin(angle) * size / 2;
+  const auto at = [&](float x, float y) {
+    return ImVec2(centre.x + x * c - y * s, centre.y + x * s + y * c);
+  };
+  dl->AddCallback(&LinearSampler, nullptr);
+  dl->AddImageQuad(*s_gpu_logo.texture, at(-1, -1), at(1, -1), at(1, 1), at(-1, 1), ImVec2(0, 0),
+                   ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1), colour);
+  dl->AddCallback(&PointSampler, nullptr);
+  return true;
 }
 
 ImU32 Accent()

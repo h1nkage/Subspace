@@ -26,22 +26,7 @@ bool IsPathChar(char c)
 
 std::string WindowTitle()
 {
-  std::string title(PRODUCT_NAME);
-  const Profile* profile = ActiveProfile();
-  if (profile && !profile->title.empty())
-    title += " — " + profile->title;
-  else if (const std::string& game = SConfig::GetInstance().GetTitleDescription(); !game.empty())
-    title += " — " + game;
-  if (std::string status = Online::StatusLine(); !status.empty())
-  {
-    if (status.starts_with("Room "))
-    {
-      if (const auto colon = status.find(": "); colon != std::string::npos)
-        status.erase(0, colon + 2);
-    }
-    title += " — " + status;
-  }
-  return title;
+  return std::string(PRODUCT_NAME);
 }
 
 std::string BrandWords(std::string_view text)

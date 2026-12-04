@@ -50,6 +50,7 @@ public:
   virtual void SetResimulating(bool resimulating) = 0;
   virtual std::optional<u64> SnapshotChecksum(int frame) = 0;
   virtual void ResetPacing() = 0;
+  virtual void SetSpeedScale(double) {}
   virtual double SaveMs() const { return 0; }
   virtual double NowMs() const;
 };
@@ -125,6 +126,8 @@ struct Config
   std::optional<int> fixed_delay;
   int frame_rate = 60;
   bool time_sync = true;
+  bool smooth_time_sync = false;
+  bool late_local_sample = false;
   int max_rollback = 7;
   int checksum_every = 60;
   int max_pads_per_packet = 16;
@@ -177,6 +180,9 @@ struct Stats
   int rtt_median = -1;
   int peer_rtt_median = -1;
   int late_seats = 0;
+  int late_samples = 0;
+  int boundary_samples = 0;
+  double late_sample_ms = 0;
 };
 
 class Session
@@ -237,10 +243,13 @@ public:
   bool InputStalled() const { return m_stalling && m_stall_ended_ms < 0; }
   std::vector<int> MissingInputSeats() const;
   int Delay() const { return m_delay; }
+  double SpeedScale() const { return m_speed_scale; }
+  bool NeedsBoundarySample() const;
+  bool LateSampleDue() const;
+  bool SampleLate(const Pads& pads, double ms_after_boundary);
   int ConfirmedFrame() const;
   int FinalFrame() const { return std::min({m_frame, ConfirmedFrame() + 1, m_dirty}); }
   const std::map<int, u64>& LocalChecksums() const { return m_local_checksums; }
-  Pads PredictedPads(int frame) const { return PadsFor(frame, true); }
 
 private:
   void AdmitSeat(int seat, int live_from, int history_from);
@@ -263,7 +272,10 @@ private:
   Step Fail(std::string error);
   Step FailPeer(std::string error);
   bool SaveOnce(int frame);
-  void SampleLocal(const Pad& local_pad, const Pads* co_pads);
+  bool SampleLocal(const Pad& local_pad, const Pads* co_pads, int target);
+  int LateTarget() const { return m_frame - 1 + m_delay; }
+  bool LocalSampled(int target) const;
+  bool LocalPlanned(int target) const;
   void AdaptDelay();
   void RaiseToLink();
   void NoteDelay(int from, std::string why);
@@ -272,6 +284,7 @@ private:
   int RoundTripFrames(int seat) const;
   double FramesFromMs(double ms) const;
   void TrackAdvantage();
+  void SteerSpeed(std::optional<double> ahead);
   int KnownThrough(int seat) const;
   int DepartedThrough(int seat) const;
   const Pad* DepartedPad(int seat, int frame) const;
@@ -376,6 +389,7 @@ private:
   int m_balance_samples = 0;
   int m_sync_start = 0;
   bool m_wait_pending = false;
+  double m_speed_scale = 1.0;
   bool m_waiting = false;
 
   int m_send_sequence = 0;

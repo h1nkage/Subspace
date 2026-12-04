@@ -29,6 +29,7 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/System.h"
 
 #include "DolphinQt/Host.h"
@@ -36,6 +37,7 @@
 #include "DolphinQt/QtUtils/AnalyticsPrompt.h"
 #include "DolphinQt/QtUtils/ModalMessageBox.h"
 #include "DolphinQt/QtUtils/RunOnObject.h"
+#include "DolphinQt/ReplayLaunch.h"
 #ifdef _WIN32
 #include "DolphinQt/QtUtils/SetWindowDecorations.h"
 #endif
@@ -194,6 +196,7 @@ int main(int argc, char* argv[])
   UICommon::SetUserDirectory(static_cast<const char*>(options.get("user")));
   UICommon::CreateDirectories();
   UICommon::Init();
+  ReplayLaunch::LinkReplayFiles();
   Resources::Init();
   Settings::Instance().SetBatchModeEnabled(options.is_set("batch"));
 
@@ -216,6 +219,8 @@ int main(int argc, char* argv[])
 
   std::unique_ptr<BootParameters> boot;
   bool game_specified = false;
+  bool replay_handled = false;
+  bool replay_started = false;
   if (options.is_set("exec"))
   {
     const std::list<std::string> paths_list = options.all("exec");
@@ -239,6 +244,35 @@ int main(int argc, char* argv[])
     }
     game_specified = true;
   }
+  else if (!args.empty() && ReplayLaunch::IsReplayPath(args.front()))
+  {
+    replay_handled = true;
+    std::string error;
+    const std::optional<std::string> disc = ReplayLaunch::FindBrawlDisc();
+    if (!Orca::UX::ReplayPlayback::ReadReplay(args.front(), &error))
+    {
+      ModalMessageBox::critical(nullptr, QObject::tr("Error"),
+                                QObject::tr("This replay can't be played: %1")
+                                    .arg(QString::fromStdString(error)));
+    }
+    else if (!disc)
+    {
+      ModalMessageBox::critical(
+          nullptr, QObject::tr("Error"),
+          QObject::tr("Brawl (RSBE01) wasn't found in the Games folder, so the replay can't be "
+                      "played."));
+    }
+    else if (!ReplayLaunch::StartEngine(args.front(), *disc, &error))
+    {
+      ModalMessageBox::critical(nullptr, QObject::tr("Error"),
+                                QObject::tr("The replay couldn't start: %1")
+                                    .arg(QString::fromStdString(error)));
+    }
+    else
+    {
+      replay_started = true;
+    }
+  }
   else if (!args.empty())
   {
     boot = BootParameters::GenerateFromFile(
@@ -248,7 +282,11 @@ int main(int argc, char* argv[])
 
   int retval;
 
-  if (save_state_path && !game_specified)
+  if (replay_handled)
+  {
+    retval = replay_started ? 0 : 1;
+  }
+  else if (save_state_path && !game_specified)
   {
     ModalMessageBox::critical(
         nullptr, QObject::tr("Error"),

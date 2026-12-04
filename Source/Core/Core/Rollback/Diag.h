@@ -21,6 +21,12 @@ namespace Rollback::Diag
 bool KeepThrottle();
 bool SnapTime();
 
+constexpr u32 FRAME_SPLIT_BOUNDARY = 0x80017504;
+constexpr u32 FRAME_SPLIT_BOUNDARY_DONE = 0;
+bool FrameSplit();
+const std::vector<u32>& FrameSplitMarks();
+void FrameMark(u32 address);
+
 void OnFirstPassBoundary(Core::System& system, int frame);
 void LogSummary();
 

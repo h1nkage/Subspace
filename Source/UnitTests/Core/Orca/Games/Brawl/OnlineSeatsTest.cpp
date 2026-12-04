@@ -533,7 +533,8 @@ TEST(OrcaOnlineSeats, InAMultiFriendRoomAHeldTokenCanReturnToItsOwnPanel)
   EXPECT_NE(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
   SetKind(m, 1, AREA_KIND_HUMAN);
   SetToken(m, 1, false);
-  EXPECT_NE(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
+  EXPECT_EQ(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
+  EXPECT_TRUE(GateMasks(m)[1].a_centres_stick);
   SetToken(m, 1, true, true);
   EXPECT_NE(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
   SetToken(m, 1, true);
@@ -635,6 +636,82 @@ TEST(OrcaOnlineSeats, APanelACpuLeftIsJoinedWithTheGamesOwnA)
   SetToken(room, 1, false);
   SetHand(room, 1, Rules::CSS_HAND_BUTTON, -19.8f, Rules::CSS_BUTTON_PLAYER_TYPE, 1);
   EXPECT_TRUE(GateMasks(room)[1].Empty());
+}
+
+TEST(OrcaOnlineSeats, InARotationRoomAPlayerTurnsCpuThenClosesTheirPort)
+{
+  FakeMemory m = Game("scSelctCharacter", 25);
+  m.bytes[MB::FRIENDS_TAG] = MB::FRIENDS_TAG_VALUE;
+  m.bytes[MB::FRIENDS_SEEN] = 0x7;
+  m.bytes[MB::FRIENDS_SEATS] = 0;
+  EXPECT_TRUE(MayClose(0, 0x7));
+  EXPECT_TRUE(MayClose(1, 0x7));
+  EXPECT_FALSE(MayClose(3, 0x7));
+  EXPECT_FALSE(MayClose(1, 0x3));
+
+  SetKind(m, 0, AREA_KIND_CPU);
+  SetKind(m, 1, AREA_KIND_CPU);
+  SetKind(m, 3, AREA_KIND_CPU);
+  EXPECT_EQ(ClearPanels(m, 0x7), 4);
+  EXPECT_EQ(Kind(m, 0), AREA_KIND_CPU);
+  EXPECT_EQ(Kind(m, 1), AREA_KIND_CPU);
+  EXPECT_EQ(Kind(m, 3), AREA_KIND_NONE);
+
+  SetToken(m, 1, false);
+  SetHand(m, 1, Rules::CSS_HAND_BUTTON, -19.8f, Rules::CSS_BUTTON_PLAYER_TYPE, 1);
+  EXPECT_EQ(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
+  EXPECT_TRUE(GateMasks(m)[1].a_centres_stick);
+
+  EXPECT_EQ(UpdateClosed(m, 0x7), 1);
+  EXPECT_EQ(ClosedPorts(m), 0);
+  SetKind(m, 0, AREA_KIND_HUMAN);
+  SetKind(m, 1, AREA_KIND_NONE);
+  EXPECT_EQ(UpdateClosed(m, 0x7), 1);
+  EXPECT_EQ(ClosedPorts(m), 0x2);
+  EXPECT_EQ(UpdateClosed(m, 0x7), 0);
+  EXPECT_EQ(ClosedPorts(m), 0x2);
+
+  const Rollback::InputGate::Masks masks = GateMasks(m);
+  EXPECT_EQ(masks[1].press, 0);
+  EXPECT_EQ(masks[1].buttons & PAD_BUTTON_A, 0);
+  EXPECT_TRUE(masks[1].a_centres_stick);
+
+  FakeMemory fight = Game("scMelee", 25);
+  fight.bytes[MB::FRIENDS_TAG] = MB::FRIENDS_TAG_VALUE;
+  fight.bytes[MB::FRIENDS_SEATS] = 0x2;
+  EXPECT_EQ(UpdateClosed(fight, 0x7), 0);
+  EXPECT_EQ(ClosedPorts(fight), 0x2);
+
+  SetKind(m, 1, AREA_KIND_HUMAN);
+  UpdateClosed(m, 0x7);
+  EXPECT_EQ(ClosedPorts(m), 0);
+
+  SetKind(m, 1, AREA_KIND_NONE);
+  m.bytes[MB::FRIENDS_SEATS] = 0x2;
+  UpdateClosed(m, 0x5);
+  EXPECT_EQ(ClosedPorts(m), 0);
+
+  FakeMemory two = Game("scSelctCharacter", 25);
+  two.bytes[MB::FRIENDS_TAG] = MB::FRIENDS_TAG_VALUE;
+  two.bytes[MB::FRIENDS_SEEN] = 0x3;
+  two.bytes[MB::FRIENDS_SEATS] = 0;
+  SetKind(two, 1, AREA_KIND_CPU);
+  EXPECT_EQ(ClearPanels(two, 0x3), 4);
+  EXPECT_EQ(Kind(two, 1), AREA_KIND_NONE);
+}
+
+TEST(OrcaOnlineSeats, ARotationRoomsCpuStaysInTheRecord)
+{
+  FakeMemory m = Game("scMemoryChange", 25);
+  SetRecordState(m, 0, 0x1E, STATE_HUMAN);
+  SetRecordState(m, 1, 0x06, STATE_CPU);
+  SetRecordState(m, 2, 0x10, STATE_HUMAN);
+  SetRecordState(m, 3, 0x10, STATE_CPU);
+  ClearRecord(m, 0x7);
+  EXPECT_EQ(RecordState(m, 1), STATE_CPU);
+  EXPECT_EQ(RecordState(m, 3), STATE_NOBODY);
+  ClearRecord(m, 0x3);
+  EXPECT_EQ(RecordState(m, 1), STATE_NOBODY);
 }
 
 TEST(OrcaOnlineSeats, PluggedInMemoryReadsTheFriendsBytes)

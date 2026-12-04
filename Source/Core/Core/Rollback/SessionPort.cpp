@@ -32,6 +32,7 @@ RingPort::RingPort(Core::System& system, int max_rollback, bool unthrottled)
 {
   m_pads.fill(Orca::Net::DecodePad(Orca::Net::Pad{}));
   s_active = this;
+  m_system.GetCoreTiming().SetTimesyncScale(1.0f);
   if (m_unthrottled)
     Core::SetIsThrottlerTempDisabled(true);
 }
@@ -41,6 +42,7 @@ RingPort::~RingPort()
   if (s_active == this)
     s_active = nullptr;
   m_ring.Reset(m_system);
+  m_system.GetCoreTiming().SetTimesyncScale(1.0f);
   Rollback::SetResimulating(false);
   if (m_unthrottled)
     Core::SetIsThrottlerTempDisabled(false);
@@ -99,7 +101,7 @@ void RingPort::SetCatchingUp(bool catching_up)
   if (catching_up == m_catching_up)
     return;
   m_catching_up = catching_up;
-  Rollback::SetResimulating(m_catching_up || m_resimulating || m_hidden);
+  Rollback::SetResimulating(m_catching_up || m_resimulating);
   if (!catching_up)
   {
     m_reference_before_load.reset();
@@ -116,7 +118,7 @@ bool RingPort::LoadImage(MachineImage image, int frame)
 void RingPort::SetResimulating(bool resimulating)
 {
   m_resimulating = resimulating;
-  Rollback::SetResimulating(resimulating || m_catching_up || m_hidden);
+  Rollback::SetResimulating(resimulating || m_catching_up);
   if (!resimulating && m_reference_before_load)
   {
     m_system.GetCoreTiming().SetThrottleReference(*m_reference_before_load);
@@ -132,43 +134,14 @@ std::optional<u64> RingPort::SnapshotChecksum(int frame)
 void RingPort::ResetPacing()
 {
   m_reference_before_load.reset();
-  m_shown_end.reset();
   m_system.GetCoreTiming().ResetThrottleToNow();
 }
 
-void RingPort::SetAheadPads(const Orca::Net::Pads& pads)
+void RingPort::SetSpeedScale(double scale)
 {
-  for (std::size_t seat = 0; seat < pads.size(); ++seat)
-    m_pads[Orca::Online::SeatPort(static_cast<int>(seat))] = Orca::Net::DecodePad(pads[seat]);
-}
-
-void RingPort::SetHidden(bool hidden)
-{
-  m_hidden = hidden;
-  Rollback::SetResimulating(m_resimulating || m_catching_up || m_hidden);
-}
-
-bool RingPort::LoadAhead(int frame)
-{
-  if (!m_ring.Load(m_system, frame))
-    return false;
-  m_saved_since_run = frame;
-  return true;
-}
-
-void RingPort::NoteShownEnd()
-{
-  auto& timing = m_system.GetCoreTiming();
-  m_shown_end = timing.GetTargetHostTime(static_cast<s64>(timing.GetTicks()));
-}
-
-void RingPort::PaceShown()
-{
-  auto& timing = m_system.GetCoreTiming();
-  const TimePoint now = Clock::now();
-  timing.SetThrottleReference(
-      {static_cast<s64>(timing.GetTicks()), m_shown_end ? std::max(*m_shown_end, now - FRAME_PERIOD) : now});
-  m_shown_end.reset();
+  if (m_unthrottled || m_catching_up || m_resimulating)
+    scale = 1.0;
+  m_system.GetCoreTiming().SetTimesyncScale(static_cast<float>(scale));
 }
 
 Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, int completed_frame,
@@ -211,7 +184,8 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
       if (seat != lead && session.IsLocal(seat))
         local_pads[seat] = sample_local(seat);
   };
-  sample();
+  if (session.NeedsBoundarySample())
+    sample();
   bool waited = false;
   std::optional<std::chrono::steady_clock::time_point> wait_from;
   const auto end_wait = [&](std::chrono::steady_clock::time_point until) {
@@ -284,6 +258,8 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
       end_wait(call_start);
       if (waited)
         game.ResetPacing();
+      if (step.kind == Orca::Net::StepKind::Run && !session.Resimulating())
+        game.SetSpeedScale(session.SpeedScale());
       return finish(step);
     }
     const auto poll_time = std::chrono::steady_clock::now();

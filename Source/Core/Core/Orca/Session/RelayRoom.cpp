@@ -2759,7 +2759,7 @@ struct RelayRoom::Impl
         return;
       }
     }
-    SetStatus(fmt::format("Room {}: waiting for your friend", room));
+    SetStatus(fmt::format("Room {}: establishing connection", room));
     last_heard = Clock::now();
     if (bridged)
     {
@@ -4972,7 +4972,7 @@ struct RelayRoom::Impl
       room = code;
     }
     if (peers.empty())
-      SetStatus(fmt::format("Room {}: waiting for your friend", room));
+      SetStatus(fmt::format("Room {}: establishing connection", room));
     Publish();
   }
 

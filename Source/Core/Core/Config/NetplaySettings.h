@@ -36,13 +36,13 @@ extern const Info<int> NETPLAY_SUBSPACE_HUD_NAMES;
 extern const Info<bool> NETPLAY_SUBSPACE_CORNER_SPRITE;
 extern const Info<bool> NETPLAY_SUBSPACE_CORNER_FPS;
 extern const Info<bool> NETPLAY_SUBSPACE_FRAME_MS;
-extern const Info<int> NETPLAY_SUBSPACE_RUNAHEAD;
 extern const Info<std::string> NETPLAY_SUBSPACE_MATCH_SERVER;
 extern const Info<int> NETPLAY_SUBSPACE_MAX_PING;
 extern const Info<std::string> NETPLAY_SUBSPACE_RANKED_KEY;
 extern const Info<int> NETPLAY_SUBSPACE_MATCH_MODE;
 extern const Info<bool> NETPLAY_SUBSPACE_CORNER_PING;
 extern const Info<bool> NETPLAY_SUBSPACE_DIRECT_LINKS;
+extern const Info<int> NETPLAY_SUBSPACE_BUFFER;
 
 extern const Info<bool> NETPLAY_USE_INDEX;
 extern const Info<std::string> NETPLAY_INDEX_REGION;

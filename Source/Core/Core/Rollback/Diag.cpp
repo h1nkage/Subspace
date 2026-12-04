@@ -30,6 +30,7 @@
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/Rollback/Cow.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 namespace Rollback::Diag
@@ -49,6 +50,7 @@ const bool s_keep_throttle = EnvInt("ORCA_THROTTLE", 0) != 0;
 const bool s_snaptime = EnvInt("ORCA_SNAPTIME", 0) != 0;
 const bool s_ntcopy = EnvInt("ORCA_NTCOPY", 0) != 0;
 const int s_pagediff_from = EnvInt("ORCA_PAGEDIFF", -1);
+const bool s_framesplit = EnvInt("ORCA_FRAMESPLIT", 0) != 0;
 
 constexpr std::size_t PAGE = 4096;
 constexpr std::size_t BUCKET = 1024 * 1024;
@@ -92,6 +94,85 @@ struct SnapTimes
   Rollback::Cow::Counters cow_last;
   std::vector<float> ring_loads, ring_load_blocks;
 } s_snap;
+
+struct SplitMark
+{
+  u32 address;
+  const char* label;
+  bool block;
+};
+
+constexpr std::array<SplitMark, 22> SPLIT_MARKS{{
+    {0x80017350, "logic", false},
+    {0x800173AC, "logic end", false},
+    {0x800173C4, "801473A0", true},
+    {0x800173C8, "8001B580", true},
+    {0x800173CC, "8001B07C", true},
+    {0x800173D4, "80030808", true},
+    {0x800173E4, "8005A470", true},
+    {0x800173F4, "800737E4", true},
+    {0x800173FC, "80146950", true},
+    {0x80017410, "801B5AC8", true},
+    {0x80017414, "801F0248", true},
+    {0x80017418, "801F3194", true},
+    {0x8001741C, "80023AE4", true},
+    {0x80017424, "8001A440", true},
+    {0x8001742C, "8001B0E0", true},
+    {0x80017434, "8001B244", true},
+    {0x8001743C, "800374DC", true},
+    {0x80017464, "8001789C", true},
+    {0x8001746C, "80033480", true},
+    {0x800174C8, "80076D00", true},
+    {0x800174EC, "80023C70", true},
+    {0x800174F4, "80036C5C", true},
+}};
+
+constexpr u64 SPLIT_LOG_FRAMES = 3600;
+
+struct FrameSplitTimes
+{
+  std::array<std::map<u32, double>, 2> ms;
+  std::array<u64, 2> frames{};
+  bool started = false;
+  u32 last = 0;
+  bool last_replayed = false;
+  Clock::time_point last_time{};
+  u64 logged_at = 0;
+} s_split;
+
+void LogFrameSplit()
+{
+  for (const int replayed : {1, 0})
+  {
+    const u64 frames = s_split.frames[replayed];
+    if (frames == 0)
+      continue;
+    const auto& ms = s_split.ms[replayed];
+    const auto at = [&](u32 address) {
+      const auto it = ms.find(address);
+      return it == ms.end() ? 0.0 : it->second / static_cast<double>(frames);
+    };
+    double logic = at(FRAME_SPLIT_BOUNDARY_DONE);
+    double block = 0;
+    std::string calls;
+    for (const SplitMark& mark : SPLIT_MARKS)
+    {
+      const double each = at(mark.address);
+      if (!mark.block)
+      {
+        logic += each;
+        continue;
+      }
+      block += each;
+      calls += fmt::format("{}{} {:.3f}", calls.empty() ? "" : ", ", mark.label, each);
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag frame split, {} {} frames, ms per frame: logic {:.3f}, post-logic block "
+                   "{:.3f}, boundary {:.3f}; post-logic calls: {}",
+                   frames, replayed ? "replayed" : "shown", logic, block,
+                   at(FRAME_SPLIT_BOUNDARY), calls);
+  }
+}
 
 struct PageDiff
 {
@@ -220,8 +301,50 @@ void OnFirstPassBoundary(Core::System& system, int frame)
   }
 }
 
+bool FrameSplit()
+{
+  return s_framesplit;
+}
+
+const std::vector<u32>& FrameSplitMarks()
+{
+  static const std::vector<u32> marks = [] {
+    std::vector<u32> v;
+    for (const SplitMark& mark : SPLIT_MARKS)
+      v.push_back(mark.address);
+    return v;
+  }();
+  return marks;
+}
+
+void FrameMark(u32 address)
+{
+  if (!s_framesplit)
+    return;
+  const Clock::time_point now = Clock::now();
+  if (s_split.started)
+    s_split.ms[s_split.last_replayed][s_split.last] += Ms(s_split.last_time, now);
+  const bool replayed = Rollback::IsResimulating();
+  if (address == FRAME_SPLIT_BOUNDARY_DONE)
+  {
+    ++s_split.frames[replayed];
+    const u64 total = s_split.frames[0] + s_split.frames[1];
+    if (total >= s_split.logged_at + SPLIT_LOG_FRAMES)
+    {
+      LogFrameSplit();
+      s_split.logged_at = total;
+    }
+  }
+  s_split.started = true;
+  s_split.last = address;
+  s_split.last_replayed = replayed;
+  s_split.last_time = Clock::now();
+}
+
 void LogSummary()
 {
+  if (s_framesplit)
+    LogFrameSplit();
   if (!s_frames.ms.empty())
   {
     const auto& v = s_frames.ms;

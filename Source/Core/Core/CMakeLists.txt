@@ -648,6 +648,8 @@ add_library(core
   Orca/Games/Brawl/OnlineRules.h
   Orca/Games/Brawl/OnlineSeats.cpp
   Orca/Games/Brawl/OnlineSeats.h
+  Orca/UX/LoadCover.cpp
+  Orca/UX/LoadCover.h
   Orca/UX/Overlay.cpp
   Orca/UX/Overlay.h
   Orca/UX/Probe.cpp
@@ -662,6 +664,10 @@ add_library(core
   Orca/UX/RankedSteps.h
   Orca/Games/Brawl/Relabel.cpp
   Orca/Games/Brawl/Relabel.h
+  Orca/Games/Brawl/ReplayCapture.cpp
+  Orca/Games/Brawl/ReplayCapture.h
+  Orca/Games/Brawl/ReplayPlayback.cpp
+  Orca/Games/Brawl/ReplayPlayback.h
   Orca/Games/Brawl/Results.cpp
   Orca/Games/Brawl/Results.h
   Orca/Games/Brawl/Rulesets.cpp

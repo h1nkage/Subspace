@@ -60,6 +60,9 @@ bool HandMayPressA(const Rules::CssHand& hand);
 bool PressesJoin(const Rules::CssHand& hand, int port, u32 kind, bool token_in_hand,
                  bool token_flying);
 
+bool MayClose(int port, u8 plugged);
+u8 ClosedPorts(const GuestMemory& memory);
+int UpdateClosed(GuestMemory& memory, u8 plugged);
 u8 PluggedInMemory(const GuestMemory& memory);
 bool ReadOnline(const GuestMemory& memory, u8 plugged);
 int ClearRecord(GuestMemory& memory, u8 plugged);

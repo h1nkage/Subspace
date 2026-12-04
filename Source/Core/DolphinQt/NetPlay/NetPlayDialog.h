@@ -103,6 +103,8 @@ public:
 
   void LaunchOrca(const NetPlay::OrcaLaunch& launch) override;
   void OrcaDelay(u32 frames, s32 at) override;
+  int OwnBuffer() const;
+  void SendOrcaBuffer();
   void SendOrcaVolume(bool force);
   void SendOrcaMusic(bool force);
   void SendOrcaVoices(bool force);
@@ -158,6 +160,8 @@ private:
   QPushButton* m_start_button;
   QLabel* m_buffer_label;
   QSpinBox* m_buffer_size_box;
+  QLabel* m_own_buffer_label;
+  QSpinBox* m_own_buffer_box;
 
   QActionGroup* m_savedata_style_group;
   QAction* m_savedata_none_action;
@@ -196,6 +200,7 @@ private:
 
   StartGameCallback m_start_game_callback;
   QProcess* m_orca_process = nullptr;
+  int m_orca_delay_sent = -1;
   int m_orca_volume_sent = -1;
   int m_orca_music_sent = -1;
   int m_orca_voices_sent = -1;
@@ -205,7 +210,6 @@ private:
   int m_orca_corner_fps_sent = -1;
   int m_orca_corner_ping_sent = -1;
   int m_orca_frame_ms_sent = -1;
-  int m_orca_runahead_sent = -1;
   // The engine's output: copied to Logs/orca-engine.log, and scanned for its error line so the
   // lobby can say why a game closed.
   std::unique_ptr<QFile> m_orca_log;

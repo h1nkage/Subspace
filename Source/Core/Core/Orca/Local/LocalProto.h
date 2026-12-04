@@ -58,6 +58,7 @@ constexpr u64 KF_PART_BYTES = 1 << 20;
 constexpr u64 MAX_KF_BYTES = 128ull << 20;
 // Everything the host keeps for one room at once.
 constexpr u64 MAX_KF_STORE_BYTES = 256ull << 20;
+constexpr size_t MAX_PARTIAL_TRANSFERS = 4;
 // A room message's cap. The largest an engine sends is a keyframe offer with an inline replay
 // (Session/RelayRoom.h INLINE_KEYFRAME_MAX_TEXT), well under this.
 constexpr size_t MAX_TEXT_BYTES = 1 << 20;

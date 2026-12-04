@@ -47,6 +47,7 @@ public:
 
   void Present(PresentInfo* present_info = nullptr, bool window_requested = true);
   void RepresentLast();
+  void RepresentAny();
   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
 
   bool Initialize();

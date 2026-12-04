@@ -18,12 +18,20 @@
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/UX/GamePatches.h"
 #include "Core/Orca/UX/Kit.h"
+#include "Core/Orca/UX/LoadCover.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/Profile.h"
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Orca/UX/Rumble.h"
 #include "Core/Rollback/InputGate.h"
 
 namespace Orca::UX
 {
+namespace
+{
+constexpr int QUEUED_COVER_LIMIT_FRAMES = 60 * 120;
+}
+
 void SetGameDisc(std::string path)
 {
   Kit::SetGameDisc(std::move(path));
@@ -35,6 +43,24 @@ void Init()
   Orca::Events::SetLocalPadSource([](int ordinal, bool for_frame) { return LocalPad(ordinal, for_frame); });
   Orca::Events::SetInputAgeSource([] { return GetInputAge(); });
   InitOverlay();
+  if (const std::string replay = Orca::GetEnv("ORCA_REPLAY_PLAY"); !replay.empty())
+  {
+    std::string error;
+    if (!ReplayPlayback::SetPending(replay, &error))
+      ERROR_LOG_FMT(ROLLBACK, "Replay playback: {} can't be played: {}", replay, error);
+  }
+  else if (Orca::GetEnv("ORCA_FRIENDS_HOST") == "1")
+  {
+    LoadCover::Begin("Host session opened.", 0,
+                     std::string(LoadCover::SPINNER) + "Waiting on response...!");
+  }
+  else if (Orca::GetEnv("ORCA_QUEUED_MATCH") == "1")
+  {
+    LoadCover::Begin("Queued match found.", QUEUED_COVER_LIMIT_FRAMES,
+                     std::string(LoadCover::SPINNER) +
+                         (Orca::GetEnv("ORCA_JOIN") == "1" ? "Loading...!" :
+                                                             "Waiting on response...!"));
+  }
   Rollback::InputGate::SetSource([](const Core::CPUThreadGuard& guard) {
     Orca::Mod::RefreshGuards(guard);
     Orca::Engine::Module* module = Orca::Engine::ActiveModule();

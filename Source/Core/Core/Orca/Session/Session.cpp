@@ -33,6 +33,11 @@ constexpr int HITCH_FRAMES = 30;
 constexpr int MAX_RTT_MS = 10000;
 constexpr int TIME_SYNC_FRAMES = 30;
 constexpr double TIME_SYNC_LEAD = 1.0;
+constexpr double SPEED_DEAD_ZONE = 0.20;
+constexpr double SPEED_PER_FRAME = 0.015;
+constexpr double MIN_SPEED = 0.97;
+constexpr double MAX_SPEED = 1.03;
+constexpr double SPEED_LERP = 0.35;
 constexpr int LATE_WINDOW_FRAMES = 60;
 constexpr double LATE_SLACK = 2.0;
 constexpr int LATE_WINDOWS = 3;
@@ -1103,7 +1108,10 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
       ++m_stats.waits;
       return {StepKind::Wait, m_frame};
     }
-    SampleLocal(local_pad, co_pads);
+    if (!m_config.late_local_sample)
+      SampleLocal(local_pad, co_pads, m_frame + m_delay);
+    else if (SampleLocal(local_pad, co_pads, LateTarget()))
+      ++m_stats.boundary_samples;
   }
 
   ReceivePackets();
@@ -1276,9 +1284,64 @@ void Session::ChooseSnapshotEvery()
   m_stats.snapshot_every = m_snapshot_every;
 }
 
-void Session::SampleLocal(const Pad& local_pad, const Pads* co_pads)
+bool Session::LocalSampled(int target) const
 {
-  const int target = m_frame + m_delay;
+  for (int seat = 0; seat < m_config.seats; ++seat)
+  {
+    if (!IsLocal(seat))
+      continue;
+    const SeatPlan& plan = m_plan[seat];
+    if (plan.plug_from == NEVER || target < plan.plug_from || target >= plan.unplug_from)
+      continue;
+    const auto& inputs = seat == m_config.local_seat ? m_local : m_co_local[seat];
+    if (inputs.empty() || inputs.rbegin()->first < target)
+      return false;
+  }
+  return true;
+}
+
+bool Session::LocalPlanned(int target) const
+{
+  for (int seat = 0; seat < m_config.seats; ++seat)
+  {
+    const SeatPlan& plan = m_plan[seat];
+    if (IsLocal(seat) && plan.plug_from != NEVER && target >= plan.plug_from &&
+        target < plan.unplug_from)
+      return true;
+  }
+  return false;
+}
+
+bool Session::NeedsBoundarySample() const
+{
+  if (!m_config.late_local_sample)
+    return true;
+  if (m_resim_until >= 0)
+    return false;
+  return !LocalPlanned(LateTarget()) || !LocalSampled(LateTarget());
+}
+
+bool Session::LateSampleDue() const
+{
+  return m_config.late_local_sample && m_error.empty() && m_resim_until < 0 && !CatchingUp() &&
+         !LocalSampled(LateTarget());
+}
+
+bool Session::SampleLate(const Pads& pads, double ms_after_boundary)
+{
+  if (!LateSampleDue())
+    return false;
+  if (!SampleLocal(pads[m_config.local_seat], &pads, LateTarget()))
+    return false;
+  ++m_stats.late_samples;
+  m_stats.late_sample_ms += ms_after_boundary;
+  SendPacket();
+  return true;
+}
+
+bool Session::SampleLocal(const Pad& local_pad, const Pads* co_pads, int target)
+{
+  bool sampled = false;
   for (int seat = 0; seat < m_config.seats; ++seat)
   {
     if (!IsLocal(seat))
@@ -1295,6 +1358,7 @@ void Session::SampleLocal(const Pad& local_pad, const Pads* co_pads)
       inputs[frame] = held;
     inputs[target] = seat == m_config.local_seat ? local_pad :
                         (co_pads ? (*co_pads)[seat] : Pad{});
+    sampled = true;
     if (seat == m_config.local_seat &&
         (m_delay_marks.empty() || m_delay_marks.back().second != m_delay))
     {
@@ -1303,6 +1367,7 @@ void Session::SampleLocal(const Pad& local_pad, const Pads* co_pads)
         m_delay_marks.pop_front();
     }
   }
+  return sampled;
 }
 
 int Session::DelayOfInput(int frame) const
@@ -1582,10 +1647,21 @@ void Session::AdaptDelay()
   m_stats.delay = m_delay;
 }
 
+void Session::SteerSpeed(std::optional<double> ahead)
+{
+  double target = 1.0;
+  if (ahead && std::abs(*ahead) >= SPEED_DEAD_ZONE)
+    target = std::clamp(1.0 - *ahead * SPEED_PER_FRAME, MIN_SPEED, MAX_SPEED);
+  m_speed_scale += (target - m_speed_scale) * SPEED_LERP;
+}
+
 void Session::TrackAdvantage()
 {
   if (!m_config.time_sync || CatchingUp())
+  {
+    m_speed_scale = 1.0;
     return;
+  }
   std::optional<double> balance;
   for (int s = 0; s < m_config.seats; ++s)
   {
@@ -1599,6 +1675,8 @@ void Session::TrackAdvantage()
       balance = std::max(balance.value_or(b), b);
     }
   }
+  if (m_config.smooth_time_sync)
+    SteerSpeed(balance);
   if (balance)
   {
     m_balance_sum += *balance;
@@ -1611,7 +1689,7 @@ void Session::TrackAdvantage()
   {
     const double average = m_balance_sum / m_balance_samples;
     m_stats.frame_advantage = average;
-    m_wait_pending = average > TIME_SYNC_LEAD;
+    m_wait_pending = !m_config.smooth_time_sync && average > TIME_SYNC_LEAD;
   }
   m_balance_sum = 0;
   m_balance_samples = 0;

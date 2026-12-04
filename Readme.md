@@ -28,6 +28,12 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - Default rules set to 3 stock, 8 min, Team Attack on
 - Moves stale in Training Mode [offline only]
 
+### Replays
+- All games are automatically recorded and saved as .sse files and use an organized file system so you can easily find any game provided you have some idea of the month/day/year you played it, or even just who you played with
+- Easy to use: Simply double-click the .sse file to watch a replay--Subspace links itself to .sse files automatically
+- Replays are stored using the same method the Wii does, so they're extremely light on memory--meaning you won't run out of space for millions of years
+- Replays preserve your NetPlay Display Name
+
 ### QoL 
 - Custom controls on CSS [NetPlay only]
 - Tags save between NetPlay sessions/each player gets his own tag list [NetPlay only]
@@ -36,12 +42,14 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - Faster load times
 - Disable Music option in Audio Settings
 - Use JP Voices option in Audio Settings (requires jp-voices.brsar--not included)
+- NetPlay/Replay boot screens indicate load progress (formerly you just had to wait on a black screen when joining rooms)
 
 ### Connections
-- Buffer option 1-12 (highest needed is 6 for 200ms ping in 1v1)
-- Runahead to help minimize higher buffers (requires a decent CPU to handle it)
+- Two buffer values: "My Buffer" and "Minimum Buffer." 
+-   "My Buffer" is the buffer value set for your own inputs. "Minimum Buffer" sets the floor for the lowest buffer allowed for all players in the lobby. (Prevents over-punishing faraway players)
 - Connection indicator in top left uses Brawl's classic icon; also displays the numerical value of your ping with the slowest player in the room (e.g. in a 1v1 it's with your opp, in a 2v2 it could be with any of the other 3 players)
 - Connection indicators for every other player in the room so you can see how it is from their end(s)
+- "Connect directly with other players" option in Settings allows for smoother connections (Right now there is no reason to turn it off--when Matchmaking goes live, turning off this option will force your inputs through the server rather than sending them directly to your opponent(s).)
 
 ### Extra
 - Works with both (unmodified) USA Rev 1 and Rev 2 discs (currently only tested with .iso format)
@@ -58,6 +66,7 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - "NetPlay" tab in Settings that lets you adjust all the new NetPlay displays/options
 - NetPlay Display Names/opponent connection indicators are now shown in-game; by default they are displayed below the damage HUD, but there are a few other cool options you can try. You can also turn them off entirely--they fade when the damage HUD fades and disappear when paused so they never get in the way
 - A player whose connection has been lost may rejoin if the host clicks "Start" again--no need to close the game window and restart (does not currently work mid-game)
+- Streamlined menu icons, including buttons linking to your Replays folder and NetPlay rooms
 
 
 ## NetPlay/Rollback Limitations
@@ -69,9 +78,11 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 ## Future Plans
 - Ranked/casual matchmaking
 - Seasonal ladder with elo
+- 
+- Linux support
 - Wiimote + Nunchuk support
 - Allow disconnected player(s) to rejoin mid-game and not just on menus 
-- Linux support
+
 - Fix bugs
 
 

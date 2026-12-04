@@ -22,11 +22,16 @@
 #include "Core/Orca/Games/Brawl/Queue.h"
 #include "Core/Orca/Games/Brawl/RankedSet.h"
 #include "Core/Orca/Games/Brawl/Relabel.h"
+#include "Core/Orca/Games/Brawl/ReplayCapture.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Games/Brawl/Results.h"
 #include "Core/Orca/Games/Brawl/StageCursors.h"
 #include "Core/Orca/PanicDiag.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/UX/Kit.h"
+#include "Core/Orca/UX/LoadCover.h"
+#include "Core/Core.h"
+#include "Core/System.h"
 #include "Core/Orca/UX/Probe.h"
 #include "Core/Orca/UX/Rumble.h"
 #include "Core/Orca/UX/RankedSteps.h"
@@ -119,6 +124,15 @@ void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool 
   RankedSet::Frame(guard, frame, resimulating);
   RankedSet::HudFrame(guard, resimulating);
   ReadResultsFrame(guard, frame);
+  ReplayCapture::Frame(guard, frame, ports);
+  if (!resimulating)
+    ReplayPlayback::Frame(guard, frame);
+  if (!resimulating && LoadCover::Active() && !ReplayPlayback::Pending())
+  {
+    LoadCover::Tick(guard.GetSystem());
+    if (ReadSceneName(GuardMemory(guard)) == "scSelctCharacter")
+      LoadCover::End(guard.GetSystem(), "character select is showing");
+  }
   BrawlStages::FrameHook(guard, resimulating, ports);
   if (!resimulating && Rules::ProfileRuleset() != Rules::Ruleset::None)
   {

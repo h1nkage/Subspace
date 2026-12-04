@@ -2821,7 +2821,7 @@ int NetPlayClient::OrcaPongDelayMs()
 void NetPlayClient::OnOrcaRoom(sf::Packet& packet)
 {
   using Orca::Local::Op;
-  Op op;
+  Op op{};
   packet >> op;
 
   std::shared_ptr<Orca::Local::Gateway> gateway;
@@ -2921,6 +2921,13 @@ void NetPlayClient::OnOrcaRoom(sf::Packet& packet)
       break;
     size_t size = 0;
     const u8* data = Orca::Local::RestOfPacketData(packet, &size);
+    if (!m_orca_downloads.contains(req) &&
+        m_orca_downloads.size() >= Orca::Local::MAX_PARTIAL_TRANSFERS)
+    {
+      if (gateway)
+        gateway->OnKfResult(req, 502, {});
+      break;
+    }
     Orca::Local::PartAssembly& download = m_orca_downloads[req];
     if (!download.Add(total, offset, data, size))
     {

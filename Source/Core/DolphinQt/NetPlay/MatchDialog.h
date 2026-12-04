@@ -66,6 +66,7 @@ private:
   QLineEdit* m_name;
   QLineEdit* m_server;
   QSpinBox* m_max_ping;
+  QSpinBox* m_buffer;
   QLabel* m_status;
   QPushButton* m_find;
   QPushButton* m_cancel;

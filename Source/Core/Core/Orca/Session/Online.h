@@ -61,8 +61,6 @@ std::optional<DelayRequest> TakeDelayRequest();
 std::optional<int> TakeVolumeRequest();
 bool ShowPing();
 int HudNames();
-constexpr int MAX_RUNAHEAD = 3;
-int Runahead();
 bool ShowCornerSprite();
 bool ShowCornerFps();
 bool ShowFrameMs();

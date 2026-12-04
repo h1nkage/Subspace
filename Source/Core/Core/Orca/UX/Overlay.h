@@ -87,6 +87,7 @@ public:
   struct Frame
   {
     bool show_signal = false;
+    bool replay_names = false;
     Signal signal = Signal::Good;
     int lamp = 5;
     std::array<int, 4> port_lamps{};
@@ -153,6 +154,9 @@ private:
 void InitOverlay();
 void ShutdownOverlay();
 void RepresentDuringStall(int stalled_ms);
+void SetJoinCard(std::string title, std::string note, bool cover);
+void ClearJoinCard();
+void RepresentForJoin();
 void SetHostVisible(bool visible);
 bool HostVisible();
 void SetDim(int percent);
