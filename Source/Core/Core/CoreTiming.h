@@ -89,7 +89,8 @@ enum class FromThread
 };
 
 // helpers until the JIT is updated to use the instance
-void GlobalAdvance();
+bool GlobalAdvance();
+bool RunPreciseViTail();
 void GlobalIdle();
 
 class CoreTimingManager
@@ -170,6 +171,8 @@ public:
 
   // Throttle the CPU to the specified target cycle.
   void Throttle(const s64 target_cycle);
+  void ThrottleForBoundary(const s64 target_cycle);
+  double ThrottleSleptMs() const { return m_throttle_slept_ms; }
 
   // May be used from CPU or GPU thread.
   void SleepUntil(TimePoint time_point);
@@ -250,6 +253,7 @@ private:
   // Used to optionally minimize throttling for improving input latency.
   std::atomic_bool m_throttled_after_presentation = false;
   DT m_max_throttle_skip_time{};
+  double m_throttle_slept_ms = 0;
 };
 
 }  // namespace CoreTiming

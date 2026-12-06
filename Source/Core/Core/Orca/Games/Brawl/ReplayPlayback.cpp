@@ -7,14 +7,19 @@
 #include <array>
 #include <random>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <mutex>
+#include <thread>
 #include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
 
+#include "AudioCommon/AudioCommon.h"
+#include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
 #include "Common/Hash.h"
 #include "Common/IOFile.h"
@@ -23,7 +28,10 @@
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/UX/LoadCover.h"
+#include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/HW/CPU.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 namespace Orca::UX::ReplayPlayback
@@ -119,6 +127,64 @@ u32 s_stream_offset = 0;
 u32 s_stream_length = 0;
 u32 s_chunk_base = 0;
 u32 s_chunk_length = 0;
+
+constexpr int KEYFRAME_EVERY = 60;
+constexpr int REWIND_FRAMES = 600;
+constexpr std::size_t KEYFRAME_SLOTS = REWIND_FRAMES / KEYFRAME_EVERY + 2;
+
+struct Keyframe
+{
+  u32 chunk_base = 0;
+  u32 chunk_length = 0;
+  int unmute_at = -1;
+  bool fight_seen = false;
+};
+
+std::atomic<bool> s_controls{false};
+std::atomic<bool> s_paused{false};
+std::atomic<int> s_steps{0};
+std::atomic<int> s_backs{0};
+std::atomic<bool> s_fast{false};
+int s_clock = 0;
+int s_target = -1;
+bool s_rewinding = false;
+bool s_throttle_off = false;
+std::map<int, Keyframe> s_keyframes;
+
+Rollback::SnapshotRing& Ring()
+{
+  static Rollback::SnapshotRing ring(KEYFRAME_SLOTS);
+  return ring;
+}
+
+bool s_quiet = false;
+bool s_quiet_was_muted = false;
+
+void SyncQuiet(Core::System& system, bool quiet)
+{
+  if (quiet == s_quiet || (quiet && LoadCover::Muting()))
+    return;
+  s_quiet = quiet;
+  if (quiet)
+  {
+    s_quiet_was_muted = Config::Get(Config::MAIN_AUDIO_MUTED);
+    Config::SetCurrent(Config::MAIN_AUDIO_MUTED, true);
+  }
+  else
+  {
+    Config::SetCurrent(Config::MAIN_AUDIO_MUTED, s_quiet_was_muted);
+  }
+  AudioCommon::UpdateSoundStream(system);
+}
+
+void SyncThrottle()
+{
+  const bool off = s_rushing || (s_fast && s_controls);
+  if (off == s_throttle_off)
+    return;
+  s_throttle_off = off;
+  Core::SetIsThrottlerTempDisabled(off);
+}
 
 u32 ChunkLimit(u32 capacity)
 {
@@ -240,7 +306,7 @@ void Rush(bool on)
   if (s_rushing == on)
     return;
   s_rushing = on;
-  Core::SetIsThrottlerTempDisabled(on);
+  SyncThrottle();
   NOTICE_LOG_FMT(ROLLBACK, "Replay playback: loading {}", on ? "unthrottled" : "done, normal speed");
 }
 
@@ -251,6 +317,10 @@ void CloseWindow(Core::System& system, int frame, std::string_view why)
   Rush(false);
   s_phase = Phase::Done;
   s_pending = false;
+  s_controls = false;
+  s_paused = false;
+  SyncThrottle();
+  SyncQuiet(system, false);
   Core::QueueHostJob([](Core::System& host_system) { Core::Stop(host_system); });
 }
 
@@ -642,5 +712,147 @@ std::array<std::string, 4> PortNames()
 {
   std::lock_guard lock(s_mutex);
   return s_port_names;
+}
+
+namespace
+{
+void SaveKeyframe(Core::System& system, int frame)
+{
+  Ring().Save(system, frame);
+  if (!Ring().Has(frame))
+    return;
+  s_keyframes[frame] = Keyframe{s_chunk_base, s_chunk_length, s_unmute_at, s_fight_seen};
+  std::erase_if(s_keyframes, [](const auto& entry) { return !Ring().Has(entry.first); });
+}
+
+bool Rewind(Core::System& system, int target)
+{
+  int best = -1;
+  int earliest = -1;
+  for (const auto& [frame, keyframe] : s_keyframes)
+  {
+    if (!Ring().Has(frame))
+      continue;
+    if (earliest < 0)
+      earliest = frame;
+    if (frame <= target - 1)
+      best = frame;
+  }
+  if (best < 0)
+  {
+    if (earliest < 0 || earliest + 1 >= s_clock)
+      return false;
+    best = earliest;
+    target = earliest + 1;
+  }
+  if (!Ring().Load(system, best))
+    return false;
+  const Keyframe& keyframe = s_keyframes[best];
+  s_chunk_base = keyframe.chunk_base;
+  s_chunk_length = keyframe.chunk_length;
+  s_unmute_at = keyframe.unmute_at;
+  s_fight_seen = keyframe.fight_seen;
+  s_clock = best + 1;
+  s_target = target;
+  s_rewinding = best + 1 < target;
+  Rollback::SetResimulating(s_rewinding);
+  return true;
+}
+
+void WaitWhilePaused(Core::System& system)
+{
+  auto& cpu = system.GetCPU();
+  while (s_paused && s_steps == 0 && s_backs == 0 && cpu.GetState() == CPU::State::Running)
+    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+}
+}
+
+bool Press(Control control)
+{
+  if (control == Control::FastOff)
+    return s_fast.exchange(false);
+  if (!s_controls)
+    return false;
+  switch (control)
+  {
+  case Control::PlayPause:
+    s_steps = 0;
+    s_paused = !s_paused;
+    break;
+  case Control::Forward:
+    if (s_paused)
+      ++s_steps;
+    s_paused = true;
+    break;
+  case Control::Back:
+    s_paused = true;
+    ++s_backs;
+    break;
+  case Control::FastOn:
+    s_fast = true;
+    break;
+  default:
+    break;
+  }
+  return true;
+}
+
+int Clock()
+{
+  return s_clock;
+}
+
+void Hold(const Core::CPUThreadGuard& guard)
+{
+  Core::System& system = guard.GetSystem();
+  const int now = s_clock;
+  const bool live = s_pending && s_phase == Phase::Playing && s_lifted_at >= 0 &&
+                    !LoadCover::Active();
+  s_controls = live;
+  if (!live)
+  {
+    s_paused = false;
+    s_steps = 0;
+    s_backs = 0;
+    s_target = -1;
+    if (std::exchange(s_rewinding, false))
+      Rollback::SetResimulating(false);
+    SyncThrottle();
+    SyncQuiet(system, false);
+    ++s_clock;
+    return;
+  }
+  SyncQuiet(system, s_paused || s_rewinding || s_backs > 0);
+  if (now % KEYFRAME_EVERY == 0)
+    SaveKeyframe(system, now);
+  if (s_target >= 0)
+  {
+    if (now + 1 < s_target)
+    {
+      ++s_clock;
+      return;
+    }
+    if (now + 1 == s_target)
+    {
+      s_rewinding = false;
+      Rollback::SetResimulating(false);
+      ++s_clock;
+      return;
+    }
+    s_target = -1;
+  }
+  SyncThrottle();
+  WaitWhilePaused(system);
+  SyncQuiet(system, s_paused || s_backs > 0);
+  if (const int backs = s_backs.exchange(0); backs > 0)
+  {
+    if (Rewind(system, now - backs))
+      return;
+  }
+  else if (s_steps > 0)
+  {
+    --s_steps;
+  }
+  ++s_clock;
 }
 }

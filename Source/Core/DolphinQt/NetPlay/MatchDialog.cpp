@@ -5,10 +5,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFormLayout>
@@ -18,8 +22,11 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QPushButton>
+#include <QShowEvent>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTabBar>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <SFML/Network/IpAddress.hpp>
@@ -29,6 +36,7 @@
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
+#include "Common/HttpRequest.h"
 #include "Common/Random.h"
 #include "Common/Version.h"
 #include "Common/WebSocket.h"
@@ -78,13 +86,55 @@ std::optional<picojson::object> Parse(const std::string& text)
   return value.get<picojson::object>();
 }
 
-std::pair<std::string, u16> SplitServer(const std::string& server)
+struct ServerAddress
 {
+  std::string host;
+  u16 port = DEFAULT_PORT;
+  bool secure = true;
+
+  std::string Site() const
+  {
+    const bool default_port = port == (secure ? 443 : 80);
+    return std::string(secure ? "https://" : "http://") + host +
+           (default_port ? "" : ":" + std::to_string(port));
+  }
+
+  std::string QueueUrl() const
+  {
+    return std::string(secure ? "wss://" : "ws://") + host + ":" + std::to_string(port) +
+           "/v1/queue";
+  }
+};
+
+ServerAddress SplitServer(std::string server)
+{
+  ServerAddress address;
+  std::optional<bool> scheme_secure;
+  if (server.starts_with("https://"))
+  {
+    scheme_secure = true;
+    server.erase(0, 8);
+  }
+  else if (server.starts_with("http://"))
+  {
+    scheme_secure = false;
+    server.erase(0, 7);
+  }
+  while (!server.empty() && server.back() == '/')
+    server.pop_back();
   const size_t colon = server.rfind(':');
   if (colon == std::string::npos)
-    return {server, DEFAULT_PORT};
+  {
+    address.host = server;
+    address.secure = scheme_secure.value_or(true);
+    address.port = address.secure ? 443 : 80;
+    return address;
+  }
   const int port = std::atoi(server.c_str() + colon + 1);
-  return {server.substr(0, colon), static_cast<u16>(port > 0 && port < 65536 ? port : DEFAULT_PORT)};
+  address.host = server.substr(0, colon);
+  address.port = static_cast<u16>(port > 0 && port < 65536 ? port : DEFAULT_PORT);
+  address.secure = scheme_secure.value_or(false);
+  return address;
 }
 
 class Probe
@@ -217,16 +267,28 @@ private:
   std::vector<int> m_rtts;
 };
 
+bool ValidKey(const std::string& key)
+{
+  return key.size() == 64 && std::all_of(key.begin(), key.end(), [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
+}
+
 bool SendJson(Common::WebSocket& socket, const picojson::object& message)
 {
   return socket.SendText(picojson::value(message).serialize(), 2s);
 }
 }
 
+std::string MatchServerSite(const std::string& server)
+{
+  return SplitServer(server).Site();
+}
+
 MatchDialog::MatchDialog(const GameListModel& game_list_model, QWidget* parent)
     : QDialog(parent), m_game_list_model(game_list_model)
 {
-  setWindowTitle(tr("Matchmaking"));
+  setWindowTitle(tr("With Anyone"));
   CreateLayout();
   SetBusy(false, false);
 }
@@ -234,6 +296,8 @@ MatchDialog::MatchDialog(const GameListModel& game_list_model, QWidget* parent)
 MatchDialog::~MatchDialog()
 {
   StopWorker();
+  if (m_record_worker.joinable())
+    m_record_worker.join();
   if (m_process)
   {
     m_process->disconnect(this);
@@ -250,10 +314,12 @@ void MatchDialog::CreateLayout()
   m_tabs->addTab(tr("Casual"));
   m_tabs->addTab(tr("Ranked"));
   m_tabs->setExpanding(true);
-  m_tabs->setCurrentIndex(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_MODE), 0, 1));
+  m_tabs->setCurrentIndex(0);
   m_rating = new QLabel;
   m_rating->setWordWrap(true);
-  m_name = new QLineEdit(QString::fromStdString(Config::Get(Config::NETPLAY_NICKNAME)));
+  const std::string match_name = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_NAME);
+  m_name = new QLineEdit(QString::fromStdString(
+      match_name.empty() ? Config::Get(Config::NETPLAY_NICKNAME) : match_name));
   m_name->setMaxLength(24);
   m_server = new QLineEdit(QString::fromStdString(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_SERVER)));
   m_max_ping = new QSpinBox;
@@ -263,11 +329,86 @@ void MatchDialog::CreateLayout()
   m_max_ping->setValue(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MAX_PING), 20, 500));
   m_max_ping->setToolTip(tr("Only match with opponents whose connection to you is at most this "
                             "slow."));
+  m_players = new QComboBox;
+  m_players->addItem(tr("2"), 2);
+  m_players->addItem(tr("3"), 3);
+  m_players->addItem(tr("4"), 4);
+  m_players->setCurrentIndex(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_PLAYERS), 2, 4) - 2);
+  connect(m_players, &QComboBox::currentIndexChanged, this, [this](int index) {
+    if (!Ranked() && index >= 0)
+    {
+      Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_PLAYERS, index + 2);
+      Config::Save();
+    }
+  });
+  m_overrides_check = new QCheckBox(tr("Override automatic settings"));
+  m_overrides_check->setChecked(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES));
+  m_overrides_check->setToolTip(
+      tr("Off: Rollback Frames starts at 5, and your buffer is calculated from your ping when the "
+         "game starts.\nOn: The numbers below are used."));
+  m_auto_mode_label = new QLabel(tr("Auto Buffer Frames:"));
+  m_auto_mode_box = new QComboBox;
+  m_auto_mode_box->addItem(tr("High"));
+  m_auto_mode_box->addItem(tr("Average"));
+  m_auto_mode_box->addItem(tr("Low"));
+  m_auto_mode_box->setCurrentIndex(
+      std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_AUTO_MODE), 0, 2));
+  m_auto_mode_box->setToolTip(
+      tr("Buffer at 100 / 150 / 200 ms ping:\nHigh: 1 / 3 / 4 frames. The fewest rollbacks; best "
+         "for weaker PCs.\nAverage: 1 / 2 / 3 frames.\nLow: 1 / 1 / 2 frames. The least "
+         "delay and the most rollbacks."));
+  m_auto_mode_label->setToolTip(m_auto_mode_box->toolTip());
+  m_rollback_label = new QLabel(tr("Rollback Frames:"));
+  m_rollback_box = new QSpinBox;
+  m_rollback_box->setRange(1, 10);
+  m_rollback_box->setToolTip(
+      tr("How many frames the game may guess ahead of the other players' inputs before it pauses "
+         "to wait for them.\nLower: The game pauses during ping spikes to ensure "
+         "synchronization.\nHigher: The game continues through ping spikes, with bigger "
+         "corrections (characters may appear to \"teleport\")."));
+  m_rollback_label->setToolTip(m_rollback_box->toolTip());
+  m_buffer_label = new QLabel(tr("My Buffer Frames:"));
   m_buffer = new QSpinBox;
-  m_buffer->setRange(1, 12);
-  m_buffer->setValue(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_BUFFER), 1, 12));
-  m_buffer->setToolTip(tr("Your own input delay in frames. 2 suits most connections up to about "
-                          "130 ms of ping."));
+  m_buffer->setToolTip(
+      tr("Your own input delay. A higher buffer means fewer rollbacks, but more delay."));
+  m_buffer_label->setToolTip(m_buffer->toolTip());
+  m_overrides_dialog = new QDialog(this);
+  m_overrides_dialog->setWindowTitle(tr("Overrides"));
+  {
+    auto* overrides_form = new QFormLayout;
+    overrides_form->addRow(m_overrides_check);
+    overrides_form->addRow(m_auto_mode_label, m_auto_mode_box);
+    overrides_form->addRow(m_rollback_label, m_rollback_box);
+    overrides_form->addRow(m_buffer_label, m_buffer);
+    auto* close = new QDialogButtonBox(QDialogButtonBox::Close);
+    connect(close, &QDialogButtonBox::rejected, m_overrides_dialog, &QDialog::reject);
+    overrides_form->addRow(close);
+    m_overrides_dialog->setLayout(overrides_form);
+  }
+  connect(m_overrides_check, &QCheckBox::toggled, this, [this](bool on) {
+    Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES, on);
+    Config::Save();
+    UpdateOverrideWidgets();
+  });
+  connect(m_auto_mode_box, &QComboBox::currentIndexChanged, this, [](int index) {
+    Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_AUTO_MODE, std::clamp(index, 0, 2));
+    Config::Save();
+  });
+  connect(m_rollback_box, &QSpinBox::valueChanged, this, [](int value) {
+    if (Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES))
+    {
+      Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_ROLLBACK, value);
+      Config::Save();
+    }
+  });
+  connect(m_buffer, &QSpinBox::valueChanged, this, [](int value) {
+    if (Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES) && value >= 1)
+    {
+      Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_BUFFER, value);
+      Config::Save();
+    }
+  });
+  UpdateOverrideWidgets();
   m_status = new QLabel;
   m_status->setWordWrap(true);
   m_status->setMinimumWidth(320);
@@ -275,12 +416,18 @@ void MatchDialog::CreateLayout()
   auto* form = new QFormLayout;
   form->addRow(tr("Name:"), m_name);
   form->addRow(tr("Server:"), m_server);
+  form->addRow(tr("Players:"), m_players);
   form->addRow(tr("Max Ping:"), m_max_ping);
-  form->addRow(tr("My Buffer:"), m_buffer);
 
   auto* buttons = new QDialogButtonBox;
   m_find = buttons->addButton(tr("Find Match"), QDialogButtonBox::AcceptRole);
   m_cancel = buttons->addButton(tr("Cancel Search"), QDialogButtonBox::ActionRole);
+  m_overrides_button = buttons->addButton(tr("Overrides"), QDialogButtonBox::ActionRole);
+  connect(m_overrides_button, &QPushButton::clicked, this, [this] {
+    m_overrides_dialog->show();
+    m_overrides_dialog->raise();
+    m_overrides_dialog->activateWindow();
+  });
   buttons->addButton(QDialogButtonBox::Close);
   connect(m_find, &QPushButton::clicked, this, &MatchDialog::StartSearch);
   connect(m_cancel, &QPushButton::clicked, this, &MatchDialog::CancelSearch);
@@ -306,9 +453,18 @@ bool MatchDialog::Ranked() const
 void MatchDialog::TabChanged()
 {
   m_rating->setVisible(Ranked());
+  {
+    const QSignalBlocker blocker(m_players);
+    m_players->setCurrentIndex(
+        Ranked() ? 0 : std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_PLAYERS), 2, 4) - 2);
+  }
+  m_players->setEnabled(!Ranked() && !m_worker.joinable() && !m_process);
+  m_players->setToolTip(Ranked() ? tr("Requires the Doubles Ladder DLC") :
+                                   tr("How many players the match is for, including you."));
+  if (Ranked())
+    FetchRecord();
   if (m_rating->text().isEmpty())
-    m_rating->setText(tr("Ranked sets are best of 3. Your rating starts at 1000 and shows here "
-                         "once you search."));
+    ShowRating(1000, 0, 0);
   if (!m_worker.joinable() && !m_process)
   {
     m_status->setText(Ranked() ? tr("Press Find Match to look for a ranked opponent.") :
@@ -318,16 +474,73 @@ void MatchDialog::TabChanged()
 
 void MatchDialog::ShowRating(int rating, int wins, int losses)
 {
-  m_rating->setText(tr("Your rating: %1 (%2 wins, %3 losses)").arg(rating).arg(wins).arg(losses));
+  if (m_await_delta && m_rating_before)
+  {
+    m_rating_delta = rating - *m_rating_before;
+    m_await_delta = false;
+  }
+  QString text = tr("Ranked sets are best of 3.\nYour rating: %1 (%2 wins, %3 losses)")
+                     .arg(rating)
+                     .arg(wins)
+                     .arg(losses);
+  if (m_rating_delta)
+  {
+    text += QStringLiteral(" %1%2")
+                .arg(*m_rating_delta < 0 ? QStringLiteral("-") : QStringLiteral("+"))
+                .arg(std::abs(*m_rating_delta));
+  }
+  m_rating->setText(text);
+}
+
+void MatchDialog::showEvent(QShowEvent* event)
+{
+  QDialog::showEvent(event);
+  if (!event->spontaneous() && Ranked())
+    FetchRecord();
+}
+
+void MatchDialog::FetchRecord()
+{
+  const std::string key = Config::Get(Config::NETPLAY_SUBSPACE_RANKED_KEY);
+  if (!ValidKey(key))
+  {
+    ShowRating(1000, 0, 0);
+    return;
+  }
+  if (m_record_busy)
+    return;
+  if (m_record_worker.joinable())
+    m_record_worker.join();
+  m_record_busy = true;
+  const std::string site = MatchServerSite(m_server->text().trimmed().toStdString());
+  m_record_worker = std::thread([this, site, key] {
+    Common::HttpRequest http(std::chrono::seconds(8));
+    const picojson::object request{{"key", picojson::value(key)}};
+    const Common::HttpRequest::Response response =
+        http.Post(site + "/v1/profile", picojson::value(request).serialize(),
+                  {{"Content-Type", "application/json"}});
+    if (response)
+    {
+      if (const std::optional<picojson::object> record =
+              Parse(std::string(response->begin(), response->end())))
+      {
+        const std::optional<int> rating = Number(*record, "rating");
+        if (rating)
+        {
+          const int wins = Number(*record, "wins").value_or(0);
+          const int losses = Number(*record, "losses").value_or(0);
+          QueueOnObject(this, [this, r = *rating, wins, losses] { ShowRating(r, wins, losses); });
+        }
+      }
+    }
+    m_record_busy = false;
+  });
 }
 
 std::string MatchDialog::RankedKey()
 {
   std::string key = Config::Get(Config::NETPLAY_SUBSPACE_RANKED_KEY);
-  const bool valid = key.size() == 64 && std::all_of(key.begin(), key.end(), [](char c) {
-    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-  });
-  if (valid)
+  if (ValidKey(key))
     return key;
   u8 bytes[32];
   Common::Random::Generate(bytes, sizeof(bytes));
@@ -351,11 +564,41 @@ void MatchDialog::SetBusy(bool searching, bool playing)
   m_name->setEnabled(idle);
   m_server->setEnabled(idle);
   m_max_ping->setEnabled(idle);
-  m_buffer->setEnabled(idle);
+  m_players->setEnabled(idle && !Ranked());
+  m_overrides_button->setEnabled(idle);
+  if (!idle)
+    m_overrides_dialog->hide();
   if (idle && m_status->text().isEmpty())
   {
     m_status->setText(Ranked() ? tr("Press Find Match to look for a ranked opponent.") :
                                  tr("Press Find Match to look for an opponent."));
+  }
+}
+
+void MatchDialog::UpdateOverrideWidgets()
+{
+  const bool overrides = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES);
+  m_auto_mode_box->setEnabled(!overrides);
+  m_auto_mode_label->setEnabled(!overrides);
+  m_rollback_box->setEnabled(overrides);
+  m_rollback_label->setEnabled(overrides);
+  m_buffer->setEnabled(overrides);
+  m_buffer_label->setEnabled(overrides);
+  const QSignalBlocker rollback_blocker(m_rollback_box);
+  const QSignalBlocker buffer_blocker(m_buffer);
+  if (overrides)
+  {
+    m_rollback_box->setValue(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_ROLLBACK), 1, 10));
+    m_buffer->setSpecialValueText(QString());
+    m_buffer->setRange(1, 12);
+    m_buffer->setValue(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_BUFFER), 1, 12));
+  }
+  else
+  {
+    m_rollback_box->setValue(5);
+    m_buffer->setRange(0, 12);
+    m_buffer->setSpecialValueText(tr("Auto"));
+    m_buffer->setValue(0);
   }
 }
 
@@ -373,26 +616,31 @@ void MatchDialog::StartSearch()
     SetStatus(tr("Enter a name and a server first."));
     return;
   }
-  Config::SetBaseOrCurrent(Config::NETPLAY_NICKNAME, name);
+  Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_NAME, name);
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_SERVER, server);
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MAX_PING, m_max_ping->value());
-  Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_BUFFER, m_buffer->value());
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_MODE, Ranked() ? 1 : 0);
   Config::Save();
   const bool ranked = Ranked();
+  const int players = ranked ? 2 : m_players->currentData().toInt();
+  if (ranked)
+  {
+    m_rating_delta.reset();
+    m_await_delta = false;
+  }
   const std::string key = ranked ? RankedKey() : std::string();
   StopWorker();
   m_stop = false;
   SetBusy(true, false);
   SetStatus(tr("Connecting to the match server..."));
   m_worker = std::thread(&MatchDialog::Search, this, server, name, Common::GetScmDescStr(),
-                         m_max_ping->value(), ranked, key);
+                         m_max_ping->value(), ranked, key, players);
 }
 
 void MatchDialog::CancelSearch()
 {
   m_stop = true;
-  SetStatus(tr("Cancelling..."));
+  SetStatus(tr("Canceling..."));
 }
 
 void MatchDialog::StopWorker()
@@ -418,7 +666,7 @@ void MatchDialog::SearchEnded(const QString& text)
 }
 
 void MatchDialog::Search(std::string server, std::string name, std::string version, int max_ping,
-                         bool ranked, std::string key)
+                         bool ranked, std::string key, int players)
 {
   const auto status = [this](QString text) {
     QueueOnObject(this, [this, text] { SetStatus(text); });
@@ -426,21 +674,22 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
   const auto ended = [this](QString text) {
     QueueOnObject(this, [this, text] { SearchEnded(text); });
   };
-  const auto [host, http_port] = SplitServer(server);
-  const std::optional<sf::IpAddress> server_ip = sf::IpAddress::resolve(host);
+  const ServerAddress address = SplitServer(server);
+  const std::optional<sf::IpAddress> server_ip = sf::IpAddress::resolve(address.host);
   Common::WebSocket socket;
   std::string error;
-  if (!server_ip || !socket.Connect("ws://" + host + ":" + std::to_string(http_port) + "/v1/queue",
+  if (!server_ip || !socket.Connect(address.QueueUrl(),
                                     5s, &error, [this] { return m_stop.load(); }))
   {
-    ended(m_stop ? tr("Search cancelled.") :
+    ended(m_stop ? tr("Search canceled.") :
                    tr("Couldn't reach the match server %1.").arg(QString::fromStdString(server)));
     return;
   }
   picojson::object queue{{"t", picojson::value("queue")}, {"name", picojson::value(name)},
                          {"version", picojson::value(version)},
                          {"max_ping", picojson::value(static_cast<double>(max_ping))},
-                         {"mode", picojson::value(ranked ? "ranked" : "casual")}};
+                         {"mode", picojson::value(ranked ? "ranked" : "casual")},
+                         {"players", picojson::value(static_cast<double>(players))}};
   if (ranked)
     queue["key"] = picojson::value(key);
   if (!SendJson(socket, queue))
@@ -450,6 +699,11 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
   }
   std::string player;
   std::unique_ptr<Probe> probe;
+  QString headline;
+  int found = -1;
+  const auto show = [&] {
+    status(players > 2 && found >= 0 ? tr("%1\nFound: %2").arg(headline).arg(found) : headline);
+  };
   while (!m_stop && socket.IsOpen())
   {
     if (probe)
@@ -487,15 +741,29 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
     }
     else if (kind == "searching")
     {
-      status(ranked ? tr("Searching for a ranked opponent near your rating...") :
-                      tr("Searching for an opponent..."));
+      headline = ranked      ? tr("Searching for a ranked opponent near your rating...") :
+                 players > 2 ? tr("Searching for %1 opponents...").arg(players - 1) :
+                               tr("Searching for an opponent...");
+      if (players > 2 && found < 0)
+        found = 0;
+      show();
+    }
+    else if (kind == "found")
+    {
+      found = std::max(0, Number(*message, "count").value_or(0));
+      if (headline.isEmpty())
+        headline = tr("Searching for %1 opponents...").arg(players - 1);
+      show();
     }
     else if (kind == "probe")
     {
       const std::optional<int> udp = Number(*message, "udp");
       probe = std::make_unique<Probe>(Text(*message, "id"), Text(*message, "secret"), player,
-                                      *server_ip, static_cast<u16>(udp.value_or(http_port)));
-      status(tr("Found a possible opponent. Checking the connection..."));
+                                      *server_ip, static_cast<u16>(udp.value_or(address.secure ? DEFAULT_PORT : address.port)));
+      headline = players > 2 ? tr("Found possible opponents. Checking the connections...") :
+                               tr("Found a possible opponent. Checking the connection...");
+      found = -1;
+      show();
     }
     else if (kind == "peer" && probe && Text(*message, "id") == probe->Id())
     {
@@ -506,14 +774,16 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
     {
       probe.reset();
       const std::optional<int> ping = Number(*message, "ping");
-      status(Text(*message, "reason") == "too_far" && ping ?
-                 tr("An opponent's connection was too slow (%1 ms). Still searching...").arg(*ping) :
-                 tr("That opponent didn't work out. Still searching..."));
+      headline = Text(*message, "reason") == "too_far" && ping ?
+                     tr("An opponent's connection was too slow (%1 ms). Still searching...").arg(*ping) :
+                 players > 2 ? tr("That group didn't work out. Still searching...") :
+                               tr("That opponent didn't work out. Still searching...");
+      show();
     }
     else if (kind == "match")
     {
       MatchFound match;
-      match.server = host + ":" + std::to_string(http_port);
+      match.server = address.Site();
       match.room = Text(*message, "room");
       match.player = Text(*message, "player");
       match.opponent = Text(*message, "opponent");
@@ -539,7 +809,7 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
   {
     SendJson(socket, {{"t", picojson::value("cancel")}});
     socket.Close();
-    ended(tr("Search cancelled."));
+    ended(tr("Search canceled."));
     return;
   }
   ended(tr("Lost the match server."));
@@ -586,15 +856,30 @@ void MatchDialog::Launch(const MatchFound& match)
   }
   env.insert(QStringLiteral("ORCA_SESSION"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_QUEUED_MATCH"), QStringLiteral("1"));
-  env.insert(QStringLiteral("ORCA_SITE"), QStringLiteral("http://") + QString::fromStdString(match.server));
+  env.insert(QStringLiteral("ORCA_SITE"), QString::fromStdString(match.server));
   env.insert(QStringLiteral("ORCA_ROOM"), QString::fromStdString(match.room));
   env.insert(QStringLiteral("ORCA_JOIN"), match.host ? QStringLiteral("0") : QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_TEST_DEV_GAME"), QStringLiteral("subspace"));
   env.insert(QStringLiteral("ORCA_TEST_PLAYER"), QString::fromStdString(match.player));
   env.insert(QStringLiteral("ORCA_NAME"), m_name->text().trimmed().left(32));
   env.insert(QStringLiteral("ORCA_HOST_PORT"), QStringLiteral("0"));
+  const bool overrides = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES);
   env.insert(QStringLiteral("ORCA_INPUT_DELAY"),
-             QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_BUFFER), 1, 12)));
+             overrides ?
+                 QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_BUFFER), 1, 12)) :
+                 QStringLiteral("auto"));
+  env.insert(QStringLiteral("ORCA_AUTO_DELAY_REDUCTION"),
+             QString::number(
+                 2 + std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_AUTO_MODE), 0, 2)));
+  env.insert(QStringLiteral("ORCA_ROLLBACK_FRAMES"),
+             QString::number(overrides ?
+                                 std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_ROLLBACK), 1, 10) :
+                                 5));
+  env.insert(QStringLiteral("ORCA_ROLLBACK_CHOSEN"),
+             overrides ? QStringLiteral("1") : QStringLiteral("0"));
+  env.remove(QStringLiteral("ORCA_AUTO_DELAY_MIN"));
+  env.insert(QStringLiteral("ORCA_REPLAY_KIND"),
+             match.ranked ? QStringLiteral("ranked") : QStringLiteral("casual"));
   env.insert(QStringLiteral("ORCA_SUBSPACE_COMMANDS"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_SUBSPACE_HUD_NAMES"),
              QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
@@ -607,8 +892,7 @@ void MatchDialog::Launch(const MatchFound& match)
   env.insert(QStringLiteral("SUBSPACE_JP_VOICES_FILE"),
              QString::fromStdString(File::GetUserPath(D_USER_IDX) + "jp-voices.brsar"));
 
-  m_log = std::make_unique<QFile>(
-      QString::fromStdString(File::GetUserPath(D_LOGS_IDX) + "orca-engine.log"));
+  m_log = std::make_unique<QFile>(OrcaEngine::NextLogPath());
   if (!m_log->open(QIODevice::WriteOnly | QIODevice::Truncate))
     m_log.reset();
   m_output.clear();
@@ -634,6 +918,19 @@ void MatchDialog::Launch(const MatchFound& match)
     {
       const QString line = QString::fromUtf8(m_output.left(end)).trimmed();
       m_output.remove(0, end + 1);
+      if (line == QStringLiteral("orca state set-over") && m_playing_ranked && !m_closing_set)
+      {
+        m_closing_set = true;
+        QTimer::singleShot(2000, this, [this, process] {
+          if (process != m_process)
+            return;
+          process->terminate();
+          QTimer::singleShot(4000, this, [this, process] {
+            if (process == m_process && process->state() != QProcess::NotRunning)
+              process->kill();
+          });
+        });
+      }
       if (line.startsWith(QStringLiteral("orca error ")))
       {
         const qsizetype sentence = line.indexOf(QLatin1Char(' '), 11);
@@ -655,6 +952,12 @@ void MatchDialog::Launch(const MatchFound& match)
 
   GCAdapter::Shutdown();
   m_playing_ranked = match.ranked;
+  m_closing_set = false;
+  if (match.ranked)
+  {
+    m_rating_before = match.rating >= 0 ? std::optional<int>(match.rating) : std::nullopt;
+    m_rating_delta.reset();
+  }
   SetBusy(false, true);
   if (match.ranked)
   {
@@ -719,6 +1022,12 @@ void MatchDialog::EngineFinished(int code)
     SetStatus(tr("Ranked set against %1 finished. Press Find Match to queue again.").arg(m_opponent));
   else
     SetStatus(tr("Match against %1 finished. Press Find Match to play again.").arg(m_opponent));
+  const bool was_ranked = m_playing_ranked;
   m_playing_ranked = false;
   SetBusy(false, false);
+  if (was_ranked)
+  {
+    m_await_delta = m_rating_before.has_value();
+    FetchRecord();
+  }
 }

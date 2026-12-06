@@ -3,7 +3,9 @@ import argparse
 import base64
 import datetime
 import hashlib
+import html
 import json
+import math
 import os
 import re
 import secrets
@@ -32,12 +34,25 @@ RANKED_WINDOW_PER_SECOND = 10
 RANKED_WINDOW_MAX = 700
 PAIR_EVERY = 5
 FORFEIT_GRACE = 30
+LEAVE_REPORT_WAIT = 10
+SET_WINS = 2
 FINISH_WAIT = 60
 SET_OVER_MS = 300000
 DECAY_HOUR_UTC = 9
 DECAY_SAFE_SETS = 2
 DECAY_ONE_SET = (1300, 100)
 DECAY_NO_SETS = (1200, 50)
+GLICKO_START = 1500.0
+GLICKO_PI2 = 9.8696044
+GLICKO_RD_MAX = 130.0
+GLICKO_RD_MIN = 25.0
+GLICKO_C = math.sqrt((GLICKO_RD_MAX * GLICKO_RD_MAX - GLICKO_RD_MIN * GLICKO_RD_MIN) / 365.0)
+GLICKO_Q = 0.00575646273
+RATING_PERIOD = 24 * 60 * 60
+RATING_PERIOD_OFFSET = 9 * 60 * 60
+LADDER_RD_LIMIT = 100
+LADDER_RD_FILTER_ELO = 1500
+FORMER_NAMES_SHOWN = 10
 
 
 def frame(payload):
@@ -119,6 +134,7 @@ class Connection:
 
 
 def elo(old, score, foe):
+    old = math.trunc(old)
     k = 50.0
     if old < 1100:
         if score < 0.5:
@@ -128,7 +144,52 @@ def elo(old, score, foe):
     elif old >= 1300:
         k = 40.0
     expected = 1 / (1 + 10 ** ((foe - old) / 400))
-    return max(RANKED_START, old + k * (score - expected))
+    return max(RANKED_START, float(old + math.trunc(k * (score - expected))))
+
+
+def glicko_g(rd):
+    return 1.0 / math.sqrt(1.0 + 3.0 * GLICKO_Q * GLICKO_Q * rd * rd / GLICKO_PI2)
+
+
+def glicko_e(r, r_j, rd_j):
+    return 1.0 / (1.0 + 10.0 ** (-glicko_g(rd_j) * (r - r_j) / 400.0))
+
+
+def glicko_add(r, rd, matches):
+    if not matches:
+        return r, math.sqrt(rd * rd + GLICKO_C * GLICKO_C)
+    a = 0.0
+    d2 = 0.0
+    for match in matches:
+        e = glicko_e(r, match["R"], match["RD"])
+        g = glicko_g(match["RD"])
+        d2 += g * g * e * (1 - e)
+        a += g * (match["score"] - e)
+    d2 = 1.0 / GLICKO_Q / GLICKO_Q / d2
+    new_rd = 1.0 / math.sqrt(1.0 / (rd * rd) + 1.0 / d2)
+    new_r = r + GLICKO_Q * new_rd * new_rd * a
+    return new_r, min(GLICKO_RD_MAX, max(GLICKO_RD_MIN, new_rd))
+
+
+def formerly_text(names):
+    if not names:
+        return ""
+    if len(names) > FORMER_NAMES_SHOWN:
+        return f"Formerly: {names[0]} ... {names[-1]}"
+    return "Formerly: " + ", ".join(names)
+
+
+def gxe(r, rd):
+    value = 100 / (1 + 10 ** ((1500 - r) / 400 / math.sqrt(1 + 0.0000100724 * (rd * rd + 130 * 130))))
+    return math.floor(value * 10 + 0.5) / 10
+
+
+def rating_period(timestamp):
+    return (int((timestamp - RATING_PERIOD_OFFSET) // RATING_PERIOD) + 1) * RATING_PERIOD + RATING_PERIOD_OFFSET
+
+
+def next_rating_period(period):
+    return (int(period // RATING_PERIOD) + 1) * RATING_PERIOD + RATING_PERIOD_OFFSET
 
 
 def now_text():
@@ -212,7 +273,22 @@ class Ladder:
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS former_names (
+                        id INTEGER PRIMARY KEY,
+                        player INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        at TEXT NOT NULL
+                    );
                 """)
+                columns = {row[1] for row in self.db.execute("PRAGMA table_info(ratings)")}
+                for column, kind in (("r", f"REAL NOT NULL DEFAULT {GLICKO_START}"),
+                                     ("rd", f"REAL NOT NULL DEFAULT {GLICKO_RD_MAX}"),
+                                     ("rptime", "INTEGER"),
+                                     ("rpdata", "TEXT NOT NULL DEFAULT ''"),
+                                     ("rpr", f"REAL NOT NULL DEFAULT {GLICKO_START}"),
+                                     ("rprd", f"REAL NOT NULL DEFAULT {GLICKO_RD_MAX}")):
+                    if column not in columns:
+                        self.db.execute(f"ALTER TABLE ratings ADD COLUMN {column} {kind}")
                 self.db.commit()
                 self.season = season
                 log("season", season=season, path=path)
@@ -225,7 +301,7 @@ class Ladder:
             row = self.accounts.execute("SELECT id, name FROM players WHERE key_hash = ?", (key_hash,)).fetchone()
             holder = self.accounts.execute("SELECT id FROM players WHERE name_key = ?", (name_key,)).fetchone()
             if holder and (not row or holder[0] != row[0]):
-                return None, "That name is registered to another player. Pick another name."
+                return None, "Name already registered."
             if row:
                 if row[1] != name:
                     self.accounts.execute("UPDATE players SET name = ?, name_key = ? WHERE id = ?",
@@ -239,11 +315,29 @@ class Ladder:
                 self.accounts.commit()
                 log("ladder_register", player=player_id, name=name)
             db = self.current()
+            season_name = db.execute("SELECT name FROM ratings WHERE player = ?", (player_id,)).fetchone()
+            if season_name and season_name[0].casefold() != name.casefold():
+                db.execute("INSERT INTO former_names (player, name, at) VALUES (?, ?, ?)",
+                           (player_id, season_name[0], now_text()))
+                log("ladder_rename", player=player_id, before=season_name[0], after=name)
             db.execute("INSERT OR IGNORE INTO ratings (player, name, rating) VALUES (?, ?, ?)",
                        (player_id, name, RANKED_START))
             db.execute("UPDATE ratings SET name = ? WHERE player = ?", (name, player_id))
             db.commit()
             return self.profile(player_id), None
+
+    def record_of(self, key):
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        empty = {"rating": round(RANKED_START), "wins": 0, "losses": 0}
+        with self.lock:
+            account = self.accounts.execute("SELECT id FROM players WHERE key_hash = ?", (key_hash,)).fetchone()
+            if not account:
+                return empty
+            row = self.current().execute("SELECT rating, wins, losses FROM ratings WHERE player = ?",
+                                         (account[0],)).fetchone()
+        if not row:
+            return empty
+        return {"rating": round(row[0]), "wins": row[1], "losses": row[2]}
 
     def profile(self, player_id):
         with self.lock:
@@ -261,6 +355,30 @@ class Ladder:
         return {"id": row[0], "name": row[1], "rating": round(row[2]), "exact": row[2],
                 "wins": row[3], "losses": row[4]}
 
+    def glicko(self, db, player, new_match=None):
+        r, rd, rptime, rpdata = db.execute("SELECT r, rd, rptime, rpdata FROM ratings WHERE player = ?",
+                                           (player,)).fetchone()
+        period = rating_period(self.clock().replace(tzinfo=datetime.timezone.utc).timestamp())
+        if rptime is None:
+            rptime = period
+        if period <= rptime and new_match is None:
+            return False
+        matches = json.loads(rpdata) if rpdata else []
+        steps = 0
+        while period > rptime:
+            steps += 1
+            if steps > 1000:
+                break
+            r, rd = glicko_add(r, rd, matches)
+            matches = []
+            rptime = next_rating_period(rptime)
+        if new_match is not None:
+            matches.append(new_match)
+        rpr, rprd = glicko_add(r, rd, matches)
+        db.execute("UPDATE ratings SET r = ?, rd = ?, rptime = ?, rpdata = ?, rpr = ?, rprd = ? WHERE player = ?",
+                   (r, rd, rptime, json.dumps(matches) if matches else "", rpr, rprd, player))
+        return True
+
     def record(self, room, winner, loser, disposition, score, draw=False):
         with self.lock:
             first = self.profile(winner)
@@ -270,6 +388,10 @@ class Ladder:
             a_after, b_after = elo(a, result, b), elo(b, 1 - result, a)
             stamp = now_text()
             db = self.current()
+            ra, rda = db.execute("SELECT r, rd FROM ratings WHERE player = ?", (winner,)).fetchone()
+            rb, rdb = db.execute("SELECT r, rd FROM ratings WHERE player = ?", (loser,)).fetchone()
+            self.glicko(db, winner, {"R": rb, "RD": rdb, "score": result})
+            self.glicko(db, loser, {"R": ra, "RD": rda, "score": 1 - result})
             db.execute("UPDATE ratings SET rating = ?, wins = wins + ?, last_set = ? WHERE player = ?",
                        (a_after, 0 if draw else 1, stamp, winner))
             db.execute("UPDATE ratings SET rating = ?, losses = losses + ?, last_set = ? WHERE player = ?",
@@ -344,11 +466,71 @@ class Ladder:
 
     def top(self, count=50):
         with self.lock:
-            rows = self.current().execute(
-                "SELECT name, rating, wins, losses FROM ratings WHERE wins + losses > 0 "
-                "ORDER BY rating DESC, wins DESC LIMIT ?", (count,)).fetchall()
-        return [{"rank": i + 1, "name": r[0], "rating": round(r[1]), "wins": r[2], "losses": r[3]}
+            db = self.current()
+            for (player,) in db.execute("SELECT player FROM ratings WHERE wins + losses > 0").fetchall():
+                self.glicko(db, player)
+            db.commit()
+            highest = db.execute("SELECT MAX(rating) FROM ratings").fetchone()[0] or RANKED_START
+            rows = db.execute(
+                "SELECT name, rating, wins, losses, rpr, rprd, player FROM ratings WHERE wins + losses > 0 "
+                "AND (? <= ? OR rprd <= ?) ORDER BY rating DESC, wins DESC LIMIT ?",
+                (highest, LADDER_RD_FILTER_ELO, LADDER_RD_LIMIT, count)).fetchall()
+            former = {}
+            for player, name in db.execute("SELECT player, name FROM former_names ORDER BY id"):
+                former.setdefault(player, []).append(name)
+        return [{"rank": i + 1, "name": r[0], "rating": round(r[1]), "elo": round(r[1]), "gxe": gxe(r[4], r[5]),
+                 "glicko": {"r": round(r[4]), "rd": round(r[5])}, "wins": r[2], "losses": r[3],
+                 "formerly": former.get(r[6], [])}
                 for i, r in enumerate(rows)]
+
+def ladder_row(player):
+    title = ""
+    if player["formerly"]:
+        title = ' title="' + html.escape(formerly_text(player["formerly"]), quote=True) + '"'
+    return (f'<tr><td class="rank">{player["rank"]}</td><td class="name"{title}>{html.escape(player["name"])}</td>'
+            f'<td>{player["elo"]}</td><td>{player["gxe"]:.1f}%</td>'
+            f'<td>{player["glicko"]["r"]} &plusmn; {player["glicko"]["rd"]}</td></tr>')
+
+
+def ladder_page(season, players):
+    rows = "".join(ladder_row(p) for p in players)
+    if not rows:
+        rows = "<tr><td colspan=\"5\" class=\"empty\">No sets have been played yet for this season--YOU could be the first!</td></tr>"
+    title = html.escape(season.replace("-", " ").title())
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subspace Ladder</title>
+<style>
+body {{ font-family: Verdana, Helvetica, Arial, sans-serif; font-size: 14px; background: #f4f4f4; color: #222; margin: 0; padding: 24px 12px; }}
+main {{ max-width: 640px; margin: 0 auto; }}
+h1 {{ font-size: 22px; margin: 0 0 4px; }}
+p.season {{ margin: 0 0 16px; color: #555; }}
+table {{ width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #aaa; }}
+th, td {{ padding: 4px 8px; border-bottom: 1px solid #ddd; text-align: left; }}
+th {{ background: #e3e9f1; border-bottom: 1px solid #aaa; }}
+td.rank {{ text-align: right; color: #555; width: 2em; }}
+td.name {{ font-weight: bold; }}
+td.name[title] {{ cursor: help; text-decoration: underline dotted #999; }}
+td.empty {{ text-align: center; color: #555; padding: 16px; }}
+tr:hover td {{ background: #f0f4fa; }}
+</style>
+</head>
+<body>
+<main>
+<h1>Subspace Ranked Ladder</h1>
+<p class="season">{title} Season{f" &middot; top {len(players)}" if players else ""}</p>
+<table>
+<tr><th></th><th>Name</th><th>Elo</th><th>GXE</th><th>Glicko-1</th></tr>
+{rows}
+</table>
+</main>
+</body>
+</html>
+"""
+
 
 def room_code():
     return "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(10))
@@ -369,11 +551,14 @@ class Rooms:
         self.away = set()
         self.captures = {}
         self.touched = {}
+        self.leave_wait = LEAVE_REPORT_WAIT
 
-    def add_match(self, room, host, joiner, mode="casual", ladder_ids=None):
+    def add_match(self, room, host, joiner, mode="casual", ladder_ids=None, others=()):
+        seated = [host, joiner, *others]
         with self.lock:
-            self.matches[room] = {"players": {host[0]: host[1], joiner[0]: joiner[1]},
-                                  "slots": {host[0]: 0, joiner[0]: 1}, "created": time.monotonic(),
+            self.matches[room] = {"players": {player: name for player, name in seated},
+                                  "slots": {player: slot for slot, (player, _) in enumerate(seated)},
+                                  "created": time.monotonic(),
                                   "mode": mode, "ladder": ladder_ids or {}, "set": None, "sets": 0}
             self.touched[room] = time.monotonic()
 
@@ -423,6 +608,13 @@ class Rooms:
                 return
             reports = current["reports"].setdefault(key, {})
             reports[player] = message
+            leaver = current.get("leaver")
+            if kind == "finish" and leaver and player != leaver:
+                if message.get("winner") in match["players"] and not message.get("void"):
+                    return self.final(room, message["winner"], "games")
+                return
+            if kind == "game-report" and leaver and player != leaver and leaver not in reports:
+                return self.settle_game(room, key, {player: message})
             if len(reports) < 2:
                 if kind == "finish" and current["timer"] is None:
                     timer = threading.Timer(FINISH_WAIT, self.finish_timeout, (room, current["id"]))
@@ -430,29 +622,40 @@ class Rooms:
                     current["timer"] = timer
                     timer.start()
                 return
+            if kind == "game-report":
+                return self.settle_game(room, key, reports)
             outcomes = {(r.get("winner"), bool(r.get("draw")), bool(r.get("void"))) for r in reports.values()}
             outcome = outcomes.pop() if len(outcomes) == 1 else (None, False, True)
-            if kind == "game-report":
-                verdict = {"t": "game-result", "matchId": current["id"], "id": key[1]}
-                if outcome[2]:
-                    verdict["void"] = True
-                elif outcome[1]:
-                    verdict["draw"] = True
-                else:
-                    verdict["ranking"] = [outcome[0], self.opponent(room, outcome[0])]
-                    if outcome[0] in current["wins"]:
-                        current["wins"][outcome[0]] += 1
-                if "detail" in message:
-                    verdict["detail"] = message["detail"]
-                current["receipts"][key] = verdict
-                self.send_all(room, verdict)
-                return
             if outcome[2] or (not outcome[1] and outcome[0] not in match["players"]):
                 self.final(room, None, "void", draw=False)
             elif outcome[1]:
                 self.final(room, list(match["players"])[0], "games", draw=True)
             else:
                 self.final(room, outcome[0], "games")
+
+    def settle_game(self, room, key, reports):
+        match = self.matches[room]
+        current = match["set"]
+        outcomes = {(r.get("winner"), bool(r.get("draw")), bool(r.get("void"))) for r in reports.values()}
+        outcome = outcomes.pop() if len(outcomes) == 1 else (None, False, True)
+        verdict = {"t": "game-result", "matchId": current["id"], "id": key[1]}
+        if outcome[2]:
+            verdict["void"] = True
+        elif outcome[1]:
+            verdict["draw"] = True
+        else:
+            verdict["ranking"] = [outcome[0], self.opponent(room, outcome[0])]
+            if outcome[0] in current["wins"]:
+                current["wins"][outcome[0]] += 1
+        detail = next((r["detail"] for r in reports.values() if "detail" in r), None)
+        if detail is not None:
+            verdict["detail"] = detail
+        current["receipts"][key] = verdict
+        self.send_all(room, verdict)
+        if current.get("leaver"):
+            best = max(current["wins"], key=current["wins"].get)
+            if current["wins"][best] >= SET_WINS:
+                self.final(room, best, "games")
 
     def score_text(self, room, winner):
         match = self.matches[room]
@@ -525,8 +728,43 @@ class Rooms:
             claim = current["reports"].get((current["id"], "$final"), {}).get(winner)
             if claim and claim.get("winner") in match["players"] and not claim.get("void"):
                 return self.final(room, claim["winner"], "games")
+            leaver = current.get("leaver")
+            if (room, winner) not in self.sockets or (leaver and leaver != player):
+                return self.abandon(room)
+            if why == "left" and not leaver:
+                current["leaver"] = player
+                for key, reports in list(current["reports"].items()):
+                    if (key[1] != "$final" and key not in current["receipts"] and winner in reports and
+                            player not in reports):
+                        self.settle_game(room, key, {winner: reports[winner]})
+                        if current["done"]:
+                            return
+                best = max(current["wins"], key=current["wins"].get)
+                if current["wins"][best] >= SET_WINS:
+                    return self.final(room, best, "games")
+                timer = threading.Timer(self.leave_wait, self.forfeit, (room, player, "left-waited"))
+                timer.daemon = True
+                current["away_timers"]["$leave"] = timer
+                timer.start()
+                return
             self.final(room, winner, "forfeit",
                        reason="The other player left the set. You win this set.")
+
+    def abandon(self, room):
+        match = self.matches[room]
+        current = match["set"]
+        for key, reports in list(current["reports"].items()):
+            if key[1] != "$final" and key not in current["receipts"] and reports:
+                self.settle_game(room, key, reports)
+                if current["done"]:
+                    return
+        for reports in current["reports"].get((current["id"], "$final"), {}).values():
+            if reports.get("winner") in match["players"] and not reports.get("void") and not reports.get("draw"):
+                return self.final(room, reports["winner"], "games")
+        best = max(current["wins"], key=current["wins"].get)
+        if current["wins"][best] >= SET_WINS:
+            return self.final(room, best, "games")
+        self.final(room, None, "abandoned", reason="Both players left before the set was decided.")
 
     def player_gone(self, room, player, departed):
         with self.lock:
@@ -578,7 +816,8 @@ class Rooms:
         return {"t": kind, "me": local, "host": members[0][1] if members else local,
                 "lifecycle": "game", "revision": 1, **extra,
                 "room": {"code": room, "queue": "ranked" if ranked else "private",
-                         "size": 2 if ranked else ROOM_SIZE, "doubles": False},
+                         "size": 2 if ranked else (len(match["players"]) if match else ROOM_SIZE),
+                         "doubles": False},
                 "player": {"id": changed or local},
                 "players": [{"id": player, "name": self.name(room, player),
                              **({"away": True} if (room, player) in self.away or
@@ -622,7 +861,7 @@ class Rooms:
 
 
 class Waiting:
-    def __init__(self, connection, name, version, max_ping, mode="casual", profile=None):
+    def __init__(self, connection, name, version, max_ping, mode="casual", profile=None, players=2):
         self.id = secrets.token_hex(8)
         self.connection = connection
         self.name = name
@@ -630,16 +869,18 @@ class Waiting:
         self.max_ping = max_ping
         self.mode = mode
         self.profile = profile
+        self.players = players
+        self.found = 0
         self.since = time.monotonic()
         self.state = "searching"
         self.probe = None
 
 
 class Probe:
-    def __init__(self, first, second):
+    def __init__(self, players):
         self.id = secrets.token_hex(8)
         self.secret = secrets.token_hex(16)
-        self.players = [first, second]
+        self.players = list(players)
         self.endpoints = {}
         self.results = {}
         self.started = time.monotonic()
@@ -672,6 +913,8 @@ class Matchmaker:
             probe = entry.probe
             if probe and probe.id in self.probes:
                 self.finish(probe, None, why)
+            else:
+                self.report_found()
 
     def avoided(self, first, second):
         key = frozenset((first.id, second.id))
@@ -688,7 +931,8 @@ class Matchmaker:
         return min(RANKED_WINDOW_MAX, RANKED_WINDOW + RANKED_WINDOW_PER_SECOND * waited)
 
     def suits(self, first, second):
-        if first.version != second.version or first.mode != second.mode or self.avoided(first, second):
+        if (first.version != second.version or first.mode != second.mode or
+                first.players != second.players or self.avoided(first, second)):
             return False
         if first.mode != "ranked":
             return True
@@ -700,11 +944,28 @@ class Matchmaker:
         with self.lock:
             ready = [entry for entry in self.waiting if entry.state == "searching"]
             for index, first in enumerate(ready):
-                for second in ready[index + 1:]:
-                    if not self.suits(first, second):
-                        continue
-                    self.start_probe(first, second)
+                group = [first]
+                for other in ready[index + 1:]:
+                    if all(self.suits(member, other) for member in group):
+                        group.append(other)
+                        if len(group) == first.players:
+                            break
+                if len(group) == first.players:
+                    self.start_probe(group)
                     return self.pair()
+            self.report_found()
+
+    def report_found(self):
+        with self.lock:
+            ready = [entry for entry in self.waiting if entry.state == "searching"]
+            for entry in ready:
+                if entry.players <= 2:
+                    continue
+                found = min(entry.players - 1,
+                            sum(1 for other in ready if other is not entry and self.suits(entry, other)))
+                if found != entry.found:
+                    entry.found = found
+                    entry.connection.send({"t": "found", "count": found, "players": entry.players})
 
     def repair(self):
         while True:
@@ -715,15 +976,15 @@ class Matchmaker:
         with self.lock:
             return any(entry.profile and entry.profile["id"] == profile["id"] for entry in self.waiting)
 
-    def start_probe(self, first, second):
-        probe = Probe(first, second)
+    def start_probe(self, group):
+        probe = Probe(group)
         self.probes[probe.id] = probe
         for entry in probe.players:
             entry.state = "probing"
             entry.probe = probe
             entry.connection.send({"t": "probe", "id": probe.id, "secret": probe.secret,
                                    "udp": self.udp_port, "seconds": PROBE_SECONDS})
-        log("probe_start", probe=probe.id, players=[first.id, second.id])
+        log("probe_start", probe=probe.id, players=[entry.id for entry in group])
         timer = threading.Timer(PROBE_SECONDS + 2, self.expire, (probe.id,))
         timer.daemon = True
         timer.start()
@@ -743,7 +1004,7 @@ class Matchmaker:
             if not entry:
                 return False
             probe.endpoints[entry.id] = address
-            if len(probe.endpoints) == 2 and not probe.peers_sent:
+            if len(probe.players) == 2 and len(probe.endpoints) == 2 and not probe.peers_sent:
                 probe.peers_sent = True
                 first, second = probe.players
                 first.connection.send({"t": "peer", "id": probe.id, "host": probe.endpoints[second.id][0],
@@ -761,16 +1022,16 @@ class Matchmaker:
             server = message.get("server")
             probe.results[entry.id] = (ping if isinstance(ping, int) and 0 <= ping < 10000 else None,
                                        server if isinstance(server, int) and 0 <= server < 10000 else None)
-            if len(probe.results) == 2:
+            if len(probe.results) == len(probe.players):
                 self.decide(probe)
 
     def decide(self, probe):
         direct = [value[0] for value in probe.results.values() if value[0] is not None]
-        servers = [value[1] for value in probe.results.values() if value[1] is not None]
-        if direct:
+        servers = sorted(value[1] for value in probe.results.values() if value[1] is not None)
+        if len(probe.players) == 2 and direct:
             measured, how = max(direct), "direct"
-        elif len(servers) == 2:
-            measured, how = sum(servers), "server"
+        elif len(servers) == len(probe.players):
+            measured, how = servers[-1] + servers[-2], "server"
         else:
             measured, how = None, "none"
         limit = min(entry.max_ping for entry in probe.players)
@@ -781,32 +1042,40 @@ class Matchmaker:
 
     def finish(self, probe, ping, why, measured=None):
         self.probes.pop(probe.id, None)
-        first, second = probe.players
         for entry in probe.players:
             entry.probe = None
         alive = [entry for entry in probe.players if entry.connection.open and entry in self.waiting]
-        if why == "accepted" and len(alive) == 2:
+        if why == "accepted" and len(alive) == len(probe.players):
             for entry in probe.players:
                 self.waiting.remove(entry)
-            host, joiner = sorted(probe.players, key=lambda entry: entry.since)
+            seated = sorted(probe.players, key=lambda entry: entry.since)
+            host = seated[0]
             room = room_code()
-            host_id, joiner_id = secrets.token_hex(12), secrets.token_hex(12)
+            ids = {entry.id: secrets.token_hex(12) for entry in seated}
             ranked = host.mode == "ranked"
-            ladder_ids = {host_id: host.profile["id"], joiner_id: joiner.profile["id"]} if ranked else None
-            self.rooms.add_match(room, (host_id, host.name), (joiner_id, joiner.name), host.mode, ladder_ids)
-            for entry, player, other, hosting in ((host, host_id, joiner, True), (joiner, joiner_id, host, False)):
+            ladder_ids = {ids[entry.id]: entry.profile["id"] for entry in seated} if ranked else None
+            players = [(ids[entry.id], entry.name) for entry in seated]
+            self.rooms.add_match(room, players[0], players[1], host.mode, ladder_ids, players[2:])
+            for entry in seated:
+                others = [other for other in seated if other is not entry]
                 entry.state = "matched"
-                payload = {"t": "match", "room": room, "player": player, "host": hosting,
-                           "opponent": other.name, "ping": ping, "mode": host.mode}
+                payload = {"t": "match", "room": room, "player": ids[entry.id], "host": entry is host,
+                           "opponent": ", ".join(other.name for other in others),
+                           "opponents": [other.name for other in others], "players": len(seated),
+                           "ping": ping, "mode": host.mode}
                 if ranked:
                     payload["rating"] = entry.profile["rating"]
-                    payload["opponent_rating"] = other.profile["rating"]
+                    payload["opponent_rating"] = others[0].profile["rating"]
                 entry.connection.send(payload)
-            log("match", room=room, mode=host.mode, host=host.name, joiner=joiner.name, ping=ping)
+            log("match", room=room, mode=host.mode, host=host.name, joiner=", ".join(e.name for e in seated[1:]),
+                players=len(seated), ping=ping)
             return
-        self.avoid[frozenset((first.id, second.id))] = time.monotonic() + AVOID_SECONDS
+        for index, first in enumerate(probe.players):
+            for second in probe.players[index + 1:]:
+                self.avoid[frozenset((first.id, second.id))] = time.monotonic() + AVOID_SECONDS
         for entry in alive:
             entry.state = "searching"
+            entry.found = -1
             entry.connection.send({"t": "declined", "reason": why, "ping": measured})
         self.pair()
 
@@ -882,6 +1151,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def reply_html(self, text, status=200):
+        data = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def body(self):
         count = int(self.headers.get("Content-Length", 0))
         if count > 16384:
@@ -907,6 +1184,12 @@ class Handler(BaseHTTPRequestHandler):
         return Connection(self.connection)
 
     def do_POST(self):
+        if self.path == "/v1/profile":
+            body = self.body() or {}
+            key = str(body.get("key", ""))
+            if not KEY_PATTERN.fullmatch(key):
+                return self.reply({"error": "bad request"}, 400)
+            return self.reply(self.server.ladder.record_of(key))
         if self.path != "/api/multiplayer/ticket":
             return self.reply({}, 404)
         body = self.body()
@@ -915,7 +1198,9 @@ class Handler(BaseHTTPRequestHandler):
         token = self.server.rooms.mint(str(body.get("room", "")), str(body.get("player_id", "")))
         if not token:
             return self.reply({"error": "This match is over or was never made"}, 403)
-        self.reply({"url": "http://" + self.headers.get("Host", ""), "ticket": token,
+        proxied = self.client_address[0] in ("127.0.0.1", "::1")
+        scheme = "https" if proxied and self.headers.get("X-Forwarded-Proto") == "https" else "http"
+        self.reply({"url": scheme + "://" + self.headers.get("Host", ""), "ticket": token,
                     "direct": True, "ice": []})
 
     def do_GET(self):
@@ -929,6 +1214,9 @@ class Handler(BaseHTTPRequestHandler):
                              urllib.parse.parse_qs(path.query).get("ticket", [""])[0])
         if path.path == "/v1/ladder":
             return self.reply({"season": self.server.ladder.season, "players": self.server.ladder.top()})
+        if path.path in ("/", "/ladder"):
+            players = self.server.ladder.top()
+            return self.reply_html(ladder_page(self.server.ladder.season, players))
         if path.path == "/v1/status":
             with self.server.matchmaker.lock:
                 waiting = len(self.server.matchmaker.waiting)
@@ -959,11 +1247,14 @@ class Handler(BaseHTTPRequestHandler):
                     max_ping = message.get("max_ping")
                     mode = message.get("mode", "casual")
                     key = str(message.get("key", ""))
+                    players = message.get("players", 2)
+                    if not isinstance(players, int) or not 2 <= players <= ROOM_SIZE or mode == "ranked":
+                        players = 2
                     if (not NAME_PATTERN.fullmatch(name) or not VERSION_PATTERN.fullmatch(version) or
                             not isinstance(max_ping, int) or not 20 <= max_ping <= 500 or
                             mode not in ("casual", "ranked") or
                             (mode == "ranked" and not KEY_PATTERN.fullmatch(key))):
-                        connection.send({"t": "error", "error": "bad queue request"})
+                        connection.send({"t": "error", "error": "Bad queue request."})
                         break
                     profile = None
                     if mode == "ranked":
@@ -974,8 +1265,8 @@ class Handler(BaseHTTPRequestHandler):
                         if matchmaker.queued_already(profile):
                             connection.send({"t": "error", "error": "You are already searching for a ranked set."})
                             break
-                    entry = Waiting(connection, name, version, max_ping, mode, profile)
-                    queued = {"t": "queued", "player": entry.id, "mode": mode}
+                    entry = Waiting(connection, name, version, max_ping, mode, profile, players)
+                    queued = {"t": "queued", "player": entry.id, "mode": mode, "players": players}
                     if profile:
                         queued.update(rating=profile["rating"], wins=profile["wins"], losses=profile["losses"])
                     connection.send(queued)
@@ -1226,16 +1517,25 @@ def ranked_self_test(server, site):
     first.send({"t": "begin", "revision": 1})
     match_id = first.receive("start")["matchId"]
     second.receive("start")
+    rooms.leave_wait = 0.3
     first.send({"t": "leave"})
     final = second.receive("result")
     assert final["disposition"] == "forfeit" and final["ranking"] == ["pb", "pa"]
-    assert final["ratings"]["pb"] == {"before": 1000, "after": 1045}
-    assert final["ratings"]["pa"] == {"before": 1040, "after": 1022}
+    assert final["ratings"]["pb"] == {"before": 1000, "after": 1044}
+    assert final["ratings"]["pa"] == {"before": 1040, "after": 1023}
     assert second.receive("set-over")
     first.close()
     second.close()
     ladder = json.load(urllib.request.urlopen(site + "/v1/ladder", timeout=3))["players"]
     assert [p["name"] for p in ladder] == ["Bob", "Alice"] and ladder[0]["wins"] == 1
+    assert all(p["glicko"] == {"r": 1500, "rd": 117} and p["gxe"] == 50.0 for p in ladder)
+    page = urllib.request.urlopen(site + "/ladder", timeout=3).read().decode()
+    assert "Glicko-1" in page and "1500 &plusmn; 117" in page and "50.0%" in page
+    clock = server.ladder.clock
+    server.ladder.clock = lambda: clock() + datetime.timedelta(days=30)
+    later = server.ladder.top()
+    assert later[0]["glicko"]["r"] == 1500 and later[0]["glicko"]["rd"] > 117
+    server.ladder.clock = clock
     ladder = server.ladder
     assert [ladder.decay_points(r, n) for r, n in ((1450, 0), (1450, 1), (1450, 2), (1250, 0), (1299, 1), (1210, 0))] == [5, 1, 0, 1, 0, 0]
     with ladder.lock:
@@ -1266,10 +1566,99 @@ def ranked_self_test(server, site):
     assert server.matchmaker.suits(near, far)
     assert not server.matchmaker.suits(near, Waiting(None, "S", "v", 120, "ranked", {"id": 10, "exact": 1000.0}))
     assert not server.matchmaker.suits(near, Waiting(None, "C", "v", 120))
+    assert formerly_text([]) == "" and formerly_text(["a", "b"]) == "Formerly: a, b"
+    def record(key):
+        request = urllib.request.Request(site + "/v1/profile", data=json.dumps({"key": key}).encode(),
+                                         headers={"Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(request, timeout=3))
+    alice = ladder.profile(1)
+    assert record(key_a) == {"rating": alice["rating"], "wins": alice["wins"], "losses": alice["losses"]}
+    assert record("d" * 64) == {"rating": 1000, "wins": 0, "losses": 0}
+    rooms.add_match("leaveroom", ("la", "Alice"), ("lb", "Bob"), "ranked", {"la": 1, "lb": 2})
+    first, second = enter("leaveroom", "la"), enter("leaveroom", "lb")
+    first.receive("join")
+    first.send({"t": "begin", "revision": 1})
+    leave_id = first.receive("start")["matchId"]
+    second.receive("start")
+    rooms.leave_wait = 5
+    first.send({"t": "leave"})
+    time.sleep(0.3)
+    second.send({"t": "finish", "matchId": leave_id, "winner": "la"})
+    final = second.receive("result")
+    assert final["disposition"] == "games" and final["ranking"] == ["la", "lb"]
+    first.close()
+    second.close()
+    rooms.add_match("leaveroom2", ("ma", "Alice"), ("mb", "Bob"), "ranked", {"ma": 1, "mb": 2})
+    first, second = enter("leaveroom2", "ma"), enter("leaveroom2", "mb")
+    first.receive("join")
+    first.send({"t": "begin", "revision": 1})
+    leave_id = first.receive("start")["matchId"]
+    second.receive("start")
+    for game in ("g1", "g2"):
+        first.send({"t": "game-report", "matchId": leave_id, "id": game, "winner": "ma"})
+        if game == "g1":
+            second.send({"t": "game-report", "matchId": leave_id, "id": game, "winner": "ma"})
+            assert second.receive("game-result")["ranking"] == ["ma", "mb"]
+    second.send({"t": "game-report", "matchId": leave_id, "id": "g2", "winner": "ma"})
+    second.receive("game-result")
+    first.send({"t": "leave"})
+    final = second.receive("result")
+    assert final["disposition"] == "games" and final["ranking"] == ["ma", "mb"]
+    rooms.add_match("leaveroom3", ("na", "Alice"), ("nb", "Bob"), "ranked", {"na": 1, "nb": 2})
+    third, fourth = enter("leaveroom3", "na"), enter("leaveroom3", "nb")
+    third.receive("join")
+    third.send({"t": "begin", "revision": 1})
+    leave_id = third.receive("start")["matchId"]
+    fourth.receive("start")
+    third.send({"t": "game-report", "matchId": leave_id, "id": "g1", "winner": "na"})
+    fourth.send({"t": "game-report", "matchId": leave_id, "id": "g1", "winner": "na"})
+    fourth.receive("game-result")
+    third.send({"t": "leave"})
+    time.sleep(0.2)
+    fourth.send({"t": "game-report", "matchId": leave_id, "id": "g2", "winner": "na"})
+    final = fourth.receive("result")
+    assert final["disposition"] == "games" and final["ranking"] == ["na", "nb"]
+    rooms.add_match("bothroom", ("oa", "Alice"), ("ob", "Bob"), "ranked", {"oa": 1, "ob": 2})
+    fifth, sixth = enter("bothroom", "oa"), enter("bothroom", "ob")
+    fifth.receive("join")
+    fifth.send({"t": "begin", "revision": 1})
+    both_id = fifth.receive("start")["matchId"]
+    sixth.receive("start")
+    for game in ("g1", "g2"):
+        fifth.send({"t": "game-report", "matchId": both_id, "id": game, "winner": "oa" if game == "g1" else "ob"})
+        sixth.send({"t": "game-report", "matchId": both_id, "id": game, "winner": "oa" if game == "g1" else "ob"})
+        fifth.receive("game-result")
+    rooms.leave_wait = 5
+    sets_before = ladder.db.execute("SELECT COUNT(*) FROM sets").fetchone()[0]
+    fifth.send({"t": "leave"})
+    time.sleep(0.2)
+    sixth.send({"t": "leave"})
+    time.sleep(0.3)
+    with rooms.lock:
+        done = rooms.matches["bothroom"]["set"]
+        assert done["done"] and done["receipts"][(both_id, "$final")]["disposition"] == "abandoned"
+        assert done["receipts"][(both_id, "$final")]["void"]
+    row = ladder.db.execute("SELECT disposition, winner_after FROM sets ORDER BY rowid DESC LIMIT 1").fetchone()
+    assert ladder.db.execute("SELECT COUNT(*) FROM sets").fetchone()[0] == sets_before + 1
+    assert row[0] == "abandoned" and row[1] is None
+    rooms.leave_wait = 0.3
+    for client in (first, second, third, fourth, fifth, sixth):
+        client.close()
+    assert formerly_text([str(n) for n in range(10)]) == "Formerly: " + ", ".join(str(n) for n in range(10))
+    assert formerly_text([str(n) for n in range(11)]) == "Formerly: 0 ... 10"
+    ladder.claim(key_a, "hinkpink")
+    ladder.claim(key_a, "HinkPink")
+    ladder.claim(key_a, "en <cage>")
+    ladder.claim(key_a, "en <cage>")
+    entry = [p for p in ladder.top() if p["name"] == "en <cage>"][0]
+    assert entry["formerly"] == ["Alice", "HinkPink"]
+    page = urllib.request.urlopen(site + "/ladder", timeout=3).read().decode()
+    assert 'title="Formerly: Alice, HinkPink">en &lt;cage&gt;</td>' in page
 
 
 def self_test():
-    assert round(elo(1000, 1, 1000)) == 1040 and elo(1000, 0, 1000) == 1000
+    assert elo(1000, 1, 1000) == 1040 and elo(1000, 0, 1000) == 1000
+    assert elo(1200, 0, 1800) == 1199 and elo(1800, 1, 1200) == 1801 and elo(1200.7, 1, 1800) == 1248
     assert round(elo(1200, 1, 1200)) == 1225 and round(elo(1400, 0, 1400)) == 1380
     assert [season_of(datetime.date(*d)) for d in ((2026, 11, 30), (2026, 12, 1), (2027, 2, 28), (2027, 3, 1),
                                                      (2027, 6, 1), (2027, 9, 1))] == [
@@ -1377,6 +1766,34 @@ def self_test():
         time.sleep(0.2)
         with server.matchmaker.lock:
             assert not server.matchmaker.waiting
+        trio = {name: TestClient(site, "/v1/queue") for name in ("Ann", "Ben", "Cid")}
+        duo = TestClient(site, "/v1/queue")
+        duo.send({"t": "queue", "name": "Duo", "version": "Subspace-1.0.7", "max_ping": 300})
+        duo.receive("queued")
+        trio_ids = {}
+        for name, client in trio.items():
+            client.send({"t": "queue", "name": name, "version": "Subspace-1.0.7", "max_ping": 300, "players": 3})
+            queued = client.receive("queued")
+            assert queued["players"] == 3
+            trio_ids[name] = queued["player"]
+        assert trio["Ben"].receive("found")["count"] == 1
+        trio_probes = {name: client.receive("probe") for name, client in trio.items()}
+        assert len({p["id"] for p in trio_probes.values()}) == 1
+        for name, client in trio.items():
+            run_probe(site, trio_probes[name], trio_ids[name])[0].close()
+            client.send({"t": "probe-result", "id": trio_probes[name]["id"], "ping": None,
+                         "server": {"Ann": 20, "Ben": 30, "Cid": 40}[name]})
+        trio_matches = {name: client.receive("match") for name, client in trio.items()}
+        assert len({m["room"] for m in trio_matches.values()}) == 1
+        assert [m["host"] for m in trio_matches.values()] == [True, False, False]
+        assert trio_matches["Ann"]["opponents"] == ["Ben", "Cid"] and trio_matches["Cid"]["players"] == 3
+        assert trio_matches["Ann"]["ping"] == 70
+        trio_room = trio_matches["Ann"]["room"]
+        assert ticket(trio_matches["Cid"]["player"], trio_room)["ticket"]
+        with server.matchmaker.lock:
+            assert [entry.name for entry in server.matchmaker.waiting] == ["Duo"]
+        for client in (*trio.values(), duo):
+            client.close()
         for client in (first, second, other, third, fourth, host, joiner):
             client.close()
         ranked_self_test(server, site)

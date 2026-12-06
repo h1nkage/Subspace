@@ -15,6 +15,7 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/Debugger/Debugger_SymbolMap.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
@@ -200,6 +201,7 @@ void Interpreter::SingleStep()
 
   // Declare start of new slice
   core_timing.Advance();
+  Rollback::RunPendingViBoundary(m_system);
 
   SingleStepInner();
 
@@ -234,6 +236,7 @@ void Interpreter::Run()
     // one so it must always be called at the start. At boot, we are in slice -1 and must
     // advance into slice 0 to get a correct slice length before executing any cycles.
     core_timing.Advance();
+    Rollback::RunPendingViBoundary(m_system);
 
     // we have to check exceptions at branches apparently (or maybe just rfi?)
     if (Config::IsDebuggingEnabled())

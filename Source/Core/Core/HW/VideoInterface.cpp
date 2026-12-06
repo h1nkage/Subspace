@@ -773,6 +773,15 @@ u32 VideoInterfaceManager::GetTicksPerHalfLine() const
   return GetNominalTicksPerHalfLine() / m_config_vi_oc_factor;
 }
 
+bool VideoInterfaceManager::IsNextHalfLineFirstSIPollOfField() const
+{
+  if (m_half_line_count != m_half_line_of_next_si_poll)
+    return false;
+  const u32 field_begin =
+      m_half_line_count < GetHalfLinesPerOddField() ? 0 : GetHalfLinesPerOddField();
+  return m_half_line_of_next_si_poll == field_begin + NUM_HALF_LINES_FOR_SI_POLL;
+}
+
 u32 VideoInterfaceManager::GetTicksPerField() const
 {
   return GetTicksPerEvenField();
@@ -894,7 +903,7 @@ void VideoInterfaceManager::EndField(FieldType field, u64 ticks)
   // That setting intends to minimize input latency and throttling would be counterproductive.
   // The Rush Frame Presentation setting is handled by Throttle itself.
   const bool is_vblank_data_wanted = !g_ActiveConfig.bImmediateXFB;
-  if (is_vblank_data_wanted)
+  if (is_vblank_data_wanted && !Rollback::ViBoundaryRunning())
     m_system.GetCoreTiming().Throttle(ticks);
 
   m_system.GetPerfMetrics().CountVBlank();
@@ -912,6 +921,7 @@ void VideoInterfaceManager::Update(u64 ticks)
 
   const bool is_at_field_boundary =
       m_half_line_count == odd_field_begin || m_half_line_count == even_field_begin;
+
 
   // Movie's frame counter should be updated before actually rendering the frame,
   // in case frame counter display is enabled
@@ -952,7 +962,8 @@ void VideoInterfaceManager::Update(u64 ticks)
   if (m_half_line_count == m_half_line_of_next_si_poll)
   {
     // Throttle before SI poll so user input is taken just before needed. (lower input latency)
-    core_timing.Throttle(ticks);
+    if (!Rollback::ViBoundaryRunning())
+      core_timing.Throttle(ticks);
 
     Core::UpdateInputGate(!Config::Get(Config::MAIN_INPUT_BACKGROUND_INPUT),
                           Config::Get(Config::MAIN_LOCK_CURSOR));
@@ -978,6 +989,8 @@ void VideoInterfaceManager::Update(u64 ticks)
   {
     m_half_line_count = 0;
   }
+
+  Rollback::UpdatePreciseViTailArm(IsNextHalfLineFirstSIPollOfField());
 
   if (!(m_half_line_count & 1))
   {

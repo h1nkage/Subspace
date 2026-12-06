@@ -407,6 +407,10 @@ void NetPlayClient::OnData(sf::Packet& packet)
     OnPadBuffer(packet);
     break;
 
+  case MessageID::OrcaRollback:
+    OnOrcaRollback(packet);
+    break;
+
   case MessageID::HostInputAuthority:
     OnHostInputAuthority(packet);
     break;
@@ -773,6 +777,21 @@ void NetPlayClient::OnPadBuffer(sf::Packet& packet)
   }
 
   AdjustPadBufferSize(size);
+}
+
+void NetPlayClient::OnOrcaRollback(sf::Packet& packet)
+{
+  u32 frames = 0;
+  packet >> frames;
+  if (frames < 1 || frames > 10)
+  {
+    WARN_LOG_FMT(NETPLAY, "Ignoring invalid rollback frames {}.", frames);
+    return;
+  }
+  u8 chosen = 0;
+  if (!(packet >> chosen))
+    chosen = 0;
+  m_dialog->OnRollbackFramesChanged(frames, chosen != 0);
 }
 
 void NetPlayClient::OnHostInputAuthority(sf::Packet& packet)

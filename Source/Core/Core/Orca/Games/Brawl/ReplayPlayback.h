@@ -30,4 +30,17 @@ bool Covering();
 void Frame(const Core::CPUThreadGuard& guard, int frame);
 std::optional<GCPadStatus> PadOverride(int port);
 std::array<std::string, 4> PortNames();
+
+enum class Control
+{
+  PlayPause,
+  Forward,
+  Back,
+  FastOn,
+  FastOff,
+};
+
+bool Press(Control control);
+int Clock();
+void Hold(const Core::CPUThreadGuard& guard);
 }

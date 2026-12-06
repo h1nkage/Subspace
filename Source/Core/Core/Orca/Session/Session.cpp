@@ -160,12 +160,20 @@ int Session::StallLimit() const
 {
   if (CatchingUp())
     return 0;
+  const int window = m_config.prediction_window > 0 ?
+                         std::min(m_config.prediction_window, m_config.max_rollback) :
+                         m_config.max_rollback;
   for (int s = 0; s < m_config.seats; ++s)
   {
     if (!IsLocal(s) && m_late[LeadOf(s)] && InPlay(s))
-      return std::min(m_config.max_rollback, LATE_STALL_LIMIT);
+      return std::min(window, LATE_STALL_LIMIT);
   }
-  return m_config.max_rollback;
+  return window;
+}
+
+void Session::SetPredictionWindow(int frames)
+{
+  m_config.prediction_window = std::clamp(frames, 1, m_config.max_rollback);
 }
 
 bool Session::LateSeat(int seat) const

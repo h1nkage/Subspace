@@ -186,6 +186,7 @@ void ForEachUniversalSetting(F&& f)
   f(Config::MAIN_AUDIO_BUFFER_SIZE, Config::MAIN_AUDIO_BUFFER_SIZE.GetDefaultValue());
   f(Config::GFX_HACK_VERTEX_ROUNDING, false);
   f(Config::GFX_WIDESCREEN_HACK, false);
+  f(Config::GFX_ASPECT_RATIO, AspectMode::Auto);
   f(Config::GFX_DISABLE_FOG, false);
   f(Config::GFX_ENABLE_WIREFRAME, false);
   f(Config::GFX_TEXFMT_OVERLAY_ENABLE, false);

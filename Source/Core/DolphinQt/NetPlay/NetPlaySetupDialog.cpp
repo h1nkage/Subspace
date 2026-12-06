@@ -31,7 +31,7 @@
 NetPlaySetupDialog::NetPlaySetupDialog(const GameListModel& game_list_model, QWidget* parent)
     : QDialog(parent), m_game_list_model(game_list_model)
 {
-  setWindowTitle(tr("NetPlay Setup"));
+  setWindowTitle(tr("With Friends"));
 
   CreateMainLayout();
 

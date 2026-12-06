@@ -66,6 +66,9 @@ public:
   void OnPlayerConnect(const std::string& player) override;
   void OnPlayerDisconnect(const std::string& player) override;
   void OnPadBufferChanged(u32 buffer) override;
+  void OnRollbackFramesChanged(u32 frames, bool chosen) override;
+  void ShowRollback(int frames, bool chosen);
+  void AnnounceRollback();
   void OnHostInputAuthorityChanged(bool enabled) override;
   void OnDesync(u32 frame, const std::string& player) override;
   void OnConnectionLost() override;
@@ -105,6 +108,12 @@ public:
   void OrcaDelay(u32 frames, s32 at) override;
   int OwnBuffer() const;
   void SendOrcaBuffer();
+  void SendOrcaRollback();
+  void FitOwnBuffer();
+  void ApplyOverrides();
+  void UpdateOverrideWidgets();
+  int AutoFloor() const;
+  int AutoReduction() const;
   void SendOrcaVolume(bool force);
   void SendOrcaMusic(bool force);
   void SendOrcaVoices(bool force);
@@ -158,6 +167,13 @@ private:
   QMenu* m_other_menu;
   QPushButton* m_game_button;
   QPushButton* m_start_button;
+  QPushButton* m_overrides_button;
+  QDialog* m_overrides_dialog;
+  QCheckBox* m_overrides_check;
+  QLabel* m_auto_mode_label;
+  QComboBox* m_auto_mode_box;
+  QLabel* m_rollback_label;
+  QSpinBox* m_rollback_box;
   QLabel* m_buffer_label;
   QSpinBox* m_buffer_size_box;
   QLabel* m_own_buffer_label;
@@ -194,13 +210,19 @@ private:
   bool m_is_copy_button_retry = false;
   bool m_got_stop_request = true;
   int m_buffer_size = 0;
+  int m_rollback_frames = 5;
+  bool m_rollback_chosen = false;
+  int m_rollback_announced = 5;
+  bool m_rollback_announced_chosen = false;
   int m_player_count = 0;
   int m_old_player_count = 0;
   bool m_host_input_authority = false;
 
   StartGameCallback m_start_game_callback;
   QProcess* m_orca_process = nullptr;
-  int m_orca_delay_sent = -1;
+  int m_orca_rollback_sent = -1;
+  bool m_orca_rollback_chosen_sent = false;
+  QString m_orca_buffer_sent;
   int m_orca_volume_sent = -1;
   int m_orca_music_sent = -1;
   int m_orca_voices_sent = -1;

@@ -650,6 +650,8 @@ add_library(core
   Orca/Games/Brawl/OnlineSeats.h
   Orca/UX/LoadCover.cpp
   Orca/UX/LoadCover.h
+  Orca/Pf.cpp
+  Orca/Pf.h
   Orca/UX/Overlay.cpp
   Orca/UX/Overlay.h
   Orca/UX/Probe.cpp

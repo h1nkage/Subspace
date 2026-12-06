@@ -51,8 +51,10 @@ private:
 
   QAction* m_open_action;
   QAction* m_replays_action;
+  QAction* m_textures_action;
   QAction* m_netplay_action;
   QAction* m_match_action;
+  QAction* m_ladder_action;
   QAction* m_pause_play_action;
   QAction* m_stop_action;
   QAction* m_fullscreen_action;

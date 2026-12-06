@@ -68,6 +68,7 @@
 #include "Core/NetPlayClient.h"
 #include "Core/NetPlayProto.h"
 #include "Core/NetPlayServer.h"
+#include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/Orca/Music.h"
 #include "Core/Orca/Voices.h"
 #include "Core/State.h"
@@ -237,6 +238,8 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
     if (QDir(games).exists())
       Settings::Instance().AddPath(games);
   }
+
+  Orca::UX::ReplayCapture::MoveOldReplays();
 
   CreateComponents();
 

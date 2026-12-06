@@ -24,6 +24,44 @@ namespace Orca::BootMemory
 namespace
 {
 std::atomic<bool> s_first_frame{false};
+
+#ifdef _WIN32
+void LogMemoryIntegrity()
+{
+  struct CodeIntegrityInformation
+  {
+    ULONG length;
+    ULONG options;
+  };
+  constexpr int SYSTEM_CODE_INTEGRITY_INFORMATION = 103;
+  constexpr ULONG HVCI_KMCI_ENABLED = 0x400;
+  using QuerySystemInformation = LONG(WINAPI*)(int, void*, ULONG, ULONG*);
+  const char* running = "unknown";
+  if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
+  {
+    const auto query = reinterpret_cast<QuerySystemInformation>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQuerySystemInformation")));
+    CodeIntegrityInformation info{sizeof(info), 0};
+    if (query && query(SYSTEM_CODE_INTEGRITY_INFORMATION, &info, sizeof(info), nullptr) >= 0)
+      running = (info.options & HVCI_KMCI_ENABLED) ? "on" : "off";
+  }
+  DWORD enabled = 0;
+  DWORD size = sizeof(enabled);
+  const bool set =
+      RegGetValueW(HKEY_LOCAL_MACHINE,
+                   L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\"
+                   L"HypervisorEnforcedCodeIntegrity",
+                   L"Enabled", RRF_RT_REG_DWORD, nullptr, &enabled, &size) == ERROR_SUCCESS;
+  char line[120];
+  std::snprintf(line, sizeof(line), "memory integrity: %s (setting %s)", running,
+                set ? (enabled ? "on" : "off") : "not set");
+  if (auto* const logs = Common::Log::LogManager::GetInstance())
+  {
+    logs->LogWithFullPath(Common::Log::LogLevel::LNOTICE, Common::Log::LogType::ROLLBACK,
+                          "Orca/BootMemory.cpp", 0, line);
+  }
+}
+#endif
 }
 
 void BeginBoot()
@@ -31,6 +69,7 @@ void BeginBoot()
   s_first_frame.store(false, std::memory_order_relaxed);
   LogMemory();
 #ifdef _WIN32
+  LogMemoryIntegrity();
   GpuDiagnostics::ResetScene();
 #endif
 }

@@ -940,10 +940,13 @@ void JitArm64::DumpCode(const u8* start, const u8* end)
 void JitArm64::Run()
 {
   ProtectStack();
-  m_system.GetJitInterface().UpdateMembase();
 
   CompiledCode pExecAddr = (CompiledCode)enter_code;
-  pExecAddr();
+  do
+  {
+    m_system.GetJitInterface().UpdateMembase();
+    pExecAddr();
+  } while (CoreTiming::RunPreciseViTail());
 
   UnprotectStack();
 }

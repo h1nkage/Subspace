@@ -3964,8 +3964,6 @@ struct RelayRoom::Impl
                     n, v.out, v.why.empty() ? "" : fmt::format(",\"why\":\"{}\"", v.why), Score(),
                     d.empty() ? "" : ",\"d\":" + d));
     const std::string score = Score();
-    const int mine = tally.Wins(MyScoreId()), theirs = tally.Wins(TheirScoreId());
-    Orca::UX::ShowToast(Orca::UX::RankedSet::ResultToast(v.out, mine, theirs));
     NOTICE_LOG_FMT(NETPLAY, "Orca room: game {} {} for this player, set {}", id, v.out, score);
     if (end && !finish_sent && !verdicts_seen.contains(match + "/$final"))
       SendFinish(current_match, end->winner, end->why);

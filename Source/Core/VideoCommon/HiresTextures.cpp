@@ -19,6 +19,7 @@
 #include "Common/StringUtil.h"
 #include "Core/ConfigManager.h"
 #include "Core/Orca/Profile.h"
+#include "Core/Orca/Pf.h"
 #include "Core/System.h"
 #include "VideoCommon/Assets/DirectFilesystemAssetLibrary.h"
 #include "VideoCommon/OnScreenDisplay.h"
@@ -189,10 +190,25 @@ void HiresTexture::Update()
   }
 
   const std::vector<std::string> game_ids = SConfig::GetInstance().GetGameIDsForTextures();
-  const std::set<std::string> user_directories =
-      mod_session ? std::set<std::string>{} :
-                    GetTextureDirectoriesForFirstMatchingGameId(
-                        File::GetUserPath(D_HIRESTEXTURES_IDX), game_ids);
+  const std::string player_textures = Orca::GetEnv("ORCA_PLAYER_TEXTURES");
+  std::set<std::string> user_directories;
+  if (!mod_session)
+  {
+    if (player_textures.empty())
+    {
+      user_directories = GetTextureDirectoriesForFirstMatchingGameId(
+          File::GetUserPath(D_HIRESTEXTURES_IDX), game_ids);
+    }
+    if (player_textures != "off")
+    {
+      for (const std::string& id : game_ids)
+      {
+        const std::string load = File::GetExeDirectory() + "/Textures/" + id + "/Load/";
+        if (File::IsDirectory(load))
+          user_directories.insert(load);
+      }
+    }
+  }
   std::set<std::string> orca_directories;
   if (const Orca::Profile* profile = Orca::ActiveProfile();
       profile && profile->mod && !profile->mod->EngineTextures())
@@ -248,6 +264,26 @@ void HiresTexture::Update()
         s_hires_texture_cache.insert_or_assign(hires_texture->GetId(), hires_texture);
       else
         s_hires_texture_cache.try_emplace(hires_texture->GetId(), hires_texture);
+    }
+  }
+
+  if (!mod_session)
+  {
+    for (Orca::Pf::Texture& pf : Orca::Pf::Build())
+    {
+      for (const std::string& id : pf.ids)
+      {
+        if (!s_hires_texture_id_to_arbmipmap.emplace(id, false).second)
+          continue;
+        s_file_library->SetAssetIDMapData(
+            id, std::map<std::string, std::filesystem::path>{{"texture", StringToPath(pf.path)}});
+        if (g_ActiveConfig.bCacheHiresTextures)
+        {
+          auto hires_texture = std::make_shared<HiresTexture>(false, std::string(id));
+          static_cast<void>(hires_texture->LoadTexture());
+          s_hires_texture_cache.try_emplace(hires_texture->GetId(), hires_texture);
+        }
+      }
     }
   }
 

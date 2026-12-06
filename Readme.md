@@ -82,7 +82,6 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - Linux support
 - Wiimote + Nunchuk support
 - Allow disconnected player(s) to rejoin mid-game and not just on menus 
-
 - Fix bugs
 
 

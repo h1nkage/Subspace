@@ -64,8 +64,9 @@ public:
   static constexpr double PERF_HOLD_MS = 2000;
   static constexpr int PERF_OK_FPS = 59;
   static constexpr double PERF_OK_FRAME_MS = 20;
-  static constexpr int PERF_BAD_FPS = 50;
+  static constexpr int PERF_BAD_FPS = 57;
   static constexpr double PERF_BAD_FRAME_MS = 2000.0 / 60;
+  static constexpr int PERF_BAD_HITCHES = 3;
   static constexpr int PERF_MAX_UNSHOWN = 60;
 
   static constexpr double CHAT_MS = 8000;

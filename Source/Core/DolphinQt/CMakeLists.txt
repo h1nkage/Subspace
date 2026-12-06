@@ -315,6 +315,8 @@ add_executable(dolphin-emu
   NetPlay/GameDigestDialog.h
   NetPlay/GameListDialog.cpp
   NetPlay/GameListDialog.h
+  NetPlay/LadderDialog.cpp
+  NetPlay/LadderDialog.h
   NetPlay/MatchDialog.cpp
   NetPlay/MatchDialog.h
   NetPlay/ClickBlurLabel.cpp

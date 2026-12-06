@@ -127,11 +127,11 @@ std::string HudName(std::string_view name)
   return std::string(first) + (at_space ? "" : "-") + "\n" + std::string(second);
 }
 
-Signal LevelOf(int fps, bool hitch, bool late)
+Signal LevelOf(int fps, int hitches)
 {
-  if (fps < OverlayModel::PERF_BAD_FPS || hitch)
+  if (fps < OverlayModel::PERF_BAD_FPS || hitches >= OverlayModel::PERF_BAD_HITCHES)
     return Signal::Bad;
-  if (fps < OverlayModel::PERF_OK_FPS || late)
+  if (fps < OverlayModel::PERF_OK_FPS)
     return Signal::Ok;
   return Signal::Good;
 }
@@ -343,12 +343,15 @@ void OverlayModel::Meter(double now_ms, Stats stats, Perf perf, Frame* f) const
   if (perf == Perf::Off || m_first_frame < 0 || now < m_first_frame + PERF_WINDOW_MS)
     return;
   std::size_t first = 0;
-  std::ptrdiff_t hitch = -1, late = -1;
+  int hitches = 0;
   const auto level_at = [&](std::size_t end, double t) {
     while (first < end && m_frames[first].first <= t - PERF_WINDOW_MS)
+    {
+      if (m_frames[first].second > PERF_BAD_FRAME_MS)
+        --hitches;
       ++first;
-    const auto oldest = static_cast<std::ptrdiff_t>(first);
-    return LevelOf(static_cast<int>(end - first), hitch >= oldest, late >= oldest);
+    }
+    return LevelOf(static_cast<int>(end - first), hitches);
   };
   Signal level = Signal::Good;
   std::size_t end = 0;
@@ -356,9 +359,7 @@ void OverlayModel::Meter(double now_ms, Stats stats, Perf perf, Frame* f) const
   {
     const auto [at, ms] = m_frames[end];
     if (ms > PERF_BAD_FRAME_MS)
-      hitch = static_cast<std::ptrdiff_t>(end);
-    if (ms > PERF_OK_FRAME_MS)
-      late = static_cast<std::ptrdiff_t>(end);
+      ++hitches;
     if (at > now - PERF_HOLD_MS && at >= m_first_frame + PERF_WINDOW_MS)
       level = Worse(level, level_at(end + 1, at));
   }
@@ -367,8 +368,7 @@ void OverlayModel::Meter(double now_ms, Stats stats, Perf perf, Frame* f) const
   double longest_ms = std::max(0.0, now - m_last_frame);
   for (std::size_t i = first; i < end; ++i)
     longest_ms = std::max(longest_ms, m_frames[i].second);
-  f->perf_level = Worse(level, LevelOf(fps, longest_ms > PERF_BAD_FRAME_MS,
-                                       longest_ms > PERF_OK_FRAME_MS));
+  f->perf_level = Worse(level, LevelOf(fps, hitches + (now - m_last_frame > PERF_BAD_FRAME_MS ? 1 : 0)));
   f->perf = fmt::format("{} fps · {:.0f} ms", fps, longest_ms);
   f->perf_fps = fmt::format("{} fps", fps);
   f->perf_ms = fmt::format("{:.0f} ms", longest_ms);

@@ -50,6 +50,7 @@ IPC_HLE_PERIOD: For the Wii Remote this is the call schedule:
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/DSPEmulator.h"
 #include "Core/HW/AudioInterface.h"
 #include "Core/HW/DSP.h"
@@ -121,8 +122,31 @@ void SystemTimersManager::VICallback(Core::System& system, u64 userdata, s64 cyc
   auto& core_timing = system.GetCoreTiming();
   auto& vi = system.GetVideoInterface();
   vi.Update(core_timing.GetTicks() - cycles_late);
-  core_timing.ScheduleEvent(vi.GetTicksPerHalfLine() - cycles_late,
+  const s64 half_line_ticks = vi.GetTicksPerHalfLine();
+  if (Rollback::ConsumePreciseViGuardRequest())
+  {
+    constexpr s64 GUARD_TICKS = 1024;
+    core_timing.ScheduleEvent(std::max<s64>(0, half_line_ticks - GUARD_TICKS - cycles_late),
+                              system.GetSystemTimers().m_event_type_vi_guard);
+  }
+  if (vi.IsNextHalfLineFirstSIPollOfField() && Rollback::ViBoundaryRunning())
+  {
+    core_timing.ScheduleEvent(half_line_ticks - cycles_late,
+                              system.GetSystemTimers().m_event_type_vi_pre_boundary);
+  }
+  core_timing.ScheduleEvent(half_line_ticks - cycles_late,
                             system.GetSystemTimers().m_event_type_vi);
+}
+
+void SystemTimersManager::ViPreBoundaryCallback(Core::System& system, u64 userdata,
+                                                s64 cycles_late)
+{
+  Rollback::SignalViBoundary();
+}
+
+void SystemTimersManager::ViGuardCallback(Core::System& system, u64 userdata, s64 cycles_late)
+{
+  Rollback::ArmPreciseViTailFromGuard();
 }
 
 void SystemTimersManager::DecrementerCallback(Core::System& system, u64 userdata, s64 cycles_late)
@@ -267,6 +291,9 @@ void SystemTimersManager::Init()
 
   m_event_type_decrementer = core_timing.RegisterEvent("DecCallback", DecrementerCallback);
   m_event_type_vi = core_timing.RegisterEvent("VICallback", VICallback);
+  m_event_type_vi_guard = core_timing.RegisterEvent("RollbackViGuard", ViGuardCallback);
+  m_event_type_vi_pre_boundary =
+      core_timing.RegisterEvent("RollbackViPreBoundary", ViPreBoundaryCallback);
   m_event_type_dsp = core_timing.RegisterEvent("DSPCallback", DSPCallback);
   m_event_type_audio_dma = core_timing.RegisterEvent("AudioDMACallback", AudioDMACallback);
   m_event_type_ipc_hle =

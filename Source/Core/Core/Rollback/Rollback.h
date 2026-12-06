@@ -94,6 +94,16 @@ std::optional<GCPadStatus> RawInputOverride(int port);
 
 void OnFrameBoundary(const Core::CPUThreadGuard& guard);
 void OnScreenRefresh();
+bool ViBoundaryActive();
+bool ViBoundaryRunning();
+void SignalViBoundary();
+bool IsViBoundaryPending();
+void RunPendingViBoundary(Core::System& system);
+void UpdatePreciseViTailArm(bool next_is_begin_field);
+bool ConsumePreciseViGuardRequest();
+void ArmPreciseViTailFromGuard();
+bool IsPreciseViTailArmed();
+void NoteViTailSteps(u64 steps);
 u64 HostFloatControlForTests();
 double LastFrameHeldMs();
 int LastFrameHeldFrames();

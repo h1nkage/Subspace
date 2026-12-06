@@ -33,10 +33,10 @@ void DumpTexture(const ::AbstractTexture& texture, std::string basename, u32 lev
                  bool is_arbitrary)
 {
   const std::string dump_dir =
-      File::GetUserPath(D_DUMPTEXTURES_IDX) + SConfig::GetInstance().GetGameID();
+      File::GetExeDirectory() + "/Textures/" + SConfig::GetInstance().GetGameID() + "/Dump";
 
   if (!File::IsDirectory(dump_dir))
-    File::CreateDir(dump_dir);
+    File::CreateFullPath(dump_dir + "/");
 
   const std::string name = BuildDumpTextureFilename(std::move(basename), level, is_arbitrary);
   const std::string filename = fmt::format("{}/{}.png", dump_dir, name);
@@ -51,12 +51,12 @@ void TextureDumper::DumpTexture(const ::AbstractTexture& texture, std::string ba
                                 bool is_arbitrary)
 {
   const std::string dump_dir =
-      File::GetUserPath(D_DUMPTEXTURES_IDX) + SConfig::GetInstance().GetGameID();
+      File::GetExeDirectory() + "/Textures/" + SConfig::GetInstance().GetGameID() + "/Dump";
 
   if (m_dumped_textures.empty())
   {
     if (!File::IsDirectory(dump_dir))
-      File::CreateDir(dump_dir);
+      File::CreateFullPath(dump_dir + "/");
 
     for (auto& filename : Common::DoFileSearch(dump_dir, ".png", true))
     {

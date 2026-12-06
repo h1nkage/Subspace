@@ -24,6 +24,8 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QCheckBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTableWidget>
@@ -109,7 +111,7 @@ NetPlayDialog::NetPlayDialog(const GameListModel& game_list_model,
     : QDialog(parent), m_game_list_model(game_list_model),
       m_start_game_callback(std::move(start_game_callback))
 {
-  setWindowTitle(tr("NetPlay"));
+  setWindowTitle(tr("With Friends"));
   setWindowIcon(Resources::GetAppIcon());
 
   m_pad_mapping = new PadMappingDialog(this);
@@ -144,17 +146,63 @@ void NetPlayDialog::CreateMainLayout()
   m_main_layout = new QGridLayout;
   m_game_button = new QPushButton;
   m_start_button = new QPushButton(tr("Start"));
+  m_rollback_box = new QSpinBox;
+  m_rollback_box->setMinimum(1);
+  m_rollback_box->setMaximum(10);
+  m_rollback_box->setValue(5);
+  m_rollback_box->setToolTip(
+      tr("How many frames the game may guess ahead of the other players' inputs before it pauses "
+         "to wait for them.\nLower: The game pauses during ping spikes to ensure "
+         "synchronization.\nHigher: The game continues through ping spikes, with bigger "
+         "corrections (characters may appear to \"teleport\")."));
+  m_rollback_label = new QLabel(tr("Rollback Frames:"));
+  m_rollback_label->setToolTip(m_rollback_box->toolTip());
   m_buffer_size_box = new QSpinBox;
   m_buffer_size_box->setMinimum(1);
   m_buffer_size_box->setMaximum(12);
-  m_buffer_label = new QLabel(tr("Min Buffer:"));
+  m_buffer_size_box->setToolTip(
+      tr("The lowest input delay that anyone in the room plays at. Set by the host."));
+  m_buffer_label = new QLabel(tr("Min Buffer Frames:"));
+  m_buffer_label->setToolTip(m_buffer_size_box->toolTip());
   m_own_buffer_box = new QSpinBox;
   m_own_buffer_box->setMinimum(1);
   m_own_buffer_box->setMaximum(12);
   m_own_buffer_box->setToolTip(
-      tr("Your own input delay in frames. You play at this or the room's minimum, whichever is "
-         "higher. 2 suits most connections up to about 130 ms of ping."));
-  m_own_buffer_label = new QLabel(tr("My Buffer:"));
+      tr("Your own input delay. You play at this or the room's Min Buffer Frames, whichever is "
+         "higher. A higher buffer means fewer rollbacks, but more delay."));
+  m_own_buffer_label = new QLabel(tr("My Buffer Frames:"));
+  m_own_buffer_label->setToolTip(m_own_buffer_box->toolTip());
+  m_overrides_button = new QPushButton(tr("Overrides"));
+  m_overrides_dialog = new QDialog(this);
+  m_overrides_dialog->setWindowTitle(tr("Overrides"));
+  m_overrides_check = new QCheckBox(tr("Override automatic settings"));
+  m_overrides_check->setToolTip(
+      tr("Off: Rollback Frames starts at 5, and each player's buffer is calculated from their ping "
+         "when the game starts.\nOn: The numbers below are used.\nRollback Frames and Min Buffer "
+         "Frames are set by the host."));
+  m_auto_mode_label = new QLabel(tr("Auto Buffer Frames:"));
+  m_auto_mode_box = new QComboBox;
+  m_auto_mode_box->addItem(tr("High"));
+  m_auto_mode_box->addItem(tr("Average"));
+  m_auto_mode_box->addItem(tr("Low"));
+  m_auto_mode_box->setCurrentIndex(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_AUTO_MODE), 0, 2));
+  m_auto_mode_box->setToolTip(
+      tr("Buffer at 100 / 150 / 200 ms ping:\nHigh: 1 / 3 / 4 frames. The fewest rollbacks; best "
+         "for weaker PCs.\nAverage: 1 / 2 / 3 frames.\nLow: 1 / 1 / 2 frames. The least "
+         "delay and the most rollbacks.\nNever goes below the room's Min Buffer Frames."));
+  m_auto_mode_label->setToolTip(m_auto_mode_box->toolTip());
+  {
+    auto* form = new QFormLayout;
+    form->addRow(m_overrides_check);
+    form->addRow(m_auto_mode_label, m_auto_mode_box);
+    form->addRow(m_rollback_label, m_rollback_box);
+    form->addRow(m_buffer_label, m_buffer_size_box);
+    form->addRow(m_own_buffer_label, m_own_buffer_box);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    connect(buttons, &QDialogButtonBox::rejected, m_overrides_dialog, &QDialog::reject);
+    form->addRow(buttons);
+    m_overrides_dialog->setLayout(form);
+  }
   m_quit_button = new QPushButton(tr("Quit"));
   m_splitter = new QSplitter(Qt::Horizontal);
   m_menu_bar = new QMenuBar(this);
@@ -273,12 +321,9 @@ void NetPlayDialog::CreateMainLayout()
   auto* options_widget = new QGridLayout;
 
   options_widget->addWidget(m_start_button, 0, 0, Qt::AlignVCenter);
-  options_widget->addWidget(m_buffer_label, 0, 1, Qt::AlignVCenter);
-  options_widget->addWidget(m_buffer_size_box, 0, 2, Qt::AlignVCenter);
-  options_widget->addWidget(m_own_buffer_label, 0, 3, Qt::AlignVCenter);
-  options_widget->addWidget(m_own_buffer_box, 0, 4, Qt::AlignVCenter);
-  options_widget->addWidget(m_quit_button, 0, 5, Qt::AlignVCenter | Qt::AlignRight);
-  options_widget->setColumnStretch(5, 1000);
+  options_widget->addWidget(m_overrides_button, 0, 1, Qt::AlignVCenter);
+  options_widget->addWidget(m_quit_button, 0, 2, Qt::AlignVCenter | Qt::AlignRight);
+  options_widget->setColumnStretch(2, 1000);
 
   m_main_layout->addLayout(options_widget, 2, 0, 1, -1, Qt::AlignRight);
   m_main_layout->setRowStretch(1, 1000);
@@ -388,7 +433,33 @@ void NetPlayDialog::ConnectWidgets()
       client->AdjustPadBufferSize(value);
   });
 
+  connect(m_overrides_button, &QPushButton::clicked, this, [this] {
+    m_overrides_dialog->show();
+    m_overrides_dialog->raise();
+    m_overrides_dialog->activateWindow();
+  });
+
+  connect(m_auto_mode_box, &QComboBox::currentIndexChanged, this, [this](int index) {
+    Config::SetBase(Config::NETPLAY_SUBSPACE_AUTO_MODE, std::clamp(index, 0, 2));
+    SendOrcaBuffer();
+  });
+
+  connect(m_overrides_check, &QCheckBox::toggled, this, [this](bool on) {
+    Config::SetBase(Config::NETPLAY_SUBSPACE_OVERRIDES, on);
+    ApplyOverrides();
+  });
+
+  connect(m_rollback_box, &QSpinBox::valueChanged, this, [this](int value) {
+    const auto server = Settings::Instance().GetNetPlayServer();
+    if (!server || !Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES))
+      return;
+    Config::SetBase(Config::NETPLAY_SUBSPACE_ROLLBACK, value);
+    server->AdjustRollbackFrames(static_cast<unsigned int>(value), true);
+  });
+
   connect(m_own_buffer_box, &QSpinBox::valueChanged, this, [this](int value) {
+    if (!Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES) || value < 1)
+      return;
     Config::SetBase(Config::NETPLAY_SUBSPACE_BUFFER, value);
     SendOrcaBuffer();
   });
@@ -557,6 +628,7 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
   m_use_traversal = use_traversal;
   m_buffer_size = 0;
   m_old_player_count = 0;
+  m_own_buffer_box->setMinimum(1);
 
   m_room_box->clear();
   m_chat_edit->clear();
@@ -585,6 +657,11 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
 #else
   m_hide_remote_gbas_action->setVisible(false);
 #endif
+  {
+    const QSignalBlocker blocker(m_overrides_check);
+    m_overrides_check->setChecked(Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES));
+  }
+  ApplyOverrides();
   m_start_button->setHidden(!is_hosting);
   m_kick_button->setHidden(!is_hosting);
   m_assign_ports_button->setHidden(!is_hosting);
@@ -665,6 +742,8 @@ void NetPlayDialog::UpdateGUI()
     QApplication::alert(this);
 
   m_player_count = static_cast<int>(players.size());
+  ShowRollback(m_rollback_frames, m_rollback_chosen);
+  AnnounceRollback();
 
   const int selection_pid = m_players_list->currentItem() ?
                                 m_players_list->currentItem()->data(Qt::UserRole).toInt() :
@@ -957,13 +1036,131 @@ void NetPlayDialog::OnPadBufferChanged(u32 buffer)
     const QSignalBlocker blocker(m_buffer_size_box);
     m_buffer_size_box->setValue(buffer);
   });
-  DisplayMessage(m_host_input_authority ? tr("Max buffer size changed to %1").arg(buffer) :
-                                          tr("Minimum buffer changed to %1").arg(buffer),
-                 "darkcyan");
+  if (static_cast<int>(buffer) != m_buffer_size)
+  {
+    DisplayMessage(m_host_input_authority ? tr("Max buffer size changed to %1").arg(buffer) :
+                                            tr("Minimum buffer changed to %1").arg(buffer),
+                   "darkcyan");
+  }
 
   m_buffer_size = static_cast<int>(buffer);
 
-  QueueOnObject(this, [this] { SendOrcaBuffer(); });
+  QueueOnObject(this, [this] {
+    FitOwnBuffer();
+    SendOrcaBuffer();
+  });
+}
+
+int NetPlayDialog::AutoReduction() const
+{
+  return 2 + std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_AUTO_MODE), 0, 2);
+}
+
+int NetPlayDialog::AutoFloor() const
+{
+  return m_host_input_authority ? 1 : std::clamp(m_buffer_size, 1, 12);
+}
+
+void NetPlayDialog::ApplyOverrides()
+{
+  const bool overrides = Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES);
+  if (const auto server = Settings::Instance().GetNetPlayServer())
+  {
+    const int frames =
+        overrides ? std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_ROLLBACK), 1, 10) : 5;
+    ShowRollback(frames, overrides);
+    server->AdjustRollbackFrames(static_cast<unsigned int>(frames), overrides);
+    if (!m_host_input_authority)
+    {
+      const int min_buffer =
+          overrides ? std::clamp(static_cast<int>(Config::Get(Config::NETPLAY_BUFFER_SIZE)), 1, 12) : 1;
+      {
+        const QSignalBlocker blocker(m_buffer_size_box);
+        m_buffer_size_box->setValue(min_buffer);
+      }
+      server->AdjustPadBufferSize(static_cast<unsigned int>(min_buffer));
+    }
+  }
+  UpdateOverrideWidgets();
+  SendOrcaBuffer();
+}
+
+void NetPlayDialog::UpdateOverrideWidgets()
+{
+  const bool overrides = Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES);
+  const bool hosting = IsHosting();
+  m_rollback_box->setEnabled(hosting && overrides);
+  m_rollback_label->setEnabled(hosting && overrides);
+  m_buffer_size_box->setEnabled(hosting && overrides && !m_host_input_authority);
+  m_buffer_label->setEnabled(hosting && overrides && !m_host_input_authority);
+  m_own_buffer_box->setEnabled(overrides);
+  m_own_buffer_label->setEnabled(overrides);
+  m_auto_mode_box->setEnabled(!overrides);
+  m_auto_mode_label->setEnabled(!overrides);
+  FitOwnBuffer();
+}
+
+void NetPlayDialog::FitOwnBuffer()
+{
+  if (!Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES))
+  {
+    const QSignalBlocker blocker(m_own_buffer_box);
+    m_own_buffer_box->setMinimum(0);
+    m_own_buffer_box->setSpecialValueText(tr("Auto"));
+    m_own_buffer_box->setValue(0);
+    return;
+  }
+  const int floor = AutoFloor();
+  const QSignalBlocker blocker(m_own_buffer_box);
+  m_own_buffer_box->setSpecialValueText(QString());
+  m_own_buffer_box->setMinimum(floor);
+  m_own_buffer_box->setValue(
+      std::max(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_BUFFER), 1, 12), floor));
+}
+
+void NetPlayDialog::OnRollbackFramesChanged(u32 frames, bool chosen)
+{
+  QueueOnObject(this, [this, frames, chosen] {
+    m_rollback_frames = static_cast<int>(frames);
+    m_rollback_chosen = chosen;
+    ShowRollback(m_rollback_frames, chosen);
+    AnnounceRollback();
+    SendOrcaRollback();
+  });
+}
+
+void NetPlayDialog::AnnounceRollback()
+{
+  const int shown = !m_rollback_chosen && m_player_count > 2 ? 10 : m_rollback_frames;
+  if (shown == m_rollback_announced && m_rollback_chosen == m_rollback_announced_chosen)
+    return;
+  m_rollback_announced = shown;
+  m_rollback_announced_chosen = m_rollback_chosen;
+  DisplayMessage(m_rollback_chosen ? tr("Rollback set to %1").arg(shown) :
+                                     tr("Rollback calculated to %1").arg(shown),
+                 "darkcyan");
+}
+
+void NetPlayDialog::ShowRollback(int frames, bool chosen)
+{
+  const QSignalBlocker blocker(m_rollback_box);
+  m_rollback_box->setValue(!chosen && m_player_count > 2 ? 10 : frames);
+}
+
+void NetPlayDialog::SendOrcaRollback()
+{
+  if (!m_orca_process || m_orca_process->state() != QProcess::Running ||
+      (m_rollback_frames == m_orca_rollback_sent &&
+       m_rollback_chosen == m_orca_rollback_chosen_sent))
+  {
+    return;
+  }
+  m_orca_rollback_sent = m_rollback_frames;
+  m_orca_rollback_chosen_sent = m_rollback_chosen;
+  m_orca_process->write(QStringLiteral("rollback %1%2\n")
+                            .arg(m_rollback_frames)
+                            .arg(m_rollback_chosen ? QStringLiteral(" chosen") : QString())
+                            .toUtf8());
 }
 
 int NetPlayDialog::OwnBuffer() const
@@ -973,14 +1170,16 @@ int NetPlayDialog::OwnBuffer() const
 
 void NetPlayDialog::SendOrcaBuffer()
 {
-  const int frames = OwnBuffer();
+  const QString command = Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES) ?
+                              QStringLiteral("delay %1").arg(OwnBuffer()) :
+                              QStringLiteral("autodelay %1 %2").arg(AutoFloor()).arg(AutoReduction());
   if (!m_orca_process || m_orca_process->state() != QProcess::Running ||
-      frames == m_orca_delay_sent)
+      command == m_orca_buffer_sent)
   {
     return;
   }
-  m_orca_delay_sent = frames;
-  m_orca_process->write(QStringLiteral("delay %1\n").arg(frames).toUtf8());
+  m_orca_buffer_sent = command;
+  m_orca_process->write((command + QStringLiteral("\n")).toUtf8());
 }
 
 void NetPlayDialog::SendOrcaShowPing(bool force)
@@ -1071,12 +1270,13 @@ void NetPlayDialog::OnHostInputAuthorityChanged(bool enabled)
       m_buffer_label->setHidden(!enable_buffer);
     }
 
-    m_buffer_label->setText(enabled ? tr("Max Buffer:") : tr("Min Buffer:"));
+    m_buffer_label->setText(enabled ? tr("Max Buffer:") : tr("Min Buffer Frames:"));
     if (enabled)
     {
       const QSignalBlocker blocker(m_buffer_size_box);
       m_buffer_size_box->setValue(Config::Get(Config::NETPLAY_CLIENT_BUFFER_SIZE));
     }
+    UpdateOverrideWidgets();
   });
 }
 
@@ -1318,7 +1518,7 @@ void NetPlayDialog::SaveSettings()
 
   if (m_host_input_authority)
     Config::SetBase(Config::NETPLAY_CLIENT_BUFFER_SIZE, m_buffer_size_box->value());
-  else
+  else if (Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES))
     Config::SetBase(Config::NETPLAY_BUFFER_SIZE, m_buffer_size_box->value());
 
   const bool write_savedata = m_savedata_load_and_write_action->isChecked();
@@ -1497,14 +1697,29 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
                                                         QStringLiteral("off"));
   env.insert(QStringLiteral("SUBSPACE_JP_VOICES_FILE"),
              QString::fromStdString(File::GetUserPath(D_USER_IDX) + "jp-voices.brsar"));
-  m_orca_delay_sent = OwnBuffer();
-  env.insert(QStringLiteral("ORCA_INPUT_DELAY"), QString::number(m_orca_delay_sent));
+  if (Config::Get(Config::NETPLAY_SUBSPACE_OVERRIDES))
+  {
+    m_orca_buffer_sent = QStringLiteral("delay %1").arg(OwnBuffer());
+    env.insert(QStringLiteral("ORCA_INPUT_DELAY"), QString::number(OwnBuffer()));
+  }
+  else
+  {
+    m_orca_buffer_sent = QStringLiteral("autodelay %1 %2").arg(AutoFloor()).arg(AutoReduction());
+    env.insert(QStringLiteral("ORCA_AUTO_DELAY_REDUCTION"), QString::number(AutoReduction()));
+    env.insert(QStringLiteral("ORCA_INPUT_DELAY"), QStringLiteral("auto"));
+    env.insert(QStringLiteral("ORCA_AUTO_DELAY_MIN"), QString::number(AutoFloor()));
+  }
+  m_orca_rollback_sent = m_rollback_frames;
+  m_orca_rollback_chosen_sent = m_rollback_chosen;
+  env.insert(QStringLiteral("ORCA_ROLLBACK_FRAMES"), QString::number(m_orca_rollback_sent));
+  env.insert(QStringLiteral("ORCA_ROLLBACK_CHOSEN"),
+             m_rollback_chosen ? QStringLiteral("1") : QStringLiteral("0"));
+  env.insert(QStringLiteral("ORCA_REPLAY_KIND"), QStringLiteral("friends"));
   m_orca_process->setProcessEnvironment(env);
 
   // The engine's output goes to Logs/orca-engine.log, and its "orca error <code> <sentence>" line,
   // if any, becomes the lobby's message when the game closes.
-  m_orca_log = std::make_unique<QFile>(
-      QString::fromStdString(File::GetUserPath(D_LOGS_IDX) + "orca-engine.log"));
+  m_orca_log = std::make_unique<QFile>(OrcaEngine::NextLogPath());
   if (!m_orca_log->open(QIODevice::WriteOnly | QIODevice::Truncate))
     m_orca_log.reset();
   m_orca_output.clear();

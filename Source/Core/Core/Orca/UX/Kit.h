@@ -61,6 +61,7 @@ TextLook LabelLook(float unit, float size = 3.0f);
 TextLook TitleLook(float unit, float size = 5.0f);
 
 void SetGameDisc(std::string path);
+std::string GameDisc();
 void BeginFrame();
 void ReleaseGpu();
 void Shutdown();

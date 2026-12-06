@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <string>
 #include <system_error>
 #include <vector>
 
@@ -13,10 +14,12 @@
 #include <QIcon>
 #include <QUrl>
 
+#include "Common/FileUtil.h"
 #include "Core/Core.h"
 #include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/System.h"
 #include "DolphinQt/Host.h"
+#include "DolphinQt/NetPlay/LadderDialog.h"
 #include "DolphinQt/Resources.h"
 #include "DolphinQt/Settings.h"
 
@@ -116,7 +119,17 @@ void ToolBar::MakeActions()
   m_replays_action = addAction(tr("Replays"), [] {
     const std::string folder = Orca::UX::ReplayCapture::ReplayFolder();
     std::error_code ec;
+    std::filesystem::create_directories(folder + "/Friends", ec);
+    std::filesystem::create_directories(folder + "/Anyone/Casual", ec);
+    std::filesystem::create_directories(folder + "/Anyone/Ranked", ec);
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(folder)));
+  });
+  m_textures_action = addAction(tr("Textures"), [] {
+    const std::string game = File::GetExeDirectory() + "/Textures/RSBE01";
+    const std::string folder = game + "/Load";
+    std::error_code ec;
     std::filesystem::create_directories(folder, ec);
+    std::filesystem::create_directories(game + "/Dump", ec);
     QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(folder)));
   });
 
@@ -133,9 +146,19 @@ void ToolBar::MakeActions()
   m_config_action = addAction(tr("Settings"), this, &ToolBar::SettingsPressed);
   m_graphics_action = addAction(tr("Graphics"), this, &ToolBar::GraphicsPressed);
   m_controllers_action = addAction(tr("Controllers"), this, &ToolBar::ControllersPressed);
-  m_netplay_action = addAction(tr("NetPlay"), this, &ToolBar::NetPlayPressed);
-  m_match_action = addAction(tr("Matchmaking"), this, &ToolBar::FindMatchPressed);
-  m_match_action->setVisible(false);
+  m_netplay_action = addAction(tr("With Friends"), this, &ToolBar::NetPlayPressed);
+  m_match_action = addAction(tr("With Anyone"), this, &ToolBar::FindMatchPressed);
+  m_ladder_action = addAction(tr("Ladder"), [this] {
+    QWidget* const owner = window();
+    auto* dialog = owner->findChild<LadderDialog*>(QString(), Qt::FindDirectChildrenOnly);
+    if (!dialog)
+      dialog = new LadderDialog(owner);
+    if (dialog->isVisible())
+      dialog->Refresh();
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+  });
   m_pause_play_action->setVisible(false);
   m_stop_action->setVisible(false);
   m_graphics_action->setVisible(false);
@@ -143,7 +166,7 @@ void ToolBar::MakeActions()
   // Ensure every button has about the same width
   std::vector<QWidget*> items;
   for (const auto& action :
-       {m_open_action, m_replays_action, m_netplay_action, m_pause_play_action, m_stop_action, m_stop_action, m_fullscreen_action,
+       {m_open_action, m_replays_action, m_textures_action, m_netplay_action, m_match_action, m_ladder_action, m_pause_play_action, m_stop_action, m_stop_action, m_fullscreen_action,
         m_screenshot_action, m_config_action, m_graphics_action, m_controllers_action,
         m_step_action, m_step_over_action, m_step_out_action, m_skip_action, m_show_pc_action,
         m_set_pc_action})
@@ -189,8 +212,10 @@ void ToolBar::UpdateIcons()
 
   m_open_action->setIcon(Resources::GetThemeIcon("open"));
   m_replays_action->setIcon(Resources::GetThemeIcon("assembler_openasm"));
+  m_textures_action->setIcon(Resources::GetThemeIcon("assembler_new"));
   m_netplay_action->setIcon(Resources::GetThemeIcon("netplay"));
   m_match_action->setIcon(Resources::GetThemeIcon("match"));
+  m_ladder_action->setIcon(Resources::GetThemeIcon("browse"));
 
   const Core::State state = Core::GetState(Core::System::GetInstance());
   const bool playing = state != Core::State::Uninitialized && state != Core::State::Paused;

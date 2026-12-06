@@ -295,9 +295,9 @@ void MenuBar::AddToolsMenu()
 
   // Online play is Dolphin's NetPlay again: host or join a lobby (host code or IP); games with a
   // Subspace profile then play with rollback (Core/Orca/Local).
-  tools_menu->addAction(tr("Start &NetPlay..."), this, &MenuBar::StartNetPlay);
-  tools_menu->addAction(tr("Browse &NetPlay Sessions...."), this, &MenuBar::BrowseNetPlay);
-  tools_menu->addAction(tr("Ma&tchmaking..."), this, &MenuBar::FindMatch)->setVisible(false);
+  tools_menu->addAction(tr("&With Friends..."), this, &MenuBar::StartNetPlay);
+  tools_menu->addAction(tr("Browse &NetPlay Sessions...."), this, &MenuBar::BrowseNetPlay)->setVisible(false);
+  tools_menu->addAction(tr("With &Anyone..."), this, &MenuBar::FindMatch);
 
   tools_menu->addSeparator();
 

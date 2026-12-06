@@ -193,6 +193,7 @@ enum class MessageID : u8
   PowerButton = 0xA7,
   // A rollback room for Subspace engines, carried over this connection (Orca/Local).
   OrcaRoom = 0xA8,
+  OrcaRollback = 0xA9,
 
   TimeBase = 0xB0,
   DesyncDetected = 0xB1,

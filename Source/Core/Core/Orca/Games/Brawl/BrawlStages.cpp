@@ -335,7 +335,7 @@ void CursorPresses(const RS::Plan& plan, State* s, StageCursors::State* c, u32 p
     if ((pressed & StageCursors::BTN_A) && on == StageCursors::PAGE_BUTTON && c->page_turn == 0 &&
         may_turn)
     {
-      c->page_turn = static_cast<u8>(TURN_ON | port | (page & 1) << 1);
+      c->page_turn = static_cast<u8>(TURN_ON | port | (page & 3) << 1);
     }
     if (on >= 0 && my_turn && (pressed & StageCursors::BTN_X) &&
         (step->kind == RS::StepKind::Strike || step->kind == RS::StepKind::Ban))
@@ -444,7 +444,7 @@ void SelectFrame(GuestMemory& m, const View& v, State* s, bool casual)
       c.page_frames = static_cast<u8>(std::min(c.page_frames + 1, 255));
   }
   if (c.page_turn &&
-      ((page & 1) != static_cast<u32>((c.page_turn >> 1) & 1) || c.page_frames >= TURN_FRAMES ||
+      ((page & 3) != static_cast<u32>((c.page_turn >> 1) & 3) || c.page_frames >= TURN_FRAMES ||
        s->progress.picked >= 0))
   {
     c.page_turn = 0;

@@ -197,8 +197,7 @@ bool StartEngine(const std::string& replay, const std::string& disc, std::string
   process.setProgram(engine);
   process.setArguments({QStringLiteral("-u"), user, QStringLiteral("-e"),
                         QString::fromStdString(disc)});
-  process.setStandardOutputFile(
-      QString::fromStdString(File::GetUserPath(D_LOGS_IDX) + "orca-engine.log"));
+  process.setStandardOutputFile(OrcaEngine::NextLogPath());
   if (!process.startDetached())
   {
     *error = "the game engine didn't start";

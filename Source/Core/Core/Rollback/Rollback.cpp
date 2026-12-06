@@ -6,10 +6,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 
 #include <xxh3.h>
 
@@ -21,7 +26,9 @@
 
 #include "Common/FPURoundMode.h"
 #include "Common/Logging/Log.h"
+#include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/HW/DVD/DVDInterface.h"
 #include "Core/HW/GCPad.h"
 #include "Core/HW/Memmap.h"
 #include "Core/HW/SI/SI.h"
@@ -251,8 +258,25 @@ void SnapshotRing::Reset(Core::System& system)
     nand->JournalStop();
 }
 
+namespace
+{
+double s_probe_save_ms = 0;
+u64 s_probe_saves = 0;
+}
+
 bool SnapshotRing::Save(Core::System& system, s64 frame)
 {
+  const auto probe_start = std::chrono::steady_clock::now();
+  struct ProbeTimer
+  {
+    std::chrono::steady_clock::time_point start;
+    ~ProbeTimer()
+    {
+      s_probe_save_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      ++s_probe_saves;
+    }
+  } probe_timer{probe_start};
   Slot* slot = Find(frame);
   if (!slot)
   {
@@ -586,9 +610,242 @@ int LastFrameHeldFrames()
   return s_frame_held_frames;
 }
 
+namespace
+{
+std::atomic<bool> s_vi_pending{false};
+std::atomic<bool> s_vi_tail{false};
+std::atomic<bool> s_vi_guard_requested{false};
+bool s_hook_seen = false;
+bool s_hook_since_boundary = false;
+bool s_skip_render_on = false;
+bool s_skip_off_at_hook = false;
+u64 s_hook_hits = 0;
+u64 s_tail_steps = 0;
+
+struct ViWindow
+{
+  u64 fields = 0;
+  u64 hooks = 0;
+  u64 tail_steps = 0;
+  double throttle_ms = 0;
+  double step_ms = 0;
+  double max_step_ms = 0;
+  double slept_ms = 0;
+  std::chrono::steady_clock::time_point start{};
+};
+ViWindow s_vi_window;
+
+bool EnvOff(const char* name)
+{
+  const char* env = std::getenv(name);
+  return env && *env == '0';
+}
+
+bool ViBoundaryEnabled()
+{
+  static const bool on = [] {
+    const char* env = std::getenv("ORCA_VI_BOUNDARY");
+    return !(env && *env == '0');
+  }();
+  return on && Orca::Online::Enabled();
+}
+void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi);
+}
+
+bool ViBoundaryActive()
+{
+  return ViBoundaryEnabled();
+}
+
+bool ViBoundaryRunning()
+{
+  return s_hook_seen && ViBoundaryEnabled();
+}
+
+void NoteViTailSteps(u64 steps)
+{
+  s_tail_steps += steps;
+}
+
+void SignalViBoundary()
+{
+  if (!ViBoundaryEnabled() || !s_hook_seen)
+    return;
+  s_vi_tail.store(false, std::memory_order_release);
+  s_vi_pending.store(true, std::memory_order_release);
+}
+
+bool IsViBoundaryPending()
+{
+  return s_vi_pending.load(std::memory_order_acquire);
+}
+
+void UpdatePreciseViTailArm(bool next_is_boundary)
+{
+  s_vi_tail.store(false, std::memory_order_release);
+  s_vi_guard_requested.store(next_is_boundary && ViBoundaryRunning(),
+                             std::memory_order_release);
+}
+
+bool ConsumePreciseViGuardRequest()
+{
+  return s_vi_guard_requested.exchange(false, std::memory_order_acq_rel);
+}
+
+void ArmPreciseViTailFromGuard()
+{
+  if (ViBoundaryEnabled())
+    s_vi_tail.store(true, std::memory_order_release);
+}
+
+bool IsPreciseViTailArmed()
+{
+  return s_vi_tail.load(std::memory_order_acquire);
+}
+
+namespace
+{
+bool StageDiscReal()
+{
+  static const bool on = [] {
+    const char* value = std::getenv("ORCA_STAGE_DISC");
+    return !value || std::string_view(value) != "fast";
+  }();
+  if (!on || !Orca::Online::Enabled() || !Core::IsCPUThread())
+    return false;
+  const Core::CPUThreadGuard guard(Core::System::GetInstance());
+  const std::optional<Orca::JitWarm::Scene> scene = Orca::JitWarm::CurrentScene(guard);
+  return scene && Orca::JitWarm::SceneName(guard, scene->name) == "scMelee";
+}
+
+struct LoadProbe
+{
+  std::chrono::steady_clock::time_point last_end{};
+  u64 resim_stops = 0;
+  Cow::Counters cow{};
+  int lines = 0;
+};
+LoadProbe s_load_probe;
+constexpr double LOAD_PROBE_SLOW_MS = 20;
+constexpr int LOAD_PROBE_MAX_LINES = 400;
+
+void ProbeField(Core::System& system, std::chrono::steady_clock::time_point throttle_start,
+                std::chrono::steady_clock::time_point step_start,
+                std::chrono::steady_clock::time_point step_end, u64 resim_stops, u64 field)
+{
+  LoadProbe& p = s_load_probe;
+  const Cow::Counters cow = Cow::GetCounters();
+  const double save_ms = std::exchange(s_probe_save_ms, 0.0);
+  const u64 saves = std::exchange(s_probe_saves, 0);
+  if (p.last_end != std::chrono::steady_clock::time_point{} && p.lines < LOAD_PROBE_MAX_LINES)
+  {
+    const auto ms = [](auto from, auto to) {
+      return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    const double emulate_ms = ms(p.last_end, throttle_start);
+    const double boundary_ms = ms(step_start, step_end);
+    if (emulate_ms + boundary_ms > LOAD_PROBE_SLOW_MS)
+    {
+      std::string scene = "?";
+      {
+        const Core::CPUThreadGuard guard(system);
+        if (const auto now = Orca::JitWarm::CurrentScene(guard))
+          scene = Orca::JitWarm::SceneName(guard, now->name);
+      }
+      ++p.lines;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Load probe: field {} in {}: {:.1f} ms total, emulation {:.1f} ms, boundary "
+                     "{:.1f} ms, snapshot saves {:.1f} ms ({} saves), {} frames resimulated, "
+                     "{} write faults, {} pages copied{}",
+                     field, scene.empty() ? "?" : scene, emulate_ms + boundary_ms, emulate_ms,
+                     boundary_ms, save_ms, saves, resim_stops - p.resim_stops,
+                     cow.faults - p.cow.faults, cow.pages_copied - p.cow.pages_copied,
+                     StageDiscReal() ? ", real disc speed" : "");
+    }
+  }
+  p.last_end = step_end;
+  p.resim_stops = resim_stops;
+  p.cow = cow;
+}
+}
+
+void RunPendingViBoundary(Core::System& system)
+{
+  static const bool s_disc_hook = [] {
+    DVD::SetRealSpeedHook(StageDiscReal);
+    return true;
+  }();
+  (void)s_disc_hook;
+  if (!s_vi_pending.exchange(false, std::memory_order_acq_rel))
+    return;
+  const auto& ppc = system.GetPPCState();
+  if (ppc.npc == 0)
+    return;
+  static u64 s_stops = 0;
+  static u64 s_resim_stops = 0;
+  const bool resimulating = IsResimulating();
+  if (resimulating)
+    ++s_resim_stops;
+  else
+    ++s_stops;
+  const u64 ticks = system.GetCoreTiming().GetTicks();
+  const u64 field_ticks = std::max<u64>(system.GetVideoInterface().GetTicksPerField(), 1);
+  const u64 field = ticks / field_ticks;
+  if (!resimulating && (s_stops <= 8 || field % 600 == 0))
+  {
+    const u64 regs = XXH3_64bits(ppc.gpr, sizeof(ppc.gpr));
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "VI stop: field {} ticks {} pc {:08x} npc {:08x} regs {:016x} ({} stops, {} "
+                   "while resimulating)",
+                   field, ticks, ppc.pc, ppc.npc, regs, s_stops, s_resim_stops);
+  }
+  static const bool throttle_off = EnvOff("ORCA_VI_THROTTLE");
+  const auto throttle_start = std::chrono::steady_clock::now();
+  if (!resimulating && !throttle_off)
+    system.GetCoreTiming().ThrottleForBoundary(static_cast<s64>(ticks));
+  const auto step_start = std::chrono::steady_clock::now();
+  {
+    const Core::CPUThreadGuard guard(system);
+    ProcessBoundary(guard, true);
+  }
+  if (resimulating)
+    return;
+  const auto step_end = std::chrono::steady_clock::now();
+  ProbeField(system, throttle_start, step_start, step_end, s_resim_stops, field);
+  ViWindow& w = s_vi_window;
+  if (w.fields == 0)
+  {
+    w = ViWindow{};
+    w.start = throttle_start;
+    w.hooks = s_hook_hits;
+    w.tail_steps = s_tail_steps;
+    w.slept_ms = system.GetCoreTiming().ThrottleSleptMs();
+  }
+  ++w.fields;
+  w.throttle_ms += std::chrono::duration<double, std::milli>(step_start - throttle_start).count();
+  const double step_ms = std::chrono::duration<double, std::milli>(step_end - step_start).count();
+  w.step_ms += step_ms;
+  w.max_step_ms = std::max(w.max_step_ms, step_ms);
+  if (w.fields >= 601)
+  {
+    const double seconds = std::chrono::duration<double>(step_end - w.start).count();
+    const u64 n = w.fields - 1;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "VI pace: {} fields in {:.2f} s ({:.1f}/s), Brawl loops {} ({:.2f} per field), "
+                   "throttle sleep {:.2f} ms avg ({:.2f} ms in all throttles), boundary work "
+                   "{:.2f} ms avg ({:.2f} max), interpreted {:.0f} instructions per field",
+                   n, seconds, n / std::max(seconds, 0.001), s_hook_hits - w.hooks,
+                   static_cast<double>(s_hook_hits - w.hooks) / n, w.throttle_ms / n,
+                   (system.GetCoreTiming().ThrottleSleptMs() - w.slept_ms) / n,
+                   w.step_ms / n, w.max_step_ms,
+                   static_cast<double>(s_tail_steps - w.tail_steps) / n);
+    w.fields = 0;
+  }
+}
+
 void OnScreenRefresh()
 {
-  if (!Orca::Online::Enabled() || IsResimulating() ||
+  if (!Orca::Online::Enabled() || IsResimulating() || ViBoundaryEnabled() ||
       s_frame_start_wall == std::chrono::steady_clock::time_point{})
   {
     return;
@@ -601,6 +858,29 @@ void OnScreenRefresh()
 }
 
 void OnFrameBoundary(const Core::CPUThreadGuard& guard)
+{
+  if (ViBoundaryEnabled())
+  {
+    if (!s_hook_seen)
+      NOTICE_LOG_FMT(ROLLBACK, "Frame boundary: at the screen refresh from the next field");
+    s_hook_seen = true;
+    s_hook_since_boundary = true;
+    if (s_skip_off_at_hook)
+    {
+      VideoCommon_SetSkipRender(false);
+      s_skip_render_on = false;
+      s_skip_off_at_hook = false;
+    }
+    if (!IsResimulating())
+      ++s_hook_hits;
+    return;
+  }
+  ProcessBoundary(guard, false);
+}
+
+namespace
+{
+void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi)
 {
   HostFloatScope host_float(guard.GetSystem().GetPPCState());
   if (const Orca::Profile* profile = Orca::ActiveProfile();
@@ -622,7 +902,8 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   }
   TimeEndedFrame(guard.GetSystem());
   Orca::Events::NotifyBoundary(s_frame_shown, s_frame_held_ms, s_frame_held_frames);
-  if (const Orca::Profile* profile = Orca::ActiveProfile(); profile && profile->frame_hook)
+  if (const Orca::Profile* profile = Orca::ActiveProfile();
+      !at_vi && profile && profile->frame_hook)
   {
     auto& ppc_state = guard.GetSystem().GetPPCState();
     ppc_state.pc = *profile->frame_hook;
@@ -661,11 +942,11 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   }
   else if (Orca::UX::ReplayPlayback::Pending())
   {
-    static int s_replay_frame = 0;
     Orca::UX::ApplyGamePatches(guard);
-    Orca::UX::ReplayPlayback::Frame(guard, s_replay_frame++);
+    Orca::UX::ReplayPlayback::Frame(guard, Orca::UX::ReplayPlayback::Clock());
     Orca::UX::RankedSet::HudFrame(guard, false);
     Orca::UX::ApplyToggledGamePatches(guard);
+    Orca::UX::ReplayPlayback::Hold(guard);
   }
 
   Harness::OnFrameBoundary(guard);
@@ -686,11 +967,24 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
       Orca::Perf::NoteScene(Orca::JitWarm::SceneIsMatch(guard));
   }
 
-  VideoCommon_SetSkipRender(IsResimulating() || Orca::TestSkipRender());
+  const bool skip_render = IsResimulating() || Orca::TestSkipRender();
+  if (at_vi && !skip_render && s_skip_render_on && !s_hook_since_boundary)
+  {
+    s_skip_off_at_hook = true;
+  }
+  else
+  {
+    VideoCommon_SetSkipRender(skip_render);
+    s_skip_render_on = skip_render;
+    s_skip_off_at_hook = false;
+  }
+  if (at_vi)
+    s_hook_since_boundary = false;
   s_frame_shown = !IsResimulating();
   if (Orca::SessionActive())
     Orca::Activity::OnBoundary(!IsResimulating());
   s_frame_start_ticks = guard.GetSystem().GetCoreTiming().GetTicks();
   s_frame_start_wall = std::chrono::steady_clock::now();
+}
 }
 }

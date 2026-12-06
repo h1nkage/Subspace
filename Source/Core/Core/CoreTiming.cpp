@@ -21,8 +21,10 @@
 #include "Core/CPUThreadConfigCallback.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/HW/CPU.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Orca/Perf.h"
+#include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
@@ -377,6 +379,8 @@ void CoreTimingManager::Advance()
                                                     evt.userdata));
     }
     evt.type->callback(m_system, evt.userdata, m_globals.global_timer - evt.time);
+    if (Rollback::IsViBoundaryPending())
+      break;
   }
 
   m_is_global_timer_sane = false;
@@ -385,7 +389,7 @@ void CoreTimingManager::Advance()
   if (!m_event_queue.empty())
   {
     m_globals.slice_length = static_cast<int>(
-        std::min<s64>(m_event_queue.front().time - m_globals.global_timer, MAX_SLICE_LENGTH));
+        std::clamp<s64>(m_event_queue.front().time - m_globals.global_timer, 0, MAX_SLICE_LENGTH));
   }
 
   ppc_state.downcount = CyclesToDowncount(m_globals.slice_length);
@@ -543,6 +547,14 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
   UpdateVISkip(time, target_time);
 
   SleepUntil(target_time);
+  m_throttle_slept_ms +=
+      std::chrono::duration<double, std::milli>(Clock::now() - time).count();
+}
+
+void CoreTimingManager::ThrottleForBoundary(const s64 target_cycle)
+{
+  m_throttled_after_presentation.store(false, std::memory_order_relaxed);
+  Throttle(target_cycle);
 }
 
 void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
@@ -692,9 +704,58 @@ void CoreTimingManager::SetFakeTBStartTicks(u64 val)
   m_globals.fake_TB_start_ticks = val;
 }
 
-void GlobalAdvance()
+static bool s_resume_prepared_timing_slice = false;
+
+bool GlobalAdvance()
 {
-  Core::System::GetInstance().GetCoreTiming().Advance();
+  auto& system = Core::System::GetInstance();
+  if (s_resume_prepared_timing_slice)
+    s_resume_prepared_timing_slice = false;
+  else
+    system.GetCoreTiming().Advance();
+
+  if (Rollback::IsViBoundaryPending())
+    return true;
+
+  return Rollback::IsPreciseViTailArmed() && system.GetPPCState().npc != 0 &&
+         system.GetCPU().GetState() == CPU::State::Running;
+}
+
+bool RunPreciseViTail()
+{
+  auto& system = Core::System::GetInstance();
+  auto& core_timing = system.GetCoreTiming();
+  auto& ppc_state = system.GetPPCState();
+  bool prepared_timing_slice = false;
+
+  for (;;)
+  {
+    if (Rollback::IsViBoundaryPending())
+    {
+      Rollback::RunPendingViBoundary(system);
+      prepared_timing_slice = true;
+    }
+
+    if (!Rollback::IsPreciseViTailArmed() || ppc_state.npc == 0 ||
+        system.GetCPU().GetState() != CPU::State::Running)
+    {
+      if (!prepared_timing_slice || system.GetCPU().GetState() != CPU::State::Running)
+        return false;
+      s_resume_prepared_timing_slice = true;
+      return true;
+    }
+
+    prepared_timing_slice = true;
+    u64 steps = 0;
+    while (ppc_state.downcount > 0 && Rollback::IsPreciseViTailArmed() &&
+           system.GetCPU().GetState() == CPU::State::Running)
+    {
+      ppc_state.downcount -= system.GetInterpreter().SingleStepInner();
+      ++steps;
+    }
+    Rollback::NoteViTailSteps(steps);
+    core_timing.Advance();
+  }
 }
 
 void GlobalIdle()

@@ -388,6 +388,7 @@ public:
   u32 GetTicksPerSample() const;
   u32 GetTicksPerHalfLine() const;
   u32 GetTicksPerField() const;
+  bool IsNextHalfLineFirstSIPollOfField() const;
 
   // Not adjusted by VBI Clock Override.
   u32 GetNominalTicksPerHalfLine() const;

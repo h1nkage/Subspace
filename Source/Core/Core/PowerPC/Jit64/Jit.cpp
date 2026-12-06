@@ -744,10 +744,13 @@ void Jit64::WriteExternalExceptionExit()
 void Jit64::Run()
 {
   ProtectStack();
-  m_system.GetJitInterface().UpdateMembase();
 
   CompiledCode pExecAddr = (CompiledCode)asm_routines.enter_code;
-  pExecAddr();
+  do
+  {
+    m_system.GetJitInterface().UpdateMembase();
+    pExecAddr();
+  } while (CoreTiming::RunPreciseViTail());
 
   UnprotectStack();
 }

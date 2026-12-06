@@ -1,0 +1,24 @@
+# Copyright 2026 Hinkage
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[Unit]
+Description=Subspace matchmaking and room server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=subspace
+Group=subspace
+ExecStart=/usr/bin/python3 /opt/subspace-server/subspace-server.py --listen 0.0.0.0 --port 8765 --data /var/lib/subspace-server
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/subspace-server
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

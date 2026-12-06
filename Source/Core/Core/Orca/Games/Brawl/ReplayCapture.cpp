@@ -248,6 +248,19 @@ std::filesystem::path ReplayDir()
   return std::filesystem::path(File::GetExeDirectory()) / "Replays";
 }
 
+std::filesystem::path KindFolder()
+{
+  const char* kind = std::getenv("ORCA_REPLAY_KIND");
+  const std::string_view value = kind ? kind : "";
+  if (value == "friends")
+    return "Friends";
+  if (value == "casual")
+    return std::filesystem::path("Anyone") / "Casual";
+  if (value == "ranked")
+    return std::filesystem::path("Anyone") / "Ranked";
+  return {};
+}
+
 std::string FileName(const std::vector<std::string>& names, const std::optional<std::tm>& t)
 {
   std::string base;
@@ -287,7 +300,7 @@ void WriteAsync(std::vector<u8> body, std::vector<std::string> names,
     std::vector<u8> file = BuildFile(body, OsTimeNow());
     AppendNames(&file, hud_names);
     const std::optional<std::tm> t = Common::LocalTime(std::time(nullptr));
-    std::filesystem::path dir = ReplayDir();
+    std::filesystem::path dir = ReplayDir() / KindFolder();
     if (t)
       dir = dir / fmt::format("{:04}", t->tm_year + 1900) / fmt::format("{:02}", t->tm_mon + 1);
     std::error_code ec;
@@ -564,5 +577,54 @@ std::vector<u8> BuildFile(const std::vector<u8>& body, u64 os_time)
 std::string ReplayFolder()
 {
   return ReplayDir().string();
+}
+
+namespace
+{
+void MoveTree(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+  std::error_code ec;
+  if (!std::filesystem::exists(to, ec))
+  {
+    std::filesystem::create_directories(to.parent_path(), ec);
+    std::filesystem::rename(from, to, ec);
+    if (!ec)
+      return;
+    ec.clear();
+  }
+  std::filesystem::create_directories(to, ec);
+  std::vector<std::filesystem::directory_entry> children;
+  for (const auto& entry : std::filesystem::directory_iterator(from, ec))
+    children.push_back(entry);
+  for (const auto& child : children)
+  {
+    const std::filesystem::path target = to / child.path().filename();
+    if (child.is_directory(ec))
+      MoveTree(child.path(), target);
+    else if (!std::filesystem::exists(target, ec))
+      std::filesystem::rename(child.path(), target, ec);
+  }
+  std::filesystem::remove(from, ec);
+}
+}
+
+void MoveOldReplays()
+{
+  const std::filesystem::path root = ReplayDir();
+  std::error_code ec;
+  if (!std::filesystem::is_directory(root, ec))
+    return;
+  std::vector<std::filesystem::path> years;
+  for (const auto& entry : std::filesystem::directory_iterator(root, ec))
+  {
+    const std::string name = entry.path().filename().string();
+    if (entry.is_directory(ec) && name.size() == 4 &&
+        std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    {
+      years.push_back(entry.path());
+    }
+  }
+  for (const auto& year : years)
+    MoveTree(year, root / "Friends" / year.filename());
 }
 }

@@ -59,6 +59,14 @@ struct DelayRequest
 };
 std::optional<DelayRequest> TakeDelayRequest();
 std::optional<int> TakeVolumeRequest();
+std::optional<int> TakeRollbackRequest();
+bool RollbackRequestChosen();
+struct AutoDelayRequest
+{
+  int floor = 1;
+  int reduction = 2;
+};
+std::optional<AutoDelayRequest> TakeAutoDelayRequest();
 bool ShowPing();
 int HudNames();
 bool ShowCornerSprite();

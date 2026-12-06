@@ -497,6 +497,8 @@ ConnectionError NetPlayServer::OnConnect(ENetPeer* incoming_connection, sf::Pack
 
   if (!m_host_input_authority)
     SendResponseToPlayer(new_player, MessageID::PadBuffer, m_target_buffer_size);
+  SendResponseToPlayer(new_player, MessageID::OrcaRollback, m_rollback_frames,
+                       static_cast<u8>(m_rollback_chosen));
 
   SendResponseToPlayer(new_player, MessageID::HostInputAuthority, m_host_input_authority);
 
@@ -716,6 +718,18 @@ void NetPlayServer::AdjustPadBufferSize(unsigned int size)
 
     SendAsyncToClients(std::move(spac));
   }
+}
+
+void NetPlayServer::AdjustRollbackFrames(unsigned int frames, bool chosen)
+{
+  std::lock_guard lkg(m_crit.game);
+  m_rollback_frames = std::clamp(frames, 1u, 10u);
+  m_rollback_chosen = chosen;
+  sf::Packet spac;
+  spac << MessageID::OrcaRollback;
+  spac << m_rollback_frames;
+  spac << static_cast<u8>(m_rollback_chosen);
+  SendAsyncToClients(std::move(spac));
 }
 
 void NetPlayServer::SetHostInputAuthority(const bool enable)

@@ -39,8 +39,23 @@ const Info<bool> NETPLAY_SUBSPACE_DIRECT_LINKS{{System::Main, "NetPlay", "Subspa
                                                true};
 const Info<bool> NETPLAY_SUBSPACE_FRAME_MS{{System::Main, "NetPlay", "SubspaceFrameMs"}, false};
 const Info<std::string> NETPLAY_SUBSPACE_MATCH_SERVER{
-    {System::Main, "NetPlay", "SubspaceMatchServer"}, "127.0.0.1:8765"};
+    {System::Main, "NetPlay", "SubspaceMatchServer"}, "thebattleshiphalberd.com"};
 const Info<int> NETPLAY_SUBSPACE_BUFFER{{System::Main, "NetPlay", "SubspaceBuffer"}, 2};
+const Info<int> NETPLAY_SUBSPACE_ROLLBACK{{System::Main, "NetPlay", "SubspaceRollback"}, 5};
+const Info<bool> NETPLAY_SUBSPACE_OVERRIDES{{System::Main, "NetPlay", "SubspaceOverrides"},
+                                            false};
+const Info<int> NETPLAY_SUBSPACE_AUTO_MODE{{System::Main, "NetPlay", "SubspaceAutoMode"}, 0};
+const Info<bool> NETPLAY_SUBSPACE_MATCH_OVERRIDES{
+    {System::Main, "NetPlay", "SubspaceMatchOverrides"}, false};
+const Info<int> NETPLAY_SUBSPACE_MATCH_AUTO_MODE{{System::Main, "NetPlay", "SubspaceMatchAutoMode"},
+                                                 0};
+const Info<int> NETPLAY_SUBSPACE_MATCH_ROLLBACK{{System::Main, "NetPlay", "SubspaceMatchRollback"},
+                                                5};
+const Info<int> NETPLAY_SUBSPACE_MATCH_BUFFER{{System::Main, "NetPlay", "SubspaceMatchBuffer"}, 2};
+const Info<int> NETPLAY_SUBSPACE_MATCH_PLAYERS{{System::Main, "NetPlay", "SubspaceMatchPlayers"},
+                                               2};
+const Info<std::string> NETPLAY_SUBSPACE_MATCH_NAME{{System::Main, "NetPlay", "SubspaceMatchName"},
+                                                    ""};
 const Info<int> NETPLAY_SUBSPACE_MAX_PING{{System::Main, "NetPlay", "SubspaceMaxPing"}, 120};
 const Info<std::string> NETPLAY_SUBSPACE_RANKED_KEY{
     {System::Main, "NetPlay", "SubspaceRankedKey"}, ""};
@@ -60,7 +75,7 @@ const Info<bool> NETPLAY_ENABLE_CHUNKED_UPLOAD_LIMIT{
     {System::Main, "NetPlay", "EnableChunkedUploadLimit"}, false};
 const Info<u32> NETPLAY_CHUNKED_UPLOAD_LIMIT{{System::Main, "NetPlay", "ChunkedUploadLimit"}, 3000};
 
-const Info<u32> NETPLAY_BUFFER_SIZE{{System::Main, "NetPlay", "BufferSize"}, 2};
+const Info<u32> NETPLAY_BUFFER_SIZE{{System::Main, "NetPlay", "BufferSize"}, 1};
 const Info<u32> NETPLAY_CLIENT_BUFFER_SIZE{{System::Main, "NetPlay", "BufferSizeClient"}, 1};
 
 const Info<bool> NETPLAY_SAVEDATA_LOAD{{System::Main, "NetPlay", "SyncSaves"}, true};

@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <string_view>
 #include <vector>
 
 #include <fmt/format.h>
@@ -397,7 +398,22 @@ std::string SilentSentence(const std::vector<std::string>& names)
 }
 constexpr std::chrono::seconds LEAVE_SILENCE_LIMIT{3};
 constexpr int IDLE_GRACE_FRAMES = 12;
-constexpr int MAX_ROLLBACK = 7;
+constexpr int MAX_ROLLBACK = 10;
+constexpr int DEFAULT_ROLLBACK_FRAMES = 5;
+
+int s_rollback_frames = [] {
+  if (const char* env = std::getenv("ORCA_ROLLBACK_FRAMES"); env && *env)
+  {
+    const int frames = std::atoi(env);
+    if (frames >= 1)
+      return std::min(frames, MAX_ROLLBACK);
+  }
+  return DEFAULT_ROLLBACK_FRAMES;
+}();
+bool s_rollback_chosen = [] {
+  const char* env = std::getenv("ORCA_ROLLBACK_CHOSEN");
+  return env && std::string_view(env) == "1";
+}();
 constexpr int FIRST_KEYFRAME_FRAME = 300;
 int FirstKeyframeFrame()
 {
@@ -412,11 +428,37 @@ constexpr std::chrono::seconds RANKED_STALL_LIMIT{15};
 constexpr std::chrono::milliseconds SET_OVER_HOLD{1500};
 
 constexpr int DEFAULT_DELAY = 3;
+constexpr std::size_t AUTO_DELAY_SAMPLES = 8;
+constexpr std::size_t AUTO_DELAY_KEEP = 32;
+constexpr int AUTO_DELAY_REDUCTION = 2;
+constexpr int AUTO_WINDOW_RTT_FACTOR = 3;
+constexpr int AUTO_DELAY_EXTRA_FROM_MS = 60;
+
+bool s_auto_delay = [] {
+  const char* env = std::getenv("ORCA_INPUT_DELAY");
+  return env && std::string_view(env) == "auto";
+}();
+int s_auto_floor = [] {
+  const char* env = std::getenv("ORCA_AUTO_DELAY_MIN");
+  return env && *env ? std::clamp(std::atoi(env), 1, Orca::Net::Config{}.max_delay) : 1;
+}();
+int s_auto_reduction = [] {
+  const char* env = std::getenv("ORCA_AUTO_DELAY_REDUCTION");
+  const int value = env && *env ? std::atoi(env) : AUTO_DELAY_REDUCTION;
+  return value >= 2 && value <= 4 ? value : AUTO_DELAY_REDUCTION;
+}();
+std::vector<int> s_auto_round_trips;
+bool s_auto_decided = false;
+int s_auto_ping = 0;
+int s_auto_frames = 0;
+std::optional<int> s_auto_window;
 
 std::optional<int> ChosenDelay()
 {
   if (const std::optional<int> chosen = Orca::Online::ChosenDelay())
     return chosen;
+  if (s_auto_delay)
+    return std::max(2, s_auto_floor);
   if (const char* env = std::getenv("ORCA_INPUT_DELAY"); env && *env)
   {
     const int frames = std::atoi(env);
@@ -431,14 +473,102 @@ struct PendingDelay
 {
   int frames = 0;
   int at = 0;
+  bool automatic = false;
 };
 std::optional<PendingDelay> s_pending_delay;
+std::optional<int> s_auto_target;
+
+void DecideAutoDelay()
+{
+  if (s_auto_round_trips.empty())
+    return;
+  std::vector<int> sorted = s_auto_round_trips;
+  std::sort(sorted.begin(), sorted.end());
+  const int ping = sorted[sorted.size() / 2];
+  const int network_frames = (ping * 3 + 50) / 100;
+  const int extra = ping >= AUTO_DELAY_EXTRA_FROM_MS ? 1 : 0;
+  const int frames = std::max(
+      std::clamp(std::max(network_frames - s_auto_reduction, 1) + extra, 1,
+                 Orca::Net::Config{}.max_delay),
+      s_auto_floor);
+  s_auto_decided = true;
+  s_auto_ping = ping;
+  s_auto_frames = frames;
+  s_auto_window = s_rollback_frames;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Subspace: automatic input delay {} (ping {} ms, room minimum {}, reduction {})",
+                 frames, ping, s_auto_floor, s_auto_reduction);
+  if (Orca::Online::ChosenDelay() == frames && !s_pending_delay)
+    return;
+  s_auto_target = frames;
+}
+
+void TakeAutoDelay(std::optional<int> round_trip_ms)
+{
+  if (const std::optional<Orca::Online::AutoDelayRequest> floor =
+          Orca::Online::TakeAutoDelayRequest())
+  {
+    s_auto_delay = true;
+    s_auto_floor = floor->floor;
+    s_auto_reduction = floor->reduction;
+    if (s_auto_decided)
+      DecideAutoDelay();
+  }
+  if (!s_auto_delay)
+    return;
+  if (round_trip_ms && *round_trip_ms > 0)
+  {
+    s_auto_round_trips.push_back(*round_trip_ms);
+    if (s_auto_round_trips.size() > AUTO_DELAY_KEEP)
+      s_auto_round_trips.erase(s_auto_round_trips.begin());
+  }
+  if (!s_auto_decided && s_auto_round_trips.size() >= AUTO_DELAY_SAMPLES)
+    DecideAutoDelay();
+}
+
+int WindowFor(bool doubles)
+{
+  return doubles && !s_rollback_chosen ? MAX_ROLLBACK : s_rollback_frames;
+}
+
+void TakeLobbyRollback(const Match& match)
+{
+  if (const std::optional<int> frames = Orca::Online::TakeRollbackRequest())
+  {
+    s_rollback_frames = std::clamp(*frames, 1, MAX_ROLLBACK);
+    s_rollback_chosen = Orca::Online::RollbackRequestChosen();
+    if (match.session)
+      match.session->SetPredictionWindow(WindowFor(match.doubles));
+    NOTICE_LOG_FMT(ROLLBACK, "Online match: rollback frames {}", s_rollback_frames);
+    if (s_auto_delay && s_auto_decided)
+      s_auto_window = s_rollback_frames;
+  }
+  if (!s_auto_window || !match.session)
+    return;
+  int window = std::max(*s_auto_window, WindowFor(match.doubles));
+  s_auto_window.reset();
+  if (!s_auto_delay)
+    return;
+  while (window < MAX_ROLLBACK &&
+         s_auto_ping * AUTO_WINDOW_RTT_FACTOR > (s_auto_frames + window) * 100)
+  {
+    ++window;
+  }
+  match.session->SetPredictionWindow(window);
+  if (window == s_rollback_frames)
+    return;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Online match: rollback frames {} for {} ms ping at buffer {} (room setting {})",
+                 window, s_auto_ping, s_auto_frames, s_rollback_frames);
+}
 
 void TakeLobbyDelay(const Match& match)
 {
   const int next = match.running + 1;
   if (const std::optional<Orca::Online::DelayRequest> request = Orca::Online::TakeDelayRequest())
   {
+    s_auto_delay = false;
+    s_auto_target.reset();
     PendingDelay pending{request->frames, request->at};
     if (request->at < 0 && !match.joining)
     {
@@ -454,6 +584,12 @@ void TakeLobbyDelay(const Match& match)
                    pending.frames, pending.at, next);
     s_pending_delay = pending;
   }
+  if (s_auto_target && s_auto_delay)
+  {
+    s_pending_delay = PendingDelay{*s_auto_target, match.joining ? next : next + DELAY_SWITCH_LEAD,
+                                   true};
+    s_auto_target.reset();
+  }
   if (s_pending_delay && next >= s_pending_delay->at)
   {
     if (next > s_pending_delay->at)
@@ -462,7 +598,10 @@ void TakeLobbyDelay(const Match& match)
                    s_pending_delay->frames, next - s_pending_delay->at, s_pending_delay->at);
     }
     Orca::Online::SetChosenDelay(s_pending_delay->frames);
-    Core::DisplayMessage(fmt::format("Buffer changed to {}", s_pending_delay->frames), 4000);
+    Core::DisplayMessage(s_pending_delay->automatic ?
+                             fmt::format("Buffer calculated to {}", s_pending_delay->frames) :
+                             fmt::format("Buffer changed to {}", s_pending_delay->frames),
+                         4000);
     s_pending_delay.reset();
   }
 }
@@ -601,11 +740,12 @@ Orca::Net::Config SessionConfig()
   config.seats = Orca::Net::MAX_SEATS;
   config.per_peer_inputs = Orca::Online::RoomDoubles();
   config.max_rollback = MAX_ROLLBACK;
+  config.prediction_window = WindowFor(config.per_peer_inputs);
   config.snapshot_every = Orca::TestSnapshotEvery();
   config.fixed_delay = ChosenDelay();
   config.smooth_time_sync = true;
   static const bool late_off = Orca::GetEnv("ORCA_LATE_INPUT") == "0";
-  config.late_local_sample = !late_off;
+  config.late_local_sample = !late_off && !Rollback::ViBoundaryActive();
   return config;
 }
 
@@ -1092,6 +1232,7 @@ void AfterFriendsGone(Match& match)
   {
     NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: the opponent left the set's room (set over): this "
                              "game stays until its player leaves");
+    Orca::Status::State("set-over");
     return;
   }
   if (queue == "ranked" && Orca::Online::MatchLive())
@@ -1717,8 +1858,10 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
   DropStaleKeyframe(match);
   const u64 generation = Orca::UX::Game().Header().WantedGeneration();
   const bool in_place = Orca::UX::Game().Header().HeaderInPlace();
-  const HeaderWait header = HeaderWaitAt(&match.header_waited, InTail(match), Unseen(match),
-                                         in_place, !match.waiting.empty(), in_queue_room);
+  const HeaderWait header =
+      CanonicalBoot(match) ? HeaderWait::Wait :
+                             HeaderWaitAt(&match.header_waited, InTail(match), Unseen(match),
+                                          in_place, !match.waiting.empty(), in_queue_room);
   if (header == HeaderWait::Fail)
   {
     FailHeaderWait(match);
@@ -1812,6 +1955,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
       }
       Orca::Net::Config config = SessionConfig();
       config.per_peer_inputs = match.doubles;
+      config.prediction_window = WindowFor(match.doubles);
       config.local_seat = 0;
       config.co_seats = match.co_seats;
       config.authority_seat = 0;
@@ -4101,6 +4245,7 @@ std::optional<int> Boundary(Core::System& system,
   }
 
   TakeLobbyDelay(match);
+  TakeLobbyRollback(match);
   TakeLobbyVolume(system);
 
   if (!match.joining)
@@ -4122,8 +4267,10 @@ std::optional<int> Boundary(Core::System& system,
   if (!match.session)
     return std::nullopt;
 
-  if (const auto round_trip_ms = NewRoundTrip(&match.round_trip_sequence))
+  const auto round_trip_ms = NewRoundTrip(&match.round_trip_sequence);
+  if (round_trip_ms)
     match.session->OnRoundTrip(*round_trip_ms);
+  TakeAutoDelay(round_trip_ms);
   match.session->SetFixedDelay(ChosenDelay());
   const auto now = Clock::now();
   const auto held = std::chrono::duration_cast<Clock::duration>(
@@ -4601,6 +4748,7 @@ void SetOverLeave(Match& match)
   NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: set over: leaving room {} ({}), frame {}",
                  Orca::Online::Code(), why, match.running + 1);
   Orca::Online::RequestLeave();
+  Orca::Status::State("set-over");
 }
 }
 

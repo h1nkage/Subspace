@@ -43,6 +43,15 @@ extern const Info<int> NETPLAY_SUBSPACE_MATCH_MODE;
 extern const Info<bool> NETPLAY_SUBSPACE_CORNER_PING;
 extern const Info<bool> NETPLAY_SUBSPACE_DIRECT_LINKS;
 extern const Info<int> NETPLAY_SUBSPACE_BUFFER;
+extern const Info<int> NETPLAY_SUBSPACE_ROLLBACK;
+extern const Info<bool> NETPLAY_SUBSPACE_OVERRIDES;
+extern const Info<int> NETPLAY_SUBSPACE_AUTO_MODE;
+extern const Info<bool> NETPLAY_SUBSPACE_MATCH_OVERRIDES;
+extern const Info<int> NETPLAY_SUBSPACE_MATCH_AUTO_MODE;
+extern const Info<int> NETPLAY_SUBSPACE_MATCH_ROLLBACK;
+extern const Info<int> NETPLAY_SUBSPACE_MATCH_BUFFER;
+extern const Info<int> NETPLAY_SUBSPACE_MATCH_PLAYERS;
+extern const Info<std::string> NETPLAY_SUBSPACE_MATCH_NAME;
 
 extern const Info<bool> NETPLAY_USE_INDEX;
 extern const Info<std::string> NETPLAY_INDEX_REGION;

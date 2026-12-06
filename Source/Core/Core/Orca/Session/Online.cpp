@@ -154,6 +154,8 @@ std::string ModKeyParts(const Profile& profile)
   parts += UniversalKeyParts();
   parts += RunningUxKeyPart();
   parts += fmt::format("|hostport={}", HostPort());
+  parts += Env("ORCA_VI_BOUNDARY") == "0" ? "|boundary=loop" : "|boundary=refresh";
+  parts += Env("ORCA_STAGE_DISC") == "fast" ? "|stagedisc=fast" : "|stagedisc=real";
   return parts;
 }
 }
@@ -211,6 +213,8 @@ std::string CompatibilityKeyParts()
   parts += "|disc=" + Env("ORCA_DISC_SHA1");
   parts += RunningUxKeyPart();
   parts += fmt::format("|hostport={}", HostPort());
+  parts += Env("ORCA_VI_BOUNDARY") == "0" ? "|boundary=loop" : "|boundary=refresh";
+  parts += Env("ORCA_STAGE_DISC") == "fast" ? "|stagedisc=fast" : "|stagedisc=real";
   return parts;
 }
 
@@ -503,6 +507,9 @@ namespace
 std::mutex s_delay_request_mutex;
 std::optional<DelayRequest> s_delay_request;
 std::optional<int> s_volume_request;
+std::optional<int> s_rollback_request;
+bool s_rollback_request_chosen = false;
+std::optional<AutoDelayRequest> s_auto_delay_request;
 std::atomic<bool> s_show_ping{false};
 std::atomic<int> s_hud_names{-1};
 std::atomic<bool> s_corner_sprite{true};
@@ -558,6 +565,32 @@ void TakeLobbyLine(const std::string& line)
     {
       std::lock_guard lock(s_delay_request_mutex);
       s_volume_request = volume;
+    }
+    return;
+  }
+  if (cmd == "autodelay")
+  {
+    int floor = 0;
+    if (in >> floor && floor >= 1 && floor <= Net::Config{}.max_delay)
+    {
+      int reduction = 2;
+      if (!(in >> reduction) || reduction < 2 || reduction > 4)
+        reduction = 2;
+      std::lock_guard lock(s_delay_request_mutex);
+      s_auto_delay_request = AutoDelayRequest{floor, reduction};
+    }
+    return;
+  }
+  if (cmd == "rollback")
+  {
+    int frames = 0;
+    if (in >> frames && frames >= 1 && frames <= 10)
+    {
+      std::string tag;
+      const bool chosen = (in >> tag) && tag == "chosen";
+      std::lock_guard lock(s_delay_request_mutex);
+      s_rollback_request = frames;
+      s_rollback_request_chosen = chosen;
     }
     return;
   }
@@ -618,6 +651,26 @@ std::optional<DelayRequest> TakeDelayRequest()
   EnsureLobbyReader();
   std::lock_guard lock(s_delay_request_mutex);
   return std::exchange(s_delay_request, std::nullopt);
+}
+
+std::optional<AutoDelayRequest> TakeAutoDelayRequest()
+{
+  EnsureLobbyReader();
+  std::lock_guard lock(s_delay_request_mutex);
+  return std::exchange(s_auto_delay_request, std::nullopt);
+}
+
+std::optional<int> TakeRollbackRequest()
+{
+  EnsureLobbyReader();
+  std::lock_guard lock(s_delay_request_mutex);
+  return std::exchange(s_rollback_request, std::nullopt);
+}
+
+bool RollbackRequestChosen()
+{
+  std::lock_guard lock(s_delay_request_mutex);
+  return s_rollback_request_chosen;
 }
 
 std::optional<int> TakeVolumeRequest()

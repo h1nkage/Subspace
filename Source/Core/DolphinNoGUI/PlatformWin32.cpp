@@ -7,6 +7,7 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/Orca/BootPhase.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Sandbox.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/OverlayKey.h"
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dwmapi.h>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -240,6 +242,9 @@ bool PlatformWin32::CreateRenderWindow()
   }
 
   // Standalone: the caption is the name players see (the embedded windows above keep "Orca").
+  const UINT dpi = GetDpiForSystem();
+  m_window_width = MulDiv(m_window_width, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI);
+  m_window_height = MulDiv(m_window_height, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI);
   m_hwnd = CreateWindowEx(WS_EX_CLIENTEDGE, WINDOW_CLASS_NAME, _T("Subspace"),
                           WS_OVERLAPPEDWINDOW, m_window_x < 0 ? CW_USEDEFAULT : m_window_x,
                           m_window_y < 0 ? CW_USEDEFAULT : m_window_y, m_window_width,
@@ -259,8 +264,7 @@ bool PlatformWin32::Init()
 {
   // The app (Electron) sends rects in physical pixels, so be per-monitor DPI aware too, or Windows
   // would scale the child window and its swap chain.
-  if (IsEmbedded())
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
   if (!RegisterRenderWindowClass(IsEmbedded()) || !CreateRenderWindow())
     return false;
@@ -544,6 +548,17 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
   }
   break;
 
+  case WM_DPICHANGED:
+    if (platform && !platform->IsEmbedded() && !platform->m_adopted &&
+        !platform->m_window_fullscreen)
+    {
+      const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+      SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                   suggested->right - suggested->left, suggested->bottom - suggested->top,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    return 0;
+
   case WM_SIZE:
   {
     if (g_presenter)
@@ -570,6 +585,19 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
           platform->IsEmbedded() ? OutKey : nullptr);
       return 0;
     }
+    if (platform && !(lParam & (1 << 30)) && !platform->m_shift_down &&
+        !platform->m_control_down && !platform->m_alt_down &&
+        Orca::UX::ReplayPlayback::Pending())
+    {
+      using Orca::UX::ReplayPlayback::Control;
+      const auto control = wParam == VK_SPACE ? std::optional(Control::PlayPause) :
+                           wParam == VK_RIGHT ? std::optional(Control::Forward) :
+                           wParam == VK_LEFT  ? std::optional(Control::Back) :
+                           wParam == VK_TAB   ? std::optional(Control::FastOn) :
+                                                std::optional<Control>();
+      if (control && Orca::UX::ReplayPlayback::Press(*control))
+        return 0;
+    }
     if (platform->IsEmbedded())
     {
       // Ignore auto-repeat, so a held F11 doesn't toggle full screen over and over.
@@ -595,6 +623,8 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
 
   // The end of a Shift+Tab press: Tab or Shift let go.
   case WM_KEYUP:
+    if (wParam == VK_TAB)
+      Orca::UX::ReplayPlayback::Press(Orca::UX::ReplayPlayback::Control::FastOff);
     if (platform && (wParam == VK_TAB || wParam == VK_SHIFT))
       Orca::UX::OverlayKey::Emit(Orca::UX::OverlayKey::Keys().Up(),
                                  platform->IsEmbedded() ? OutKey : nullptr);
@@ -632,6 +662,7 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
 
   case WM_KILLFOCUS:
     InputCommon::Shortcuts::Get().FocusLost();
+    Orca::UX::ReplayPlayback::Press(Orca::UX::ReplayPlayback::Control::FastOff);
     if (platform)
     {
       platform->m_window_focus = false;

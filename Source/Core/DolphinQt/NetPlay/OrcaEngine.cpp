@@ -10,7 +10,9 @@
 #include <QFile>
 #include <QFileInfo>
 
+#include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
+#include "Core/Config/GraphicsSettings.h"
 
 namespace OrcaEngine
 {
@@ -42,6 +44,23 @@ bool CopyFolder(const QString& from, const QString& to)
   }
   return true;
 }
+}
+
+QString NextLogPath()
+{
+  constexpr int KEEP = 5;
+  const QString logs = QString::fromStdString(File::GetUserPath(D_LOGS_IDX));
+  const auto name = [&logs](int n) {
+    return n == 0 ? logs + QStringLiteral("orca-engine.log") :
+                    logs + QStringLiteral("orca-engine.%1.log").arg(n);
+  };
+  QFile::remove(name(KEEP));
+  for (int n = KEEP - 1; n >= 0; --n)
+  {
+    if (QFile::exists(name(n)))
+      QFile::rename(name(n), name(n + 1));
+  }
+  return name(0);
 }
 
 // The YG engine is built next to Dolphin (Binary/<arch>/ on Windows, the build's Binaries/ folder
@@ -89,6 +108,7 @@ QString PrepareUserFolder(const std::string& game_id, QString* error)
     }
   }
   QDir(root + QStringLiteral("/GameSettings")).removeRecursively();
+  qputenv("ORCA_PLAYER_TEXTURES", Config::Get(Config::GFX_HIRES_TEXTURES) ? "on" : "off");
 
   // A disc's save lives under title 00010000/<the game ID's first four characters, in hex>.
   if (game_id.size() >= 4)

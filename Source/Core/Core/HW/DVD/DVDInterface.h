@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -37,6 +38,8 @@ class Mapping;
 
 namespace DVD
 {
+void SetRealSpeedHook(std::function<bool()> hook);
+
 enum class DICommand : u8
 {
   Inquiry = 0x12,

@@ -129,6 +129,7 @@ struct Config
   bool smooth_time_sync = false;
   bool late_local_sample = false;
   int max_rollback = 7;
+  int prediction_window = 0;
   int checksum_every = 60;
   int max_pads_per_packet = 16;
   int snapshot_every = 0;
@@ -194,6 +195,7 @@ public:
   Step OnBoundary(int completed_frame, const Pad& local_pad, const Pads* co_pads);
   void OnRoundTrip(int rtt_ms);
   void SetFixedDelay(std::optional<int> frames);
+  void SetPredictionWindow(int frames);
   std::optional<int> FixedDelay() const { return m_fixed_delay; }
   void OnLocalHitch();
   void OnLoadHitch();

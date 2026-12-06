@@ -118,12 +118,12 @@ std::optional<GameRecord> Judge(Ruleset ruleset, const SetState& set, const Resu
   }
   if (sudden && !snapped)
     return tie();
+  const bool over0 = set.ledge[0] > rules->ledge.For(set.tiebreak, r.characters[0]);
+  const bool over1 = set.ledge[1] > rules->ledge.For(set.tiebreak, r.characters[1]);
+  if (over0 != over1)
+    return win(over0 ? 1 : 0, How::Ledge);
   if (r.timeout)
   {
-    const bool over0 = set.ledge[0] > rules->ledge.For(set.tiebreak, r.characters[0]);
-    const bool over1 = set.ledge[1] > rules->ledge.For(set.tiebreak, r.characters[1]);
-    if (over0 != over1)
-      return win(over0 ? 1 : 0, How::Ledge);
     std::array<int, 2> stocks{p[0].stocks, p[1].stocks};
     if (snapped)
       stocks = {set.snap_stocks[0], set.snap_stocks[1]};
@@ -626,25 +626,25 @@ std::string ScoreLine(const SetState& set, int local_port, bool results)
   const int me = local_port == 1 ? 1 : 0;
   const int mine = set.wins[me], theirs = set.wins[1 - me];
   if (set.done == 2)
-    return fmt::format("Set void · {}–{}", mine, theirs);
+    return fmt::format("Set void ({}-{})", mine, theirs);
   if (set.done)
-    return fmt::format("Set over · {}–{}", mine, theirs);
+    return fmt::format("Set over ({}-{})", mine, theirs);
   if (set.tiebreak)
-    return fmt::format("Tiebreak game · {}–{}", mine, theirs);
+    return fmt::format("Tiebreak game ({}-{})", mine, theirs);
   const int played = set.wins[0] + set.wins[1];
   if (results && played > 0)
-    return fmt::format("Game {} · {}–{}", played, mine, theirs);
+    return fmt::format("Game {} ({}-{})", played, mine, theirs);
   return "";
 }
 
 std::string ResultToast(std::string_view out, int mine, int theirs)
 {
   if (out == "won")
-    return fmt::format("You won · {}–{}", mine, theirs);
+    return fmt::format("You won ({}-{})", mine, theirs);
   if (out == "lost")
-    return fmt::format("You lost · {}–{}", mine, theirs);
+    return fmt::format("You lost ({}-{})", mine, theirs);
   if (out == "draw")
-    return "Draw · played again";
+    return "Draw - played again";
   return "That game didn't count";
 }
 

@@ -437,27 +437,27 @@ TEST(OrcaRankedSet, ScoreLine)
   s.wins = {1, 0};
   EXPECT_EQ(RankedSet::ScoreLine(s, 0), "");
   EXPECT_EQ(RankedSet::ScoreLine(s, 1), "");
-  EXPECT_EQ(RankedSet::ScoreLine(s, 0, true), "Game 1 · 1–0");
-  EXPECT_EQ(RankedSet::ScoreLine(s, 1, true), "Game 1 · 0–1");
+  EXPECT_EQ(RankedSet::ScoreLine(s, 0, true), "Game 1 (1-0)");
+  EXPECT_EQ(RankedSet::ScoreLine(s, 1, true), "Game 1 (0-1)");
   s.wins = {1, 1};
-  EXPECT_EQ(RankedSet::ScoreLine(s, 0, true), "Game 2 · 1–1");
+  EXPECT_EQ(RankedSet::ScoreLine(s, 0, true), "Game 2 (1-1)");
   EXPECT_EQ(RankedSet::ScoreLine(s, 0), "");
   s.wins = {1, 0};
   s.tiebreak = true;
-  EXPECT_EQ(RankedSet::ScoreLine(s, 1), "Tiebreak game · 0–1");
+  EXPECT_EQ(RankedSet::ScoreLine(s, 1), "Tiebreak game (0-1)");
   s.tiebreak = false;
   s.wins = {2, 1};
   s.done = 1;
-  EXPECT_EQ(RankedSet::ScoreLine(s, 1), "Set over · 1–2");
+  EXPECT_EQ(RankedSet::ScoreLine(s, 1), "Set over (1-2)");
   s.done = 2;
-  EXPECT_EQ(RankedSet::ScoreLine(s, 0), "Set void · 2–1");
+  EXPECT_EQ(RankedSet::ScoreLine(s, 0), "Set void (2-1)");
 }
 
 TEST(OrcaRankedSet, ResultToast)
 {
-  EXPECT_EQ(RankedSet::ResultToast("won", 1, 0), "You won · 1–0");
-  EXPECT_EQ(RankedSet::ResultToast("lost", 0, 1), "You lost · 0–1");
-  EXPECT_EQ(RankedSet::ResultToast("draw", 1, 1), "Draw · played again");
+  EXPECT_EQ(RankedSet::ResultToast("won", 1, 0), "You won (1-0)");
+  EXPECT_EQ(RankedSet::ResultToast("lost", 0, 1), "You lost (0-1)");
+  EXPECT_EQ(RankedSet::ResultToast("draw", 1, 1), "Draw - played again");
   EXPECT_EQ(RankedSet::ResultToast("void", 1, 0), "That game didn't count");
   EXPECT_EQ(RankedSet::ResultToast("", 0, 0), "That game didn't count");
 }

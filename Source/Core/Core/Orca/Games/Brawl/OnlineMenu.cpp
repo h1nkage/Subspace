@@ -411,8 +411,12 @@ bool Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
     if (p.port >= 0 && p.port < 4)
       in.plugged |= static_cast<u8>(1 << p.port);
   }
-  in.queue = m.Read32(B::MAGIC) == B::MAGIC_VALUE && m.Read8(B::VERSION) == B::VERSION_VALUE &&
-             m.Read8(B::MODE) != B::MODE_NONE;
+  static const bool s_launcher_match = [] {
+    const char* value = std::getenv("ORCA_QUEUED_MATCH");
+    return value && std::string_view(value) == "1";
+  }();
+  in.queue = !s_launcher_match && m.Read32(B::MAGIC) == B::MAGIC_VALUE &&
+             m.Read8(B::VERSION) == B::VERSION_VALUE && m.Read8(B::MODE) != B::MODE_NONE;
   in.scene = ReadSceneName(m);
   in.step = m.Read32(manager + MANAGER_STEP);
   in.exit_code = m.Read32(manager + MANAGER_EXIT_CODE);

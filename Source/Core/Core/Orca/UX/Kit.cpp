@@ -667,6 +667,12 @@ void SetGameDisc(std::string path)
   s_disc = std::move(path);
 }
 
+std::string GameDisc()
+{
+  std::lock_guard lk(s_lock);
+  return s_disc;
+}
+
 void BeginFrame()
 {
   {

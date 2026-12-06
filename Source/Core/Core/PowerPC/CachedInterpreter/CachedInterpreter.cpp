@@ -15,6 +15,7 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HW/CPU.h"
 #include "Core/Host.h"
@@ -97,6 +98,7 @@ void CachedInterpreter::Run()
     // Start new timing slice
     // NOTE: Exceptions may change PC
     core_timing.Advance();
+    Rollback::RunPendingViBoundary(m_system);
 
     do
     {
@@ -109,6 +111,7 @@ void CachedInterpreter::SingleStep()
 {
   // Enter new timing slice
   m_system.GetCoreTiming().Advance();
+  Rollback::RunPendingViBoundary(m_system);
   ExecuteOneBlock();
 }
 
