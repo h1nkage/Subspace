@@ -28,6 +28,7 @@ ROOM_IDLE_SECONDS = 600
 NAME_PATTERN = re.compile(r"[^\x00-\x1f\x7f]{1,24}")
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9._+-]{1,64}")
 KEY_PATTERN = re.compile(r"[0-9a-f]{64}")
+RELEASE_PATTERN = re.compile(r"Subspace-\d+\.\d+\.\d+(-\d+)?")
 RANKED_START = 1000.0
 RANKED_WINDOW = 100
 RANKED_WINDOW_PER_SECOND = 10
@@ -553,13 +554,14 @@ class Rooms:
         self.touched = {}
         self.leave_wait = LEAVE_REPORT_WAIT
 
-    def add_match(self, room, host, joiner, mode="casual", ladder_ids=None, others=()):
+    def add_match(self, room, host, joiner, mode="casual", ladder_ids=None, others=(), trial_ratings=None):
         seated = [host, joiner, *others]
         with self.lock:
             self.matches[room] = {"players": {player: name for player, name in seated},
                                   "slots": {player: slot for slot, (player, _) in enumerate(seated)},
                                   "created": time.monotonic(),
-                                  "mode": mode, "ladder": ladder_ids or {}, "set": None, "sets": 0}
+                                  "mode": mode, "ladder": ladder_ids or {}, "set": None, "sets": 0,
+                                  "trial": trial_ratings}
             self.touched[room] = time.monotonic()
 
     def mode(self, room):
@@ -683,7 +685,8 @@ class Rooms:
             verdict["void"] = True
             if reason:
                 verdict["reason"] = reason
-            self.ladder.void(room, [ladder_ids.get(p) for p in players], disposition, score)
+            if match["trial"] is None:
+                self.ladder.void(room, [ladder_ids.get(p) for p in players], disposition, score)
         else:
             loser = self.opponent(room, winner)
             if draw:
@@ -692,12 +695,17 @@ class Rooms:
                 verdict["ranking"] = [winner, loser]
             if reason:
                 verdict["reason"] = reason
-            changes = self.ladder.record(room, ladder_ids[winner], ladder_ids[loser], disposition, score, draw)
-            verdict["ratings"] = {pid: {"before": changes[ladder_ids[pid]][0],
-                                        "after": changes[ladder_ids[pid]][1]} for pid in (winner, loser)}
+            if match["trial"] is None:
+                changes = self.ladder.record(room, ladder_ids[winner], ladder_ids[loser], disposition, score, draw)
+                verdict["ratings"] = {pid: {"before": changes[ladder_ids[pid]][0],
+                                            "after": changes[ladder_ids[pid]][1]} for pid in (winner, loser)}
+            else:
+                verdict["ratings"] = {pid: {"before": match["trial"][pid], "after": match["trial"][pid]}
+                                      for pid in (winner, loser)}
         current["receipts"][(current["id"], "$final")] = verdict
         log("set_final", room=room, match=current["id"], disposition=disposition,
-            winner=self.name(room, winner) if winner else None, draw=draw, score=score)
+            winner=self.name(room, winner) if winner else None, draw=draw, score=score,
+            trial=match["trial"] is not None)
         self.send_all(room, verdict)
         self.send_all(room, {"t": "set-over", "ms": SET_OVER_MS})
 
@@ -1054,8 +1062,10 @@ class Matchmaker:
             ids = {entry.id: secrets.token_hex(12) for entry in seated}
             ranked = host.mode == "ranked"
             ladder_ids = {ids[entry.id]: entry.profile["id"] for entry in seated} if ranked else None
+            trial = ranked and not RELEASE_PATTERN.fullmatch(host.version)
+            trial_ratings = {ids[entry.id]: entry.profile["rating"] for entry in seated} if trial else None
             players = [(ids[entry.id], entry.name) for entry in seated]
-            self.rooms.add_match(room, players[0], players[1], host.mode, ladder_ids, players[2:])
+            self.rooms.add_match(room, players[0], players[1], host.mode, ladder_ids, players[2:], trial_ratings)
             for entry in seated:
                 others = [other for other in seated if other is not entry]
                 entry.state = "matched"
@@ -1068,7 +1078,7 @@ class Matchmaker:
                     payload["opponent_rating"] = others[0].profile["rating"]
                 entry.connection.send(payload)
             log("match", room=room, mode=host.mode, host=host.name, joiner=", ".join(e.name for e in seated[1:]),
-                players=len(seated), ping=ping)
+                players=len(seated), ping=ping, version=host.version, trial=trial)
             return
         for index, first in enumerate(probe.players):
             for second in probe.players[index + 1:]:
@@ -1526,6 +1536,23 @@ def ranked_self_test(server, site):
     assert second.receive("set-over")
     first.close()
     second.close()
+    rooms.add_match("trialroom", ("ta", "Alice"), ("tb", "Bob"), "ranked",
+                    {"ta": profiles["Alice"]["id"], "tb": profiles["Bob"]["id"]}, (), {"ta": 1023, "tb": 1044})
+    first, second = enter("trialroom", "ta"), enter("trialroom", "tb")
+    first.receive("join")
+    first.send({"t": "begin", "revision": 1})
+    first.receive("start")
+    second.receive("start")
+    first.send({"t": "leave"})
+    final = second.receive("result")
+    assert final["disposition"] == "forfeit" and final["ranking"] == ["tb", "ta"]
+    assert final["ratings"] == {"tb": {"before": 1044, "after": 1044}, "ta": {"before": 1023, "after": 1023}}
+    assert second.receive("set-over")
+    first.close()
+    second.close()
+    assert RELEASE_PATTERN.fullmatch("Subspace-1.0.9") and RELEASE_PATTERN.fullmatch("Subspace-1.0.9-3")
+    assert not RELEASE_PATTERN.fullmatch("Subspace-1.0.9-dirty")
+    assert not RELEASE_PATTERN.fullmatch("Subspace-1.0.9-3-dirty")
     ladder = json.load(urllib.request.urlopen(site + "/v1/ladder", timeout=3))["players"]
     assert [p["name"] for p in ladder] == ["Bob", "Alice"] and ladder[0]["wins"] == 1
     assert all(p["glicko"] == {"r": 1500, "rd": 117} and p["gxe"] == 50.0 for p in ladder)
@@ -1799,7 +1826,7 @@ def self_test():
         ranked_self_test(server, site)
         print("PASS: version-matched pairing, direct and server ping checks, declines, cancel, "
               "tickets, room roster names and slots, relay, keyframes, away/back, ranked accounts, "
-              "rating windows, set verdicts, Elo, forfeits, ladder")
+              "rating windows, set verdicts, Elo, forfeits, test-build sets, ladder")
     finally:
         server.shutdown()
         server.server_close()

@@ -678,7 +678,7 @@ if(APPLE)
     MACOSX_BUNDLE true
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
     XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
-    OUTPUT_NAME DolphinQt
+    OUTPUT_NAME Subspace
     )
 
   # Copy qt.conf into the bundle
@@ -742,6 +742,19 @@ if(APPLE)
       POST_BUILD COMMAND
       ${CMAKE_INSTALL_NAME_TOOL} -add_rpath "@executable_path/../Frameworks/"
       $<TARGET_FILE:dolphin-emu>)
+  endif()
+
+  if(TARGET dolphin-nogui)
+    add_dependencies(dolphin-emu dolphin-nogui)
+    add_custom_command(TARGET dolphin-emu
+      POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:dolphin-nogui>"
+              "$<TARGET_BUNDLE_DIR:dolphin-emu>/Contents/MacOS/dolphin-emu-nogui"
+      COMMAND sh -c "\"$0\" -add_rpath @executable_path/../Frameworks/ \"$1\" 2>/dev/null || true"
+              "${CMAKE_INSTALL_NAME_TOOL}"
+              "$<TARGET_BUNDLE_DIR:dolphin-emu>/Contents/MacOS/dolphin-emu-nogui"
+      VERBATIM
+    )
   endif()
 
   if(MACOS_CODE_SIGNING)

@@ -317,6 +317,8 @@ void PutCursor(GuestMemory& m, const View& v, float x, float y)
 
 constexpr u8 TURN_ON = 0x80;
 constexpr u8 TURN_FRAMES = 90;
+constexpr u8 TURN_REST = 30;
+constexpr int TURN_RETRY = 40;
 
 void CursorPresses(const RS::Plan& plan, State* s, StageCursors::State* c, u32 page)
 {
@@ -333,7 +335,7 @@ void CursorPresses(const RS::Plan& plan, State* s, StageCursors::State* c, u32 p
     const bool my_turn = step && step->port == port;
     const bool may_turn = my_turn || (step && step->port == RS::BOTH);
     if ((pressed & StageCursors::BTN_A) && on == StageCursors::PAGE_BUTTON && c->page_turn == 0 &&
-        may_turn)
+        c->page_frames == 0 && may_turn)
     {
       c->page_turn = static_cast<u8>(TURN_ON | port | (page & 3) << 1);
     }
@@ -442,16 +444,16 @@ void SelectFrame(GuestMemory& m, const View& v, State* s, bool casual)
     s->hovered = static_cast<s8>(hovered);
     if (c.page_turn)
       c.page_frames = static_cast<u8>(std::min(c.page_frames + 1, 255));
+    else if (c.page_frames > 0)
+      --c.page_frames;
   }
   if (c.page_turn &&
       ((page & 3) != static_cast<u32>((c.page_turn >> 1) & 3) || c.page_frames >= TURN_FRAMES ||
        s->progress.picked >= 0))
   {
     c.page_turn = 0;
-    c.page_frames = 0;
+    c.page_frames = TURN_REST;
   }
-  if (!c.page_turn)
-    c.page_frames = 0;
 
   u32 port = c.follower;
   if (s->progress.picked >= 0)
@@ -710,8 +712,11 @@ void Masks(const GuestMemory& m, Rollback::InputGate::Masks* masks)
       (*masks)[turn & 3].press |= PAD_BUTTON_A;
     return;
   }
-  if (c && c->page_turn && v.hovered_item == ITEM_PAGE && rested)
+  if (c && c->page_turn && v.hovered_item == ITEM_PAGE && rested &&
+      (s->hovered_for - 1) % TURN_RETRY < 2)
+  {
     (*masks)[c->page_turn & 1].press |= PAD_BUTTON_A;
+  }
 }
 
 std::optional<Ranked::Turn> CurrentTurn(const GuestMemory& m)

@@ -31,11 +31,15 @@
         </dict>
     </array>
     <key>CFBundleExecutable</key>
-    <string>DolphinQt</string>
+    <string>Subspace</string>
+    <key>CFBundleName</key>
+    <string>Subspace</string>
+    <key>CFBundleDisplayName</key>
+    <string>Subspace</string>
     <key>CFBundleIconFile</key>
     <string>Dolphin.icns</string>
     <key>CFBundleIdentifier</key>
-    <string>org.dolphin-emu.dolphin</string>
+    <string>com.hinkage.subspace</string>
     <key>CFBundleDevelopmentRegion</key>
     <string>English</string>
     <key>CFBundlePackageType</key>
@@ -46,6 +50,8 @@
     <string>public.app-category.games</string>
     <key>LSMinimumSystemVersion</key>
     <string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Subspace connects straight to other players on your network for netplay.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>CSResourcesFileMapped</key>

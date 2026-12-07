@@ -162,7 +162,7 @@ bool StartEngine(const std::string& replay, const std::string& disc, std::string
   const QString engine = OrcaEngine::Find();
   if (engine.isEmpty())
   {
-    *error = "SubspaceNoGUI.exe is missing";
+    *error = "the match engine (SubspaceNoGUI) is missing";
     return false;
   }
   QString folder_error;

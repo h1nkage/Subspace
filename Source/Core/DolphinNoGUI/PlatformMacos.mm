@@ -7,6 +7,7 @@
 #include "Common/MsgHandler.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/OverlayKey.h"
@@ -27,6 +28,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -874,7 +876,24 @@ void PlatformMacOS::ProcessEvents()
       shortcuts.SetFocus(IsEmbedded() ? IsWindowFocused() :
                                         ([m_window isKeyWindow] && [NSApp isActive]));
       const auto type = [event type];
-      if (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp || type == NSEventTypeFlagsChanged)
+      if (type == NSEventTypeKeyDown && ![event isARepeat] &&
+          !([event modifierFlags] & (NSEventModifierFlagShift | NSEventModifierFlagControl |
+                                     NSEventModifierFlagOption | NSEventModifierFlagCommand)) &&
+          Orca::UX::ReplayPlayback::Pending())
+      {
+        using Orca::UX::ReplayPlayback::Control;
+        const unsigned short code = [event keyCode];
+        const auto control = code == kVK_Space      ? std::optional(Control::PlayPause) :
+                             code == kVK_RightArrow ? std::optional(Control::Forward) :
+                             code == kVK_LeftArrow  ? std::optional(Control::Back) :
+                             code == kVK_Tab        ? std::optional(Control::FastOn) :
+                                                      std::optional<Control>();
+        handled = control && Orca::UX::ReplayPlayback::Press(*control);
+      }
+      if (type == NSEventTypeKeyUp && [event keyCode] == kVK_Tab)
+        Orca::UX::ReplayPlayback::Press(Orca::UX::ReplayPlayback::Control::FastOff);
+      if (!handled &&
+          (type == NSEventTypeKeyDown || type == NSEventTypeKeyUp || type == NSEventTypeFlagsChanged))
       {
         const auto flags = [event modifierFlags];
         const unsigned mods =
@@ -941,7 +960,10 @@ void PlatformMacOS::ProcessEvents()
     if (IsEmbedded())
       return;
     if (![m_window isKeyWindow] || ![NSApp isActive])
+    {
       Orca::UX::OverlayKey::Emit(Orca::UX::OverlayKey::Keys().Cancel());
+      Orca::UX::ReplayPlayback::Press(Orca::UX::ReplayPlayback::Control::FastOff);
+    }
 
     // Need to update if m_window becomes fullscreen
     m_window_fullscreen = [m_window styleMask] & NSWindowStyleMaskFullScreen;

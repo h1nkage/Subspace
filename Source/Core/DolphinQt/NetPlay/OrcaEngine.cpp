@@ -50,7 +50,7 @@ QString NextLogPath()
 {
   constexpr int KEEP = 5;
   const QString logs = QString::fromStdString(File::GetUserPath(D_LOGS_IDX));
-  const auto name = [&logs](int n) {
+  const auto name = [&logs](int n) -> QString {
     return n == 0 ? logs + QStringLiteral("orca-engine.log") :
                     logs + QStringLiteral("orca-engine.%1.log").arg(n);
   };

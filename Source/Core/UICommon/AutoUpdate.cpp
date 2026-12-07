@@ -109,26 +109,36 @@ void CleanupFromPreviousUpdate()
 constexpr std::string_view UPDATE_BASE_URL = "https://h1nkage.github.io/Subspace-Updates/";
 constexpr std::string_view RELEASE_PREFIX = "Subspace-";
 
-std::optional<std::array<u32, 3>> ReleaseNumbers(std::string_view version)
+bool ReleaseNumber(std::string_view part, u32* out)
+{
+  if (part.empty() || part.size() > 6 ||
+      !std::ranges::all_of(part, [](char c) { return c >= '0' && c <= '9'; }))
+  {
+    return false;
+  }
+  const auto [end, ec] = std::from_chars(part.data(), part.data() + part.size(), *out);
+  return ec == std::errc{} && end == part.data() + part.size();
+}
+
+std::optional<std::array<u32, 4>> ReleaseNumbers(std::string_view version)
 {
   if (!version.starts_with(RELEASE_PREFIX))
     return std::nullopt;
   version.remove_prefix(RELEASE_PREFIX.size());
-  std::array<u32, 3> numbers{};
-  for (std::size_t i = 0; i < numbers.size(); ++i)
+  std::array<u32, 4> numbers{};
+  if (const std::size_t dash = version.find('-'); dash != std::string_view::npos)
+  {
+    if (!ReleaseNumber(version.substr(dash + 1), &numbers[3]))
+      return std::nullopt;
+    version = version.substr(0, dash);
+  }
+  for (std::size_t i = 0; i < 3; ++i)
   {
     const std::size_t dot = version.find('.');
-    const bool last = i + 1 == numbers.size();
+    const bool last = i == 2;
     if (last == (dot != std::string_view::npos))
       return std::nullopt;
-    const std::string_view part = last ? version : version.substr(0, dot);
-    if (part.empty() || part.size() > 6 ||
-        !std::ranges::all_of(part, [](char c) { return c >= '0' && c <= '9'; }))
-    {
-      return std::nullopt;
-    }
-    const auto [end, ec] = std::from_chars(part.data(), part.data() + part.size(), numbers[i]);
-    if (ec != std::errc{} || end != part.data() + part.size())
+    if (!ReleaseNumber(last ? version : version.substr(0, dot), &numbers[i]))
       return std::nullopt;
     if (!last)
       version.remove_prefix(dot + 1);
@@ -201,7 +211,7 @@ void AutoUpdateChecker::CheckForUpdate(std::string_view update_track,
 
   const std::string own_version =
       hash_override.empty() ? Common::GetScmDescStr() : std::string(hash_override);
-  const std::optional<std::array<u32, 3>> own_numbers = ReleaseNumbers(own_version);
+  const std::optional<std::array<u32, 4>> own_numbers = ReleaseNumbers(own_version);
   if (!own_numbers)
   {
     if (is_manual_check)
@@ -240,7 +250,7 @@ void AutoUpdateChecker::CheckForUpdate(std::string_view update_track,
   };
 
   const picojson::value latest = field("version");
-  const std::optional<std::array<u32, 3>> latest_numbers =
+  const std::optional<std::array<u32, 4>> latest_numbers =
       latest.is<std::string>() ? ReleaseNumbers(latest.get<std::string>()) : std::nullopt;
   const std::optional<std::string> next_manifest = UpdateUrl(field("manifest"));
   const std::optional<std::string> content_store = UpdateUrl(field("content-store"));

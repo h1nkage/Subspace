@@ -169,6 +169,14 @@ int Hovered(const Layout& l, u32 page, int x, int y)
     if (t.page == page && t.rect.Contains(x, y))
       return t.stage;
   }
+  constexpr s16 reach = U(0.25f);
+  for (const Tile& t : l.tiles)
+  {
+    const Rect wide{static_cast<s16>(t.rect.x0 - reach), static_cast<s16>(t.rect.y0 - reach),
+                    static_cast<s16>(t.rect.x1 + reach), static_cast<s16>(t.rect.y1 + reach)};
+    if (t.page == page && wide.Contains(x, y))
+      return t.stage;
+  }
   if (l.pages && l.page_button.Contains(x, y))
     return PAGE_BUTTON;
   if (l.random_button.Contains(x, y))

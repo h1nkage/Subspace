@@ -482,13 +482,13 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
         masks[port].buttons |= PAD_BUTTON_B;
       const CssHand hand = ReadCssHand(m, port);
       const bool own_select = h.Solo() && port == 0;
-      const bool list = own_select && ReadCssNameList(m, port);
+      const bool list = ReadCssNameList(m, port);
       if (own_select && m.Valid(Queue::RAW + 1) &&
           CssBackTakesA(hand, RawHeld(m, port, PAD_BUTTON_A)))
       {
         masks[port].a_centres_stick = true;
       }
-      else if (own_select && !(Queue::ReadState(m).ready & 1) && CssNameTakesA(hand, port, list))
+      else if ((!own_select || !(Queue::ReadState(m).ready & 1)) && CssNameTakesA(hand, port, list))
       {
         masks[port].a_centres_stick = true;
         if (list)

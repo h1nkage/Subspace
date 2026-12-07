@@ -1,132 +1,109 @@
-# Subspace macOS (arm64) build (linux-lead for orca-lead, 10-24). MANUAL ONLY: workflow_dispatch, never on push or
-# pull_request, never a required check, so it cannot block a merge (The service's "no CI" rule is about the service repo).
-#
-# What it makes: Subspace.app, UNSIGNED, through Tools/orca-package-macos.sh with no signing credentials (the script
-# then leaves the linker's ad-hoc signature and names the zip *-unsigned.zip). The Mac release kit runs the full
-# unit suite. Developer ID signing, notarization and stapling stay on the Mac (the certificate never comes here).
-#
-# Two flavors: staging (the STAGING key, ORCA_STAGING_BUILD=1) and prod (the PRODUCTION key, no staging flag).
-# No secrets: the program embeds only the PUBLIC flat-bundle key for the flavor. No game files: the frame-for-frame
-# check (a hashlog against the kit) runs afterwards on a Mac with the disc.
-name: macOS build (manual)
+# Copyright 2026 Hinkage
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: macOS build
 
-# The run's title carries its inputs; the signing side checks it through the API (verify-ci-artifact).
-run-name: "macos-arm64 ${{ inputs.version }} commit=${{ inputs.commit }} source=${{ inputs.source_commit }} flavor=${{ inputs.flavor }}"
+run-name: "macOS ${{ inputs.ref }}"
 
 on:
   workflow_dispatch:
     inputs:
-      commit:
-        description: "Public snapshot commit to build (full sha, on ci/<version>)"
+      ref:
+        description: "Tag, branch or commit to build (for a release: Subspace-X.Y.Z)"
         required: true
-      source_commit:
-        description: "The PRIVATE release commit it was made from (full sha): goes into the compatibility key"
-        required: true
-      version:
-        description: "Subspace version, X.Y.Z"
-        required: true
-      flavor:
-        description: "Bundle-key flavor: staging (STAGING key) or prod (PRODUCTION key)"
-        required: true
-        default: staging
-        type: choice
-        options: [staging, prod]
+        default: main
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-${{ inputs.version }}
-  cancel-in-progress: false
+  group: macos-${{ inputs.ref }}
+  cancel-in-progress: true
 
 jobs:
-  package:
-    runs-on: macos-26 # Apple silicon with Xcode 26, as the Mac kit (Xcode 15's libc++ can't build this tree)
+  build:
+    runs-on: macos-26
     timeout-minutes: 150
     defaults:
       run:
-        shell: bash # runs as bash -eo pipefail: a failing command before a pipe fails the step
+        shell: bash
+    env:
+      QT_VERSION: 6.8.3
     steps:
-      - name: Check the inputs (they reach shell steps only after this)
-        env:
-          COMMIT: ${{ inputs.commit }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
-          VERSION: ${{ inputs.version }}
-          FLAVOR: ${{ inputs.flavor }}
-        run: |
-          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "commit must be a full 40-hex sha"; exit 1; }
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "source_commit must be a full 40-hex sha"; exit 1; }
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be X.Y.Z"; exit 1; }
-          [[ "$FLAVOR" == staging || "$FLAVOR" == prod ]] || { echo "flavor must be staging or prod"; exit 1; }
-
-      - name: Check out the release commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, pinned 2026-10-24
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.commit }}
-          fetch-depth: 1
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
           submodules: false
           persist-credentials: false
 
-      - name: Submodules (all but Qt and FFmpeg-bin)
+      - name: Submodules
         run: |
           for m in $(git config -f .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
             case "$m" in Externals/Qt|Externals/FFmpeg-bin) continue ;; esac
             git submodule update --init --recursive --depth 1 -- "$m" || git submodule update --init --recursive -- "$m"
           done
-          test -z "$(git status --porcelain)" || { echo "tree not clean"; git status --short | head; exit 1; }
+          test -z "$(git status --porcelain --untracked-files=no)" || { git status --short | head; exit 1; }
+          echo "VERSION=$(git describe --tags --always | sed -E 's/-g[0-9a-f]+$//; s/-0$//')" >> "$GITHUB_ENV"
 
-      - name: Tools
+      - name: Tools and Qt
         run: |
           brew list ninja >/dev/null 2>&1 || brew install ninja
-          cmake --version | head -1
+          pipx install aqtinstall
+          aqt install-qt mac desktop "$QT_VERSION" clang_64 -O "$RUNNER_TEMP/Qt"
+          echo "QT_DIR=$RUNNER_TEMP/Qt/$QT_VERSION/macos" >> "$GITHUB_ENV"
 
-      - name: Build and package, unsigned (Tools/orca-package-macos.sh, ${{ inputs.flavor }} flavor)
-        env:
-          ORCA_VERSION: ${{ inputs.version }}
-          ORCA_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
-          # staging: "1"; prod: empty, and unset below (the script then refuses the STAGING key).
-          ORCA_STAGING_BUILD: ${{ inputs.flavor == 'staging' && '1' || '' }}
-          ORCA_SOURCE_COMMIT: ${{ inputs.source_commit }}
-          # prod: the PRODUCTION key; staging: the STAGING key.
-          ORCA_BUNDLE_PUBLIC_KEY: ${{ inputs.flavor == 'prod' && '3b658bd504fde78f3ddd9bcb04a93a095df737fbbe657e83ba373f994cfcd87f' || '8422b8b28b82aff024427d77e6c72a38d9ea75bcb6533fe706c61006f742c0ab' }}
+      - name: Configure
         run: |
-          [ -n "$ORCA_STAGING_BUILD" ] || unset ORCA_STAGING_BUILD
-          # No CSC_LINK / APPLE_API_* here, so the script builds a release-configured bundle and leaves it unsigned.
-          for v in CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER ORCA_INTERNAL; do
-            [ -z "${!v:-}" ] || { echo "$v must not be set in CI"; exit 1; }
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DCMAKE_PREFIX_PATH="$QT_DIR" \
+            -DENABLE_QT=ON -DENABLE_NOGUI=ON -DORCA_MACOS_BUNDLE=OFF \
+            -DPOSTPROCESS_BUNDLE=ON \
+            -DUSE_SYSTEM_LIBS=OFF -DUSE_SYSTEM_ICONV=ON \
+            -DENABLE_VULKAN=OFF -DENCODE_FRAMEDUMPS=OFF -DENABLE_LLVM=OFF \
+            -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF -DUSE_UPNP=OFF \
+            -DENABLE_CLI_TOOL=OFF -DENABLE_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build --target dolphin-emu --parallel
+
+      - name: Sign and package
+        run: |
+          APP=$(find build/Binaries -maxdepth 1 -name 'Subspace.app' -type d | head -1)
+          [ -n "$APP" ] || { echo "no Subspace.app"; ls build/Binaries; exit 1; }
+          ENGINE="$APP/Contents/MacOS/dolphin-emu-nogui"
+          [ -x "$ENGINE" ] || { echo "no match engine inside Subspace.app"; exit 1; }
+          for exe in "$APP/Contents/MacOS/Subspace" "$ENGINE"; do
+            if otool -L "$exe" | grep -E '/opt/homebrew|/usr/local/'; then
+              echo "$exe links a library outside the bundle"; exit 1
+            fi
           done
-          Tools/orca-package-macos.sh "$RUNNER_TEMP/build" "$RUNNER_TEMP/out"
-          Z="$RUNNER_TEMP/out/subspace-${ORCA_VERSION}-macos-arm64-unsigned.zip"
-          test -f "$Z"
-          shasum -a 256 "$Z" | tee "$RUNNER_TEMP/out/SHA256SUMS"
-          stat -f '%z bytes' "$Z"
+          ENT=Source/Core/DolphinQt/DolphinEmu.entitlements
+          Tools/mac-codesign.sh -e "$ENT" - "$ENGINE"
+          Tools/mac-codesign.sh -e "$ENT" - "$APP"
+          codesign --verify --deep --strict "$APP"
+          STAGE="$RUNNER_TEMP/stage/Subspace"
+          mkdir -p "$STAGE"
+          ditto "$APP" "$STAGE/Subspace.app"
+          cp -R Games "$STAGE/Games"
+          cp -R LICENSES "$STAGE/Licenses"
+          cp COPYING "$STAGE/COPYING"
+          touch "$STAGE/portable.txt"
+          ZIP="$RUNNER_TEMP/$VERSION-macos.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$STAGE" "$ZIP"
+          shasum -a 256 "$ZIP" | tee "$RUNNER_TEMP/SHA256SUMS"
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 
-      - name: Check the program (keys and the private source commit)
-        env:
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
-          FLAVOR: ${{ inputs.flavor }}
-          ORCA_STAGING_BUILD: ${{ inputs.flavor == 'staging' && '1' || '' }}
-          ORCA_BUNDLE_PUBLIC_KEY: ${{ inputs.flavor == 'prod' && '3b658bd504fde78f3ddd9bcb04a93a095df737fbbe657e83ba373f994cfcd87f' || '8422b8b28b82aff024427d77e6c72a38d9ea75bcb6533fe706c61006f742c0ab' }}
-        run: |
-          [ -n "$ORCA_STAGING_BUILD" ] || unset ORCA_STAGING_BUILD
-          grep -q "SCM_REV_STR \"$SOURCE_COMMIT\"" "$RUNNER_TEMP/build/Source/Core/Common/scmrev.h" ||
-            { echo "scmrev.h does not carry the private source commit"; exit 1; }
-          EXE=$(find "$RUNNER_TEMP/build" -path '*Orca.app/Contents/MacOS/Orca' -type f | head -1)
-          [ -n "$EXE" ] || { echo "no Orca.app/Contents/MacOS/Orca in the build"; exit 1; }
-          python3 Tools/orca/bundle-key-guard.py "$RUNNER_TEMP/build" "$EXE"
-          LC_ALL=C grep -qaF "$ORCA_BUNDLE_PUBLIC_KEY" "$EXE" || { echo "the program does not hold the $FLAVOR bundle key"; exit 1; }
-          ! LC_ALL=C grep -qaF afb9463d5c16f0f617432d76f75f37a8c649e36d7c626088ba00b19dea115a43 "$EXE" || { echo "the program holds the TEST key"; exit 1; }
-          if [ "$FLAVOR" = prod ]; then
-            ! LC_ALL=C grep -qaF 8422b8b28b82aff024427d77e6c72a38d9ea75bcb6533fe706c61006f742c0ab "$EXE" || { echo "a prod program holds the STAGING key"; exit 1; }
-          fi
-          LC_ALL=C grep -qaF "$SOURCE_COMMIT" "$EXE" || echo "::warning::the program has no contiguous copy of the source commit (scmrev.h carries it)"
-
-      - name: Upload the unsigned app zip and its sha256
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4, pinned 2026-10-24
+      - name: Upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: subspace-${{ inputs.version }}-${{ inputs.commit }}-macos-arm64-${{ inputs.flavor }}-unsigned
+          name: ${{ env.VERSION }}-macos
           path: |
-            ${{ runner.temp }}/out/subspace-${{ inputs.version }}-macos-arm64-unsigned.zip
-            ${{ runner.temp }}/out/SHA256SUMS
+            ${{ env.ZIP }}
+            ${{ runner.temp }}/SHA256SUMS
           retention-days: 14
           if-no-files-found: error

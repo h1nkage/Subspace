@@ -486,7 +486,8 @@ void DecideAutoDelay()
   std::sort(sorted.begin(), sorted.end());
   const int ping = sorted[sorted.size() / 2];
   const int network_frames = (ping * 3 + 50) / 100;
-  const int extra = ping >= AUTO_DELAY_EXTRA_FROM_MS ? 1 : 0;
+  const int extra = (ping >= AUTO_DELAY_EXTRA_FROM_MS ? 1 : 0) +
+                    (s_auto_reduction == AUTO_DELAY_REDUCTION ? 1 : 0);
   const int frames = std::max(
       std::clamp(std::max(network_frames - s_auto_reduction, 1) + extra, 1,
                  Orca::Net::Config{}.max_delay),

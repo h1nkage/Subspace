@@ -474,6 +474,46 @@ TEST_F(OrcaBrawlStages, APageTurnGoesThroughThePageButton)
   EXPECT_EQ(ReadState(m)->progress.prefs[1], -1);
 }
 
+TEST_F(OrcaBrawlStages, ASlowPageTurnGetsOnePressNotOneEveryOtherFrame)
+{
+  FakeMemory m = Game("scSelStage");
+  Boundary(m);
+  Aim(m, 1, -1);
+  Push(m, 1, A);
+  ASSERT_NE(StageCursors::Read(m)->page_turn, 0);
+  m.Write32(TASK + 0x244, 0x35);
+  int presses = 0;
+  for (int i = 0; i < 30; ++i)
+  {
+    Boundary(m);
+    Rollback::InputGate::Masks masks{};
+    Masks(m, &masks);
+    presses += masks[1].press == PAD_BUTTON_A ? 1 : 0;
+  }
+  EXPECT_EQ(presses, 1);
+  EXPECT_NE(StageCursors::Read(m)->page_turn, 0);
+}
+
+TEST_F(OrcaBrawlStages, ASecondPageButtonPressRightAfterATurnIsIgnored)
+{
+  FakeMemory m = Game("scSelStage");
+  Boundary(m);
+  Aim(m, 1, -1);
+  Push(m, 1, A);
+  ASSERT_NE(StageCursors::Read(m)->page_turn, 0);
+  m.Write32(TASK + 0x228, 1);
+  Boundary(m);
+  ASSERT_EQ(StageCursors::Read(m)->page_turn, 0);
+  Aim(m, 1, -1);
+  Push(m, 1, A);
+  EXPECT_EQ(StageCursors::Read(m)->page_turn, 0);
+  for (int i = 0; i < 40; ++i)
+    Boundary(m);
+  Aim(m, 1, -1);
+  Push(m, 1, A);
+  EXPECT_EQ(StageCursors::Read(m)->page_turn & 0x81, 0x81);
+}
+
 TEST_F(OrcaBrawlStages, OnlyThePlayerWhoseStepItIsTurnsThePage)
 {
   FakeMemory m = Game("scSelStage");
@@ -1271,6 +1311,29 @@ TEST(OrcaStageCursors, EdgesAreSeenOnceAndTilesAreTheLayouts)
                            t.rect.y1 <= u.rect.y0 || u.rect.y1 <= t.rect.y0;
         EXPECT_TRUE(apart) << "game " << int(l->game) << " stages " << int(t.stage) << " and "
                            << int(u.stage);
+      }
+    }
+  }
+  for (const StageCursors::Layout* l : {&StageCursors::BrawlLayout(),
+                                       &StageCursors::BrawlRankedLayout()})
+  {
+    for (const StageCursors::Tile& t : l->tiles)
+    {
+      for (const StageCursors::Tile& u : l->tiles)
+      {
+        if (t.page != u.page || t.rect.x1 > u.rect.x0 || u.rect.x0 - t.rect.x1 > 8 ||
+            t.rect.y1 <= u.rect.y0 || u.rect.y1 <= t.rect.y0)
+        {
+          continue;
+        }
+        const int y = (std::max(t.rect.y0, u.rect.y0) + std::min(t.rect.y1, u.rect.y1)) / 2;
+        for (int x = t.rect.x1; x < u.rect.x0; ++x)
+        {
+          const int on = StageCursors::Hovered(*l, t.page, x, y);
+          EXPECT_TRUE(on == t.stage || on == u.stage)
+              << "game " << int(l->game) << " gap between stages " << int(t.stage) << " and "
+              << int(u.stage) << " at x " << x;
+        }
       }
     }
   }

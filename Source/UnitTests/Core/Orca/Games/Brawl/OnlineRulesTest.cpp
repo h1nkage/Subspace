@@ -471,7 +471,7 @@ TEST(OrcaOnlineRules, TheResultsScreenNeverTakesZ)
     EXPECT_TRUE(mask.Empty());
 }
 
-TEST(OrcaOnlineRules, TheQueuesOwnSelectLetsThePlayerPickTheirTagWhileNotSearching)
+TEST(OrcaOnlineRules, PlayersPickTheirTagOnTheQueuesSelects)
 {
   constexpr u16 A = PAD_BUTTON_A;
   FakeMemory m = Game("scSelctCharacter");
@@ -508,9 +508,9 @@ TEST(OrcaOnlineRules, TheQueuesOwnSelectLetsThePlayerPickTheirTagWhileNotSearchi
   for (const Mode mode : {Mode::Casual, Mode::Ranked})
   {
     WriteHeader(m, mode, Ruleset::Brawl, 0, 0, MB::FLAG_QUEUE2);
-    EXPECT_TRUE(GateMasks(m)[0].buttons & A);
+    EXPECT_FALSE(GateMasks(m)[0].buttons & A);
     m.Write32(CSS_AREA + 0x200, 1);
-    EXPECT_TRUE(GateMasks(m)[0].buttons & A);
+    EXPECT_FALSE(GateMasks(m)[0].buttons & A);
     m.Write32(CSS_AREA + 0x200, 0);
   }
 }

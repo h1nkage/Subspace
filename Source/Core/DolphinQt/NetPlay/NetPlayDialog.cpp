@@ -1652,7 +1652,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   const QString engine = OrcaEngine::Find();
   if (engine.isEmpty())
   {
-    DisplayMessage(tr("Start failed: SubspaceNoGUI.exe missing."), "red");
+    DisplayMessage(tr("Start failed: the match engine (SubspaceNoGUI) is missing."), "red");
     return;
   }
 
@@ -1794,7 +1794,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
     if (process != m_orca_process || error != QProcess::FailedToStart)
       return;
-    DisplayMessage(tr("Start failed: SubspaceNoGUI.exe failed."), "red");
+    DisplayMessage(tr("Start failed: the match engine (SubspaceNoGUI) did not start."), "red");
   });
 
   // Ports only change while the game window is closed (the host's button; hidden for others).

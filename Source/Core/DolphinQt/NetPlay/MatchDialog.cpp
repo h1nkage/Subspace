@@ -842,7 +842,7 @@ void MatchDialog::Launch(const MatchFound& match)
                                           OrcaEngine::PrepareUserFolder(game->GetGameID(), &folder_error);
   if (engine.isEmpty() || user.isEmpty())
   {
-    SearchEnded(engine.isEmpty() ? tr("Start failed: SubspaceNoGUI.exe missing.") :
+    SearchEnded(engine.isEmpty() ? tr("Start failed: the match engine (SubspaceNoGUI) is missing.") :
                                    tr("Game can't start; %1.").arg(folder_error));
     return;
   }
@@ -1013,7 +1013,7 @@ void MatchDialog::EngineFinished(int code)
   if (!m_error.isEmpty())
     SetStatus(tr("Your game against %1 closed: %2").arg(m_opponent, m_error));
   else if (code < 0)
-    SetStatus(tr("Start failed: SubspaceNoGUI.exe failed."));
+    SetStatus(tr("Start failed: the match engine (SubspaceNoGUI) did not start."));
   else if (code != 0)
     SetStatus(tr("Your game closed (exit code %1). Details: User\\Logs\\orca-engine.log in your "
                  "Subspace folder.")
