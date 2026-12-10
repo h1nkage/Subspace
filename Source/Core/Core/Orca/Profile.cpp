@@ -5,6 +5,7 @@
 
 #include "Core/Orca/Status.h"
 #include "Core/Orca/Session/Online.h"
+#include "Core/Orca/UX/Probe.h"
 
 #include <algorithm>
 #include <charconv>
@@ -70,7 +71,8 @@ bool ParseNumber(const std::string& text, u32* out)
 template <typename F>
 void ForEachUniversalSetting(F&& f)
 {
-  f(Config::MAIN_CPU_THREAD, false);
+  f(Config::MAIN_CPU_THREAD, !TestSingleCore());
+  f(Config::MAIN_GPU_DETERMINISM_MODE, std::string("fake-completion"));
   f(Config::MAIN_CPU_CORE, TestCpuCore().value_or(PowerPC::DefaultCPUCore()));
   f(Config::MAIN_OVERCLOCK_ENABLE, false);
   f(Config::MAIN_OVERCLOCK, 1.0f);
@@ -246,6 +248,12 @@ private:
 
 std::string GetEnv(const char* name)
 {
+  const std::string_view key = name;
+  const bool test_switch =
+      (key.starts_with("ORCA_TEST_") && key != "ORCA_TEST_DEV_GAME" && key != "ORCA_TEST_PLAYER") ||
+      key == "ORCA_INPUT" || key == "ORCA_FIGHT_SNAP" || key == "ORCA_LATE_INPUT";
+  if (test_switch && UX::TestSwitchesBlocked())
+    return {};
 #ifdef _WIN32
   const wchar_t* value = _wgetenv(UTF8ToWString(name).c_str());
   return value ? WStringToUTF8(value) : std::string();
@@ -280,6 +288,11 @@ int TestPads()
 bool TestSkipRender()
 {
   return SessionActive() && EnvIs("ORCA_TEST_SKIP_RENDER", "1");
+}
+
+bool TestSingleCore()
+{
+  return SessionActive() && EnvIs("ORCA_TEST_SINGLE_CORE", "1");
 }
 
 std::optional<int> TestNetDelayMs()
@@ -452,7 +465,7 @@ std::optional<u32> TestFxcFlags()
 
 bool TestOverridesActive()
 {
-  return TestPads() != 0 || TestSkipRender() || TestNetDelayMs().has_value() ||
+  return TestPads() != 0 || TestSkipRender() || TestSingleCore() || TestNetDelayMs().has_value() ||
          TestBlackoutConfig().has_value() ||
          TestSnapshotEvery() != 0 || TestFullSnapshots() || TestNoAfp() ||
          TestCpuCore().has_value() || !TestGateSpec().empty() || !TestQueueSpec().empty() ||

@@ -30,8 +30,10 @@
 #include <QSplitter>
 #include <QTableWidget>
 #include <QTextBrowser>
+#include <QTimer>
 
 #include <algorithm>
+#include <set>
 #include <utility>
 
 #ifdef HAS_LIBMGBA
@@ -45,6 +47,7 @@
 #include "Common/TraversalClient.h"
 #include "Core/NetPlayCommon.h"
 #include "Core/NetPlayProto.h"
+#include "Core/Orca/UX/Probe.h"
 
 #include "Core/Boot/Boot.h"
 #include "Core/Config/GraphicsSettings.h"
@@ -146,6 +149,9 @@ void NetPlayDialog::CreateMainLayout()
   m_main_layout = new QGridLayout;
   m_game_button = new QPushButton;
   m_start_button = new QPushButton(tr("Start"));
+  m_watch_button = new QPushButton(tr("Watch"));
+  m_join_wait_timer = new QTimer(this);
+  m_join_wait_timer->setInterval(50);
   m_rollback_box = new QSpinBox;
   m_rollback_box->setMinimum(1);
   m_rollback_box->setMaximum(10);
@@ -321,6 +327,7 @@ void NetPlayDialog::CreateMainLayout()
   auto* options_widget = new QGridLayout;
 
   options_widget->addWidget(m_start_button, 0, 0, Qt::AlignVCenter);
+  options_widget->addWidget(m_watch_button, 0, 0, Qt::AlignVCenter);
   options_widget->addWidget(m_overrides_button, 0, 1, Qt::AlignVCenter);
   options_widget->addWidget(m_quit_button, 0, 2, Qt::AlignVCenter | Qt::AlignRight);
   options_widget->setColumnStretch(2, 1000);
@@ -479,6 +486,8 @@ void NetPlayDialog::ConnectWidgets()
   connect(m_fixed_delay_action, &QAction::toggled, this, [hia_function] { hia_function(false); });
 
   connect(m_start_button, &QPushButton::clicked, this, &NetPlayDialog::OnStart);
+  connect(m_watch_button, &QPushButton::clicked, this, &NetPlayDialog::OnWatch);
+  connect(m_join_wait_timer, &QTimer::timeout, this, &NetPlayDialog::UpdateJoinWait);
   connect(m_quit_button, &QPushButton::clicked, this, &NetPlayDialog::reject);
 
   connect(m_game_button, &QPushButton::clicked, [this] {
@@ -561,6 +570,59 @@ void NetPlayDialog::OnIndexAdded(bool success, const std::string error)
 void NetPlayDialog::OnIndexRefreshFailed(const std::string error)
 {
   DisplayMessage(QString::fromStdString(error), "red");
+}
+
+static int PlayersWithPorts()
+{
+  const auto client = Settings::Instance().GetNetPlayClient();
+  if (!client)
+    return 0;
+  std::set<NetPlay::PlayerId> seated;
+  for (const NetPlay::PlayerId pid : client->GetPadMapping())
+  {
+    if (pid != 0)
+      seated.insert(pid);
+  }
+  return static_cast<int>(seated.size());
+}
+
+bool NetPlayDialog::LocalPlayerHasPort() const
+{
+  const auto client = Settings::Instance().GetNetPlayClient();
+  if (!client)
+    return false;
+  const NetPlay::PadMappingArray& ports = client->GetPadMapping();
+  return std::ranges::find(ports, client->GetLocalPlayerId()) != ports.end();
+}
+
+static void RefreshWatchButton(QPushButton* button, bool game_open)
+{
+  button->setEnabled(!game_open && !button->property("cooling").toBool());
+}
+
+void NetPlayDialog::OnWatch()
+{
+  const auto client = Settings::Instance().GetNetPlayClient();
+  if (!client)
+    return;
+  constexpr int WATCH_BUTTON_COOLDOWN_MS = 3000;
+  m_watch_button->setProperty("cooling", true);
+  RefreshWatchButton(m_watch_button, m_orca_process != nullptr);
+  QTimer::singleShot(WATCH_BUTTON_COOLDOWN_MS, this, [this] {
+    m_watch_button->setProperty("cooling", false);
+    RefreshWatchButton(m_watch_button, m_orca_process != nullptr);
+  });
+  if (!LocalPlayerHasPort())
+  {
+    client->RequestOrcaJoin();
+    return;
+  }
+  if (m_orca_process)
+  {
+    DisplayMessage(tr("Close your game window first."), "red");
+    return;
+  }
+  client->RequestOrcaWatch();
 }
 
 void NetPlayDialog::OnStart()
@@ -663,6 +725,7 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
   }
   ApplyOverrides();
   m_start_button->setHidden(!is_hosting);
+  m_watch_button->setHidden(is_hosting);
   m_kick_button->setHidden(!is_hosting);
   m_assign_ports_button->setHidden(!is_hosting);
   m_room_box->setHidden(!is_hosting);
@@ -672,6 +735,8 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
   m_kick_button->setEnabled(false);
 
   SetOptionsEnabled(true);
+  if (is_hosting && HostTournament() != 0)
+    DisplayMessage(tr("%1. Start needs exactly 2 players.").arg(TournamentNotice()), "green");
 
   QDialog::show();
   UpdateGUI();
@@ -740,8 +805,19 @@ void NetPlayDialog::UpdateGUI()
 
   if (static_cast<int>(players.size()) != m_player_count && m_player_count != 0)
     QApplication::alert(this);
+  const bool joined = static_cast<int>(players.size()) > m_player_count && m_player_count != 0;
+  if (joined)
+    StartJoinWait();
 
   m_player_count = static_cast<int>(players.size());
+  const bool has_port = LocalPlayerHasPort();
+  m_watch_button->setText(has_port ? tr("Watch") : tr("Join"));
+  m_overrides_button->setEnabled(has_port);
+  if (!has_port)
+    m_overrides_dialog->hide();
+  RefreshStartButton();
+  if (joined && HostTournament() != 0)
+    SendMessage(TournamentNotice().toStdString());
   ShowRollback(m_rollback_frames, m_rollback_chosen);
   AnnounceRollback();
 
@@ -959,11 +1035,67 @@ void NetPlayDialog::GameStatusChanged(bool running)
   QueueOnObject(this, [this, running] { SetOptionsEnabled(!running); });
 }
 
+void NetPlayDialog::StartJoinWait()
+{
+  m_join_wait_clock.start();
+  m_join_wait_timer->start();
+  UpdateJoinWait();
+}
+
+void NetPlayDialog::UpdateJoinWait()
+{
+  constexpr qint64 JOIN_WAIT_MS = 1000;
+  const qint64 left = JOIN_WAIT_MS - m_join_wait_clock.elapsed();
+  if (left <= 0)
+  {
+    m_join_wait_timer->stop();
+    RefreshStartButton();
+    return;
+  }
+  m_start_button->setEnabled(false);
+  m_start_button->setText(tr("Start (%1)").arg(QString::number((left + 99) / 100 / 10.0, 'f', 1)));
+}
+
+int NetPlayDialog::HostTournament() const
+{
+  const auto server = Settings::Instance().GetNetPlayServer();
+  return server ? server->OrcaTournament() : 0;
+}
+
+bool NetPlayDialog::TournamentBlocksStart() const
+{
+  const auto server = Settings::Instance().GetNetPlayServer();
+  if (!server || server->OrcaTournament() == 0)
+    return false;
+  std::set<NetPlay::PlayerId> with_ports{1};
+  for (const NetPlay::PlayerId pid : server->GetPadMapping())
+  {
+    if (pid != 0)
+      with_ports.insert(pid);
+  }
+  return with_ports.size() != 2;
+}
+
+void NetPlayDialog::RefreshStartButton()
+{
+  if (m_join_wait_timer->isActive())
+    return;
+  const bool blocked = TournamentBlocksStart();
+  m_start_button->setText(blocked ? tr("Start (needs 2 players)") : tr("Start"));
+  m_start_button->setEnabled(m_start_allowed && !blocked);
+}
+
+QString NetPlayDialog::TournamentNotice() const
+{
+  return tr("Tournament Mode: On (Best of %1)").arg(HostTournament());
+}
+
 void NetPlayDialog::SetOptionsEnabled(bool enabled)
 {
   if (Settings::Instance().GetNetPlayServer())
   {
-    m_start_button->setEnabled(enabled);
+    m_start_allowed = enabled;
+    RefreshStartButton();
     m_game_button->setEnabled(enabled);
     m_savedata_none_action->setEnabled(enabled);
     m_savedata_load_only_action->setEnabled(enabled);
@@ -1131,7 +1263,7 @@ void NetPlayDialog::OnRollbackFramesChanged(u32 frames, bool chosen)
 
 void NetPlayDialog::AnnounceRollback()
 {
-  const int shown = !m_rollback_chosen && m_player_count > 2 ? 10 : m_rollback_frames;
+  const int shown = !m_rollback_chosen && PlayersWithPorts() > 2 ? 10 : m_rollback_frames;
   if (shown == m_rollback_announced && m_rollback_chosen == m_rollback_announced_chosen)
     return;
   m_rollback_announced = shown;
@@ -1144,7 +1276,7 @@ void NetPlayDialog::AnnounceRollback()
 void NetPlayDialog::ShowRollback(int frames, bool chosen)
 {
   const QSignalBlocker blocker(m_rollback_box);
-  m_rollback_box->setValue(!chosen && m_player_count > 2 ? 10 : frames);
+  m_rollback_box->setValue(!chosen && PlayersWithPorts() > 2 ? 10 : frames);
 }
 
 void NetPlayDialog::SendOrcaRollback()
@@ -1174,7 +1306,7 @@ void NetPlayDialog::SendOrcaBuffer()
                               QStringLiteral("delay %1").arg(OwnBuffer()) :
                               QStringLiteral("autodelay %1 %2").arg(AutoFloor()).arg(AutoReduction());
   if (!m_orca_process || m_orca_process->state() != QProcess::Running ||
-      command == m_orca_buffer_sent)
+      command == m_orca_buffer_sent || !LocalPlayerHasPort())
   {
     return;
   }
@@ -1203,6 +1335,8 @@ void NetPlayDialog::SendOrcaShowPing(bool force)
   send("framems", Config::Get(Config::NETPLAY_SUBSPACE_FRAME_MS) ? 1 : 0, &m_orca_frame_ms_sent);
   send("cornerping", Config::Get(Config::NETPLAY_SUBSPACE_CORNER_PING) ? 1 : 0,
        &m_orca_corner_ping_sent);
+  send("stallraise", Config::Get(Config::NETPLAY_SUBSPACE_STALL_RAISE) ? 1 : 0,
+       &m_orca_stall_raise_sent);
 }
 
 void NetPlayDialog::SendOrcaVolume(bool force)
@@ -1666,6 +1800,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
 
   StopOrcaEngine();
   m_orca_process = new QProcess(this);
+  RefreshWatchButton(m_watch_button, true);
 
   QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
   // Never inherit YouGame's or a test's variables from the shell Dolphin started in.
@@ -1675,13 +1810,38 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   {
     env.remove(QString::fromLatin1(name));
   }
+  if (Orca::UX::ReleaseBuild())
+  {
+    for (const QString& key : env.keys())
+    {
+      if (key.startsWith(QStringLiteral("ORCA_TEST_"), Qt::CaseInsensitive) ||
+          key.compare(QStringLiteral("ORCA_INPUT"), Qt::CaseInsensitive) == 0 ||
+          key.compare(QStringLiteral("ORCA_FIGHT_SNAP"), Qt::CaseInsensitive) == 0 ||
+          key.compare(QStringLiteral("ORCA_LATE_INPUT"), Qt::CaseInsensitive) == 0)
+      {
+        env.remove(key);
+      }
+    }
+  }
   env.insert(QStringLiteral("ORCA_SESSION"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_LOCAL_ROOM"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_SITE"), QString::fromStdString(launch.site));
   env.insert(QStringLiteral("ORCA_ROOM"), QString::fromStdString(launch.room));
   env.insert(QStringLiteral("ORCA_JOIN"), launch.joining ? QStringLiteral("1") : QStringLiteral("0"));
-  if (!launch.joining)
+  if (!launch.joining && !launch.watching)
     env.insert(QStringLiteral("ORCA_FRIENDS_HOST"), QStringLiteral("1"));
+  env.remove(QStringLiteral("ORCA_REPLAY_SOURCE"));
+  env.remove(QStringLiteral("ORCA_REPLAY_ROOMS_ORIGIN"));
+  if (launch.watching)
+  {
+    QString watch_url = QString::fromStdString(launch.site);
+    watch_url.replace(QStringLiteral("http://"), QStringLiteral("ws://"));
+    watch_url += QStringLiteral("/room/%1?ticket=%2")
+                     .arg(QString::fromStdString(launch.room),
+                          QString::fromStdString(launch.ticket));
+    env.insert(QStringLiteral("ORCA_REPLAY_SOURCE"), watch_url);
+    env.insert(QStringLiteral("ORCA_REPLAY_ROOMS_ORIGIN"), QString::fromStdString(launch.site));
+  }
   env.insert(QStringLiteral("ORCA_NAME"), QString::fromStdString(launch.name).left(32));
   // The host's GameCube port: every game in the room maps seats to ports with it.
   env.insert(QStringLiteral("ORCA_HOST_PORT"), QString::number(launch.host_port));
@@ -1709,6 +1869,12 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     env.insert(QStringLiteral("ORCA_INPUT_DELAY"), QStringLiteral("auto"));
     env.insert(QStringLiteral("ORCA_AUTO_DELAY_MIN"), QString::number(AutoFloor()));
   }
+  env.remove(QStringLiteral("ORCA_START_PING"));
+  if (launch.start_ping > 0)
+    env.insert(QStringLiteral("ORCA_START_PING"), QString::number(launch.start_ping));
+  env.remove(QStringLiteral("ORCA_TOURNAMENT"));
+  if (launch.tournament != 0)
+    env.insert(QStringLiteral("ORCA_TOURNAMENT"), QString::number(launch.tournament));
   m_orca_rollback_sent = m_rollback_frames;
   m_orca_rollback_chosen_sent = m_rollback_chosen;
   env.insert(QStringLiteral("ORCA_ROLLBACK_FRAMES"), QString::number(m_orca_rollback_sent));
@@ -1720,7 +1886,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   // The engine's output goes to Logs/orca-engine.log, and its "orca error <code> <sentence>" line,
   // if any, becomes the lobby's message when the game closes.
   m_orca_log = std::make_unique<QFile>(OrcaEngine::NextLogPath());
-  if (!m_orca_log->open(QIODevice::WriteOnly | QIODevice::Truncate))
+  if (!m_orca_log->open(QIODevice::WriteOnly | QIODevice::Append))
     m_orca_log.reset();
   m_orca_output.clear();
   m_orca_error.clear();
@@ -1755,6 +1921,15 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
         m_orca_error = sentence > 0 ? line.mid(sentence + 1) : line.mid(11);
         m_orca_error_passed = false;
       }
+      else if (line == QStringLiteral("orca hour-limit"))
+      {
+        if (IsHosting())
+        {
+          DisplayMessage(tr("Your game has been open for over an hour. Spectators and new players "
+                            "can no longer join until you close the game window and restart."),
+                         "red");
+        }
+      }
       // A non-fatal error (an assert the game survives) is followed by more of the game's states.
       else if (!m_orca_error.isEmpty() && line.startsWith(QStringLiteral("orca state ")) &&
                line != QStringLiteral("orca state ended"))
@@ -1772,6 +1947,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     // These read on their own, with no "Your game closed" prefix.
     if (m_orca_error == QStringLiteral("Rev 0 not supported.") ||
         m_orca_error == QStringLiteral("Host closed game window.") ||
+        m_orca_error.startsWith(QStringLiteral("The host's game has been open for over an hour")) ||
         m_orca_error == QStringLiteral("Game window closed. Host is running a different Subspace version."))
       DisplayMessage(m_orca_error, "red");
     else if (!m_orca_error.isEmpty() && !m_orca_error_passed)
@@ -1787,6 +1963,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
       DisplayMessage(tr("Game window closed."), "");
     m_orca_process->deleteLater();
     m_orca_process = nullptr;
+    RefreshWatchButton(m_watch_button, false);
     m_orca_log.reset();
     GCAdapter::Init();  // the game gave the adapter back
     m_assign_ports_button->setEnabled(true);
@@ -1795,6 +1972,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     if (process != m_orca_process || error != QProcess::FailedToStart)
       return;
     DisplayMessage(tr("Start failed: the match engine (SubspaceNoGUI) did not start."), "red");
+    RefreshWatchButton(m_watch_button, false);
   });
 
   // Ports only change while the game window is closed (the host's button; hidden for others).
@@ -1815,6 +1993,12 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     SendOrcaVoices(false);
   });
   m_orca_process->start(engine, arguments);
+  if (launch.watching)
+  {
+    DisplayMessage(tr("Starting to watch. Your game replays the match so far first, with no "
+                      "picture; a long session takes a while."),
+                   "green");
+  }
   // The host already got the Start message (OnStart).
   if (launch.joining)
   {
@@ -1841,6 +2025,7 @@ void NetPlayDialog::StopOrcaEngine()
     }
   }
   process->deleteLater();
+  RefreshWatchButton(m_watch_button, false);
   m_orca_log.reset();
   GCAdapter::Init();
   m_assign_ports_button->setEnabled(true);

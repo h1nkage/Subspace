@@ -3,6 +3,9 @@
 
 #include "Core/PowerPC/Jit64/Jit.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <map>
 #include <span>
 #include <sstream>
@@ -46,7 +49,9 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCAnalyst.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Cow.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/WriteMarks.h"
 #include "Core/System.h"
 
 using namespace Gen;
@@ -949,6 +954,113 @@ bool Jit64::SetEmitterStateToFreeCodeRegion()
   return true;
 }
 
+void Jit64::ComputeWriteMarkPlans(u32 num_instructions)
+{
+  m_write_mark_plans.clear();
+  ResetWriteMarkPlans();
+  static const bool spans_off = [] {
+    const char* env = std::getenv("ORCA_TEST_NO_MARK_SPANS");
+    return env && *env == '1';
+  }();
+  if (spans_off || !jo.fastmem || jo.memcheck || !Rollback::Cow::WriteMarksEnabled())
+    return;
+
+  m_write_mark_plans.assign(num_instructions, WriteMarkPlan{});
+
+  struct Group
+  {
+    int first = -1;
+    s32 low = 0;
+    s32 high = 0;
+    int count = 0;
+  };
+  std::array<Group, 32> groups{};
+
+  const auto close_group = [&](int reg) {
+    Group& group = groups[reg];
+    if (group.first >= 0 && group.count >= 2)
+    {
+      m_write_mark_plans[group.first] =
+          WriteMarkPlan{WriteMarkAction::Span, group.low, group.high};
+    }
+    group = {};
+  };
+  const auto close_all = [&] {
+    for (int reg = 1; reg < 32; ++reg)
+      close_group(reg);
+  };
+
+  for (u32 i = 0; i < num_instructions; ++i)
+  {
+    const PPCAnalyst::CodeOp& op = m_code_buffer[i];
+    if (!op.skip)
+    {
+      s32 store_size = 0;
+      switch (op.inst.OPCD)
+      {
+      case 36:
+      case 52:
+        store_size = 4;
+        break;
+      case 38:
+        store_size = 1;
+        break;
+      case 44:
+        store_size = 2;
+        break;
+      case 54:
+        store_size = 8;
+        break;
+      default:
+        break;
+      }
+
+      const int ra = op.inst.RA;
+      if (store_size != 0 && ra != 0)
+      {
+        const s32 low = static_cast<s32>(static_cast<s16>(op.inst.SIMM_16));
+        const s32 high = low + store_size - 1;
+        Group& group = groups[ra];
+        if (group.first < 0)
+        {
+          group = Group{static_cast<int>(i), low, high, 1};
+        }
+        else
+        {
+          const s32 new_low = std::min(group.low, low);
+          const s32 new_high = std::max(group.high, high);
+          if (new_high - new_low < static_cast<s32>(Rollback::WriteMarks::PAGE_SIZE))
+          {
+            group.low = new_low;
+            group.high = new_high;
+            ++group.count;
+            m_write_mark_plans[i].action = WriteMarkAction::Skip;
+          }
+          else
+          {
+            close_group(ra);
+            group = Group{static_cast<int>(i), low, high, 1};
+          }
+        }
+      }
+    }
+
+    if (op.canEndBlock)
+    {
+      close_all();
+    }
+    else
+    {
+      for (const int reg : op.regsOut)
+      {
+        if (reg > 0)
+          close_group(reg);
+      }
+    }
+  }
+  close_all();
+}
+
 bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
 {
   js.firstFPInstructionFound = false;
@@ -1028,6 +1140,8 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
   {
     IntializeSpeculativeConstants();
   }
+
+  ComputeWriteMarkPlans(code_block.m_num_instructions);
 
   // Translate instructions
   for (u32 i = 0; i < code_block.m_num_instructions; i++)
@@ -1166,6 +1280,13 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
         js.firstFPInstructionFound = true;
       }
 
+      ClearPendingWriteMarkPlan();
+      if (i < m_write_mark_plans.size() &&
+          m_write_mark_plans[i].action != WriteMarkAction::Normal)
+      {
+        SetPendingWriteMarkPlan(op.inst.RA, m_write_mark_plans[i]);
+      }
+
       if (bJITRegisterCacheOff)
       {
         gpr.Flush();
@@ -1219,6 +1340,17 @@ bool Jit64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
           if (constant_propagation_result.compute_rc)
             FinalizeImmediateRC(constant_propagation_result.gpr_value);
         }
+      }
+
+      ClearPendingWriteMarkPlan();
+      if (op.canEndBlock)
+      {
+        ClearAllWriteMarkSpans();
+      }
+      else
+      {
+        for (const int reg : op.regsOut)
+          ClearWriteMarkSpan(reg);
       }
 
       js.fpr_is_store_safe = op.fprIsStoreSafeAfterInst;

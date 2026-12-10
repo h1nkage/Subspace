@@ -59,6 +59,7 @@
 #include "Core/Orca/BootPhase.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
 
@@ -916,16 +917,22 @@ void EmulationKernel::DoState(PointerWrap& p)
   p.Do(m_ppc_gid);
 
   m_iosc.DoState(p);
+  Rollback::NoteStateSection("IOS queues and keys");
   m_fs->DoState(p);
+  Rollback::NoteStateSection("IOS file system");
 
   if (m_title_id == Titles::MIOS)
     return;
 
   if (m_socket_manager)
     m_socket_manager->DoState(p);
+  Rollback::NoteStateSection("IOS sockets");
 
   for (const auto& entry : m_device_map)
+  {
     entry.second->DoState(p);
+    Rollback::NoteStateSection(("IOS " + entry.first).c_str());
+  }
 
   if (p.IsReadMode())
   {

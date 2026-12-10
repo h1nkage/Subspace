@@ -8,6 +8,7 @@
 #include <string>
 
 #include <QDialog>
+#include <QElapsedTimer>
 #include <QMenuBar>
 
 #include "Common/Lazy.h"
@@ -33,6 +34,7 @@ class QSpinBox;
 class QSplitter;
 class QTableWidget;
 class QTextEdit;
+class QTimer;
 
 class NetPlayDialog : public QDialog, public NetPlay::NetPlayUI
 {
@@ -136,6 +138,14 @@ private:
   void UpdateGUI();
   void GameStatusChanged(bool running);
   void SetOptionsEnabled(bool enabled);
+  void OnWatch();
+  bool LocalPlayerHasPort() const;
+  void StartJoinWait();
+  void UpdateJoinWait();
+  int HostTournament() const;
+  bool TournamentBlocksStart() const;
+  void RefreshStartButton();
+  QString TournamentNotice() const;
 
   void SendMessage(const std::string& message);
 
@@ -167,6 +177,10 @@ private:
   QMenu* m_other_menu;
   QPushButton* m_game_button;
   QPushButton* m_start_button;
+  QPushButton* m_watch_button;
+  QTimer* m_join_wait_timer = nullptr;
+  QElapsedTimer m_join_wait_clock;
+  bool m_start_allowed = true;
   QPushButton* m_overrides_button;
   QDialog* m_overrides_dialog;
   QCheckBox* m_overrides_check;
@@ -231,6 +245,7 @@ private:
   int m_orca_corner_sprite_sent = -1;
   int m_orca_corner_fps_sent = -1;
   int m_orca_corner_ping_sent = -1;
+  int m_orca_stall_raise_sent = -1;
   int m_orca_frame_ms_sent = -1;
   // The engine's output: copied to Logs/orca-engine.log, and scanned for its error line so the
   // lobby can say why a game closed.

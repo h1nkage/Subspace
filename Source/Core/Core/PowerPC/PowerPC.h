@@ -20,6 +20,7 @@
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/PPCCache.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
+#include "Core/Rollback/WriteMarks.h"
 
 class CPUCoreBase;
 class PointerWrap;
@@ -191,6 +192,8 @@ struct PowerPCState
 
   InstructionCache iCache;
   Cache dCache;
+
+  std::array<u8, Rollback::WriteMarks::COUNT + 1> write_marks{};
 
   void UpdateCR1()
   {

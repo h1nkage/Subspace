@@ -5,6 +5,9 @@
 
 #include <atomic>
 #include <cstddef>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <optional>
 
 #include "Common/BlockingLoop.h"
@@ -75,23 +78,42 @@ public:
   void ExitGpuLoop();
   void EmulatorState(bool running);
   void ResetVideoBuffer();
+  u32 UndecodedBytes() const;
+  void DrainOnCpu();
+  void WakeGpuThread();
+  void QueueAtPreprocessed(std::function<void(bool)> action);
+  void CancelQueuedActions();
+  bool GpuLoopRunning() const { return m_gpu_mainloop.IsRunning(); }
 
 private:
+  struct QueuedAction
+  {
+    u8* position = nullptr;
+    std::function<void(bool)> action;
+  };
+
+  void RunQueuedActions(u8* write_ptr);
   void RefreshConfig();
   void ReadDataFromFifo(u32 read_ptr);
-  void ReadDataFromFifoOnCPU(u32 read_ptr);
+  void ReadDataFromFifoOnCPU(u32 read_ptr, u32 bytes);
   int RunGpuOnCpu(int ticks);
   int WaitForGpuThread(int ticks);
   static void SyncGPUCallback(Core::System& system, u64 ticks, s64 cyclesLate);
 
   static constexpr u32 FIFO_SIZE = 2 * 1024 * 1024;
+  static constexpr u32 AUX_FIFO_SIZE = 8 * 1024 * 1024;
 
   Common::BlockingLoop m_gpu_mainloop;
 
   Common::Flag m_emu_running_state;
 
+  std::mutex m_queued_mutex;
+  std::mutex m_queued_run_mutex;
+  std::deque<QueuedAction> m_queued_actions;
+  std::atomic<bool> m_queued_actions_pending{false};
+
   // Most of this array is unlikely to be faulted in...
-  u8 m_fifo_aux_data[FIFO_SIZE]{};
+  u8 m_fifo_aux_data[AUX_FIFO_SIZE]{};
   u8* m_fifo_aux_write_ptr = nullptr;
   u8* m_fifo_aux_read_ptr = nullptr;
 

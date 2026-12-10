@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -37,6 +39,7 @@ public:
     virtual void Closed(u8 pid, u32 conn) = 0;
     virtual void KfResult(u8 pid, u32 req, u16 status, std::vector<u8> body) = 0;
     virtual void Launch(u8 pid, const LaunchInfo& launch) = 0;
+    virtual void StreamStarted(const LaunchInfo& watch) {}
   };
 
   struct Player
@@ -55,11 +58,14 @@ public:
   // added; PORTS_CHANGED (nothing launched) if the host's port changed or a seated player's seat
   // changed or went: ports only change while the host's game is closed. -1: no room was opened.
   static constexpr int PORTS_CHANGED = -2;
+  static constexpr int TWO_SEAT_ROOM = -3;
   int Start(const std::vector<Player>& players, int host_port);
   bool Running() const;
   std::string Code() const;
   // Lobby players with a seat in the room.
   std::vector<u8> LaunchedPids() const;
+  std::optional<LaunchInfo> WatchInfo(u8 pid) const;
+  bool StreamStarted() const;
   // Closes the room for everyone.
   void Stop();
 
@@ -90,6 +96,9 @@ private:
   // Drops a joiner from this game entirely (seat, launch, socket), as if never launched.
   void ForgetLocked(u8 pid);
   void StopLocked();
+  void OpenWatcherLocked(u8 pid, u32 conn);
+  void StreamFromHostLocked(const std::string& text, const std::string& encoded);
+  void ClearStreamLocked();
   bool StoreRoomOk(const std::string& room) const { return m_running && room == m_code; }
 
   Sink& m_sink;
@@ -111,5 +120,11 @@ private:
   std::set<u8> m_away;
   std::map<std::string, std::vector<u8>> m_keyframes;
   u64 m_keyframe_bytes = 0;
+  std::map<u8, u32> m_watchers;
+  std::map<u8, std::chrono::steady_clock::time_point> m_watch_opened;
+  std::vector<std::string> m_stream;
+  size_t m_stream_bytes = 0;
+  bool m_stream_over = false;
+  bool m_stream_announced = false;
 };
 }  // namespace Orca::Local

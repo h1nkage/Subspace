@@ -127,6 +127,13 @@ void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool 
   ReplayCapture::Frame(guard, frame, ports);
   if (!resimulating)
     ReplayPlayback::Frame(guard, frame);
+  if (!resimulating && !LoadCover::PlaySceneSeen())
+  {
+    const std::string scene = ReadSceneName(GuardMemory(guard));
+    if (scene == "scSelctCharacter" || scene == "scSelStage" || scene == "scMelee" ||
+        scene == "scVsResult")
+      LoadCover::NotePlayScene();
+  }
   if (!resimulating && LoadCover::Active() && !ReplayPlayback::Pending())
   {
     LoadCover::Tick(guard.GetSystem());

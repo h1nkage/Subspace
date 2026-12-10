@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <span>
+#include <string_view>
 
 #include "Common/CommonTypes.h"
 
@@ -21,6 +22,9 @@ bool Supported();
 
 bool On();
 void SetOn(bool on);
+void NoteScene(std::string_view scene);
+bool WaitingForMenuSong();
+void NoteMenuSong(bool playing);
 
 constexpr bool IsMusicVoice(u16 is_stream)
 {

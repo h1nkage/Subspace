@@ -712,10 +712,12 @@ void Masks(const GuestMemory& m, Rollback::InputGate::Masks* masks)
       (*masks)[turn & 3].press |= PAD_BUTTON_A;
     return;
   }
-  if (c && c->page_turn && v.hovered_item == ITEM_PAGE && rested &&
-      (s->hovered_for - 1) % TURN_RETRY < 2)
+  if (c && c->page_turn && v.hovered_item == ITEM_PAGE && rested)
   {
-    (*masks)[c->page_turn & 1].press |= PAD_BUTTON_A;
+    const bool cursor_moved_here = s->hovered_for <= c->page_frames;
+    const int waited = (cursor_moved_here ? s->hovered_for : c->page_frames) - 1;
+    if (waited >= 0 && waited % TURN_RETRY < 2)
+      (*masks)[c->page_turn & 1].press |= PAD_BUTTON_A;
   }
 }
 

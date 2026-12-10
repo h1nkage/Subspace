@@ -113,6 +113,7 @@
 #include "DolphinQt/NetPlay/NetPlayBrowser.h"
 #include "DolphinQt/NetPlay/NetPlayDialog.h"
 #include "DolphinQt/NetPlay/NetPlaySetupDialog.h"
+#include "DolphinQt/NetPlay/TournamentDialog.h"
 #include "DolphinQt/QtUtils/DolphinFileDialog.h"
 #include "DolphinQt/QtUtils/FileOpenEventFilter.h"
 #include "DolphinQt/QtUtils/ModalMessageBox.h"
@@ -1740,6 +1741,12 @@ bool MainWindow::NetPlayJoin()
     return false;
   }
 
+  if (!is_hosting_netplay && NetPlaySetupDialog::Spectate())
+  {
+    Settings::Instance().GetNetPlayClient()->RequestOrcaSpectate();
+    Settings::Instance().GetNetPlayClient()->SendChatMessage("Joined as a spectator.");
+  }
+
   m_netplay_setup_dialog->close();
   m_netplay_dialog->show(nickname, is_traversal);
 
@@ -1791,6 +1798,8 @@ bool MainWindow::NetPlayHost(const UICommon::GameFile& game)
     return false;
   }
 
+  Settings::Instance().GetNetPlayServer()->SetOrcaTournament(
+      static_cast<u8>(TournamentDialog::BestOf()));
   Settings::Instance().GetNetPlayServer()->ChangeGame(game.GetSyncIdentifier(),
                                                       m_game_list->GetNetPlayName(game));
 

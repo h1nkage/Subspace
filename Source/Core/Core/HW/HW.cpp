@@ -24,6 +24,7 @@
 #include "Core/HW/VideoInterface.h"
 #include "Core/HW/WII_IPC.h"
 #include "Core/IOS/IOS.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/State.h"
 #include "Core/System.h"
 
@@ -87,35 +88,49 @@ void DoState(Core::System& system, PointerWrap& p)
 {
   system.GetMemory().DoState(p);
   p.DoMarker("Memory");
+  Rollback::NoteStateSection("Memory");
   system.GetMemoryInterface().DoState(p);
   p.DoMarker("MemoryInterface");
+  Rollback::NoteStateSection("MemoryInterface");
   system.GetVideoInterface().DoState(p);
   p.DoMarker("VideoInterface");
+  Rollback::NoteStateSection("VideoInterface");
   system.GetSerialInterface().DoState(p);
   p.DoMarker("SerialInterface");
+  Rollback::NoteStateSection("SerialInterface");
   system.GetProcessorInterface().DoState(p);
   p.DoMarker("ProcessorInterface");
+  Rollback::NoteStateSection("ProcessorInterface");
   system.GetDSP().DoState(p);
   p.DoMarker("DSP");
+  Rollback::NoteStateSection("DSP");
   system.GetDVDInterface().DoState(p);
   p.DoMarker("DVDInterface");
+  Rollback::NoteStateSection("DVDInterface");
   system.GetGPFifo().DoState(p);
   p.DoMarker("GPFifo");
+  Rollback::NoteStateSection("GPFifo");
   system.GetExpansionInterface().DoState(p);
   p.DoMarker("ExpansionInterface");
+  Rollback::NoteStateSection("ExpansionInterface");
   system.GetAudioInterface().DoState(p);
   p.DoMarker("AudioInterface");
+  Rollback::NoteStateSection("AudioInterface");
   system.GetHSP().DoState(p);
   p.DoMarker("HSP");
+  Rollback::NoteStateSection("HSP");
 
   if (system.IsWii())
   {
     system.GetWiiIPC().DoState(p);
     p.DoMarker("IOS");
+    Rollback::NoteStateSection("IOS");
     system.GetIOS()->DoState(p);
     p.DoMarker("IOS::HLE");
+    Rollback::NoteStateSection("IOS::HLE");
   }
 
   p.DoMarker("WIIHW");
+  Rollback::NoteStateSection("WIIHW");
 }
 }  // namespace HW

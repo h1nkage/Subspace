@@ -19,6 +19,7 @@
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/Games/Brawl/BrawlModule.h"
+#include "Core/Orca/UX/Probe.h"
 
 namespace Orca::UX
 {
@@ -786,6 +787,44 @@ std::optional<std::vector<u8>> OwnControlsReader::Read(const GuestMemory& m,
   return blob;
 }
 
+namespace
+{
+void WearTestTags(GuestMemory& m, const std::vector<Events::PortInfo>& ports)
+{
+  static const bool s_wear = [] {
+    const char* v = std::getenv("ORCA_TEST_WEAR_TAGS");
+    return v && std::string_view(v) == "1";
+  }();
+  if (!s_wear || !TestKnobsAllowed())
+    return;
+  u32 task = 0, tags = 0;
+  if (!CharacterSelectTask(m, &task) || !TagTable(m, &tags))
+    return;
+  for (const Events::PortInfo& p : ports)
+  {
+    if (p.port < 0 || p.port > 3 || p.name.empty())
+      continue;
+    const std::optional<u32> area = JoinedArea(m, task, p.port);
+    if (!area)
+      continue;
+    const std::u16string name = BrawlTag(p.name);
+    if (name.empty())
+      continue;
+    int slot = FindTag(m, tags, name);
+    if (slot < 0)
+      slot = MakeTag(m, tags, name);
+    if (slot < 0)
+      continue;
+    if (m.Read32(*area + AREA_NAME_ID) != static_cast<u32>(slot))
+    {
+      m.Write32(*area + AREA_NAME_ID, static_cast<u32>(slot));
+      NOTICE_LOG_FMT(ROLLBACK, "Name tags: test tag {} worn by P{} (slot {})", p.name,
+                     p.port + 1, slot);
+    }
+  }
+}
+}
+
 std::optional<std::vector<u8>> NameTagsFrame(GuestMemory& m,
                                              const std::vector<Events::PortInfo>& write_ports,
                                              const std::vector<Events::PortInfo>& ports,
@@ -793,6 +832,7 @@ std::optional<std::vector<u8>> NameTagsFrame(GuestMemory& m,
                                              u64 resyncs)
 {
   ApplyNameTags(m, write_ports, false);
+  WearTestTags(m, write_ports);
   if (Net::ReplayScope::ViewNamesPlaying())
     ApplyNameTags(m, write_ports, true);
   if (!reader)

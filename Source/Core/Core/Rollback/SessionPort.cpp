@@ -14,6 +14,7 @@
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/InputAge.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/System.h"
 
@@ -113,6 +114,11 @@ bool RingPort::LoadImage(MachineImage image, int frame)
 {
   m_saved_since_run = -1;
   return m_ring.LoadMachineImage(m_system, std::move(image), frame);
+}
+
+void RingPort::SetFinalResimFrame(bool final_frame)
+{
+  Rollback::SetFinalResimFrame(final_frame && !m_catching_up);
 }
 
 void RingPort::SetResimulating(bool resimulating)
@@ -259,7 +265,11 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
       if (waited)
         game.ResetPacing();
       if (step.kind == Orca::Net::StepKind::Run && !session.Resimulating())
+      {
         game.SetSpeedScale(session.SpeedScale());
+        if (const auto sampled = session.TakeAppliedSample())
+          Rollback::InputAge::Applied(*sampled);
+      }
       return finish(step);
     }
     const auto poll_time = std::chrono::steady_clock::now();

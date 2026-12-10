@@ -18,6 +18,7 @@
 #include "Core/Orca/Games/Brawl/OnlineMenu.h"
 #include "Core/Orca/Games/Brawl/OnlineRules.h"
 #include "Core/Orca/Games/Brawl/Rulesets.h"
+#include "Core/Orca/Session/Online.h"
 #include "Core/Orca/UX/Probe.h"
 #include "Core/Orca/UX/QueueApp.h"
 #include "Core/Orca/UX/SetEnd.h"
@@ -57,9 +58,9 @@ u8 Byte(int v)
   return v < 0 || v > 254 ? 0xFF : static_cast<u8>(v);
 }
 
-const Ranked::Ruleset* RulesOf(Ruleset ruleset)
+const Ranked::Ruleset* RulesOf(Ruleset ruleset, bool best_of_5 = false)
 {
-  return Rulesets::ByBlock(static_cast<u8>(ruleset));
+  return Rulesets::ByBlock(static_cast<u8>(ruleset), best_of_5);
 }
 constexpr int NO_RULESET_WINS = 2;
 constexpr int NO_RULESET_VOID_AFTER_TIES = 5;
@@ -142,9 +143,9 @@ std::optional<GameRecord> Judge(Ruleset ruleset, const SetState& set, const Resu
   return std::nullopt;
 }
 
-SetState Step(SetState s, Ruleset ruleset, const Facts& f, u32 frame)
+SetState Step(SetState s, Ruleset ruleset, const Facts& f, u32 frame, bool best_of_5)
 {
-  const Ranked::Ruleset* rules = RulesOf(ruleset);
+  const Ranked::Ruleset* rules = RulesOf(ruleset, best_of_5);
   const bool judged = Judged(rules);
   if (s.done)
   {
@@ -524,7 +525,8 @@ void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
   }
   const Facts facts = ReadFacts(memory, true);
   const SetState before = SetBlock::ReadSet(memory);
-  const SetState after = Step(before, header->ruleset, facts, static_cast<u32>(frame));
+  const SetState after =
+      Step(before, header->ruleset, facts, static_cast<u32>(frame), header->best_of_5);
   if (after != before)
   {
     SetBlock::WriteSet(memory, after);
@@ -548,7 +550,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
                                        "");
     }
   }
-  const Ranked::Ruleset* rules = RulesOf(header->ruleset);
+  const Ranked::Ruleset* rules = RulesOf(header->ruleset, header->best_of_5);
   if (rules && rules->SetWritesGameRules() && facts.scene != Scene::Fight)
   {
     static const std::optional<std::pair<u8, u8>> s_rules = []() -> std::optional<std::pair<u8, u8>> {
@@ -570,8 +572,10 @@ void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
   {
     const int me = s_local_port.load(std::memory_order_relaxed) == 1 ? 1 : 0;
     const GameRecord& last = after.records[std::min(after.games, u8(SetBlock::MAX_RECORDS)) - 1];
+    const bool rated = Orca::Online::TournamentBestOf() == 0;
     SetEnd::Current().BlockSetOver(last.start, after.winner == me, after.wins[me],
-                                   after.wins[1 - me], QueueApp::OwnRating(), SetEnd::NowMs());
+                                   after.wins[1 - me], rated ? QueueApp::OwnRating() : -1,
+                                   SetEnd::NowMs(), rated);
   }
   const bool fighting = facts.scene == Scene::Fight || facts.scene == Scene::Between;
   const bool results = facts.scene == Scene::Results;

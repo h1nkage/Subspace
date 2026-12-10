@@ -126,6 +126,7 @@ public:
   // restore pages whatever their protection elsewhere. Made on first use; null if it can't be.
   u8* GetRollbackAlias(bool exram);
   bool HasPageTableMappings() const { return !m_page_table_mapped_entries.empty(); }
+  bool LogicalRamMirrorsPhysical() const;
   void AddPageTableMapping(u32 logical_address, u32 translated_address, bool writeable);
   void RemovePageTableMappings(const std::set<u32>& mappings);
   void RemoveAllPageTableMappings();
@@ -144,6 +145,7 @@ public:
   // If the specified range is within a single valid memory region, returns a pointer to the start
   // of the corresponding range in host memory. Otherwise, returns nullptr.
   u8* GetPointerForRange(u32 address, size_t size) const;
+  const u8* GetPointerForRangeReadOnly(u32 address, size_t size) const;
   void CopyFromEmu(void* data, u32 address, size_t size) const;
   void CopyToEmu(u32 address, const void* data, size_t size);
   void Memset(u32 address, u8 value, size_t size);
@@ -163,7 +165,7 @@ public:
   template <typename T>
   void CopyFromEmuSwapped(T* data, u32 address, size_t size) const
   {
-    const T* src = reinterpret_cast<T*>(GetPointerForRange(address, size));
+    const T* src = reinterpret_cast<const T*>(GetPointerForRangeReadOnly(address, size));
 
     if (src == nullptr)
       return;

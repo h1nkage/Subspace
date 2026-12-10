@@ -76,6 +76,7 @@ std::optional<Header> ReadHeader(const GuestMemory& memory)
     return std::nullopt;
   h.mode = static_cast<Mode>(mode);
   h.ruleset = static_cast<Ruleset>(ruleset);
+  h.best_of_5 = (R8(memory, HDR_FLAGS) & Orca::Engine::FLAG_BEST_OF_5) != 0;
   return h;
 }
 
@@ -90,7 +91,7 @@ int WriteHeader(GuestMemory& memory, const Header& header)
   w.U8(HDR_MODE, static_cast<u8>(header.mode));
   w.U8(HDR_RULESET, static_cast<u8>(header.ruleset));
   int changed = w.changed;
-  if (!before || *before != header)
+  if (!before || before->mode != header.mode || before->ruleset != header.ruleset)
     changed += WriteSet(memory, SetState{});
   return changed;
 }

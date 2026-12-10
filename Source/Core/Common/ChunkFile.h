@@ -316,7 +316,8 @@ public:
   }
 
   // Rollback harness diagnostics: when set, DoMarker records (name, write position) in write mode.
-  static inline std::vector<std::pair<std::string, const u8*>>* s_marker_log = nullptr;
+  static inline thread_local std::vector<std::pair<std::string, const u8*>>* s_marker_log =
+      nullptr;
 
   void DoMarker(const std::string& prevName, u32 arbitraryNumber = 0x42)
   {

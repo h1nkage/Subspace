@@ -26,6 +26,7 @@
 #include "Common/Logging/Log.h"
 #include "Core/Core.h"
 #include "Core/ConfigManager.h"
+#include "Core/CoreTiming.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/UX/UX.h"
@@ -66,6 +67,14 @@ constexpr int LEAD = 3;
 constexpr int MAX_SWEEP_US = 100'000;
 constexpr std::size_t FIRST_MATCH_BLOCKS = 32'000;
 constexpr std::size_t LATER_MATCH_BLOCKS = 8'000;
+constexpr auto BURST_LIMIT = std::chrono::seconds(3);
+constexpr std::string_view CHARACTER_SELECT_SCENE = "scSelctCharacter";
+constexpr std::string_view STAGE_SELECT_SCENE = "scSelStage";
+constexpr double SPARE_FRAME_MS = 1000.0 / 60.0;
+constexpr double SPARE_MARGIN_MS = 4.0;
+constexpr double SPARE_MAX_MS = 8.0;
+constexpr int SPARE_IDLE_FRAMES = 30;
+constexpr int LOAD_SCREEN_FRAME = 120;
 constexpr int RECORD_FRAMES = 600;
 static_assert(WARM_FRAMES <= RECORD_FRAMES);
 constexpr int STABLE_AFTER = 60;
@@ -207,6 +216,20 @@ private:
   void EndMatch();
   void StopWarm();
   void Warm(const Core::CPUThreadGuard& guard);
+  enum class Outcome
+  {
+    Compiled,
+    Present,
+    NotLoaded,
+    Discarded,
+    NoRoom,
+  };
+  bool TakeKnown();
+  void ReserveOnce(JitBase& jit);
+  Outcome CompileKnown(const Core::CPUThreadGuard& guard, JitBase& jit, const Block& b);
+  void WatchScene(const Core::CPUThreadGuard& guard);
+  void WarmInSpareTime(const Core::CPUThreadGuard& guard);
+  void WarmAll(const Core::CPUThreadGuard& guard, std::string_view when);
   void CheckStable(int up_to_frame);
   void FinishRecording();
   void LogWarm();
@@ -226,6 +249,18 @@ private:
   std::optional<std::vector<u8>> m_seed_bytes;
 
   bool m_seen_other_scene = false;
+  std::optional<Scene> m_last_scene;
+  bool m_spare_scene = false;
+  std::vector<u32> m_spare_order;
+  std::size_t m_spare_cursor = 0;
+  bool m_spare_pass_compiled = false;
+  int m_spare_idle_until = 0;
+  std::optional<std::chrono::steady_clock::time_point> m_spare_last_end;
+  double m_spare_last_slept = 0;
+  int m_spare_compiled = 0;
+  double m_spare_ms = 0;
+  int m_load_frame = LOAD_SCREEN_FRAME;
+  bool m_reserved = false;
   bool m_in_match = false;
   int m_match_frame = 0;
   int m_matches = 0;
@@ -277,6 +312,8 @@ bool State::Enabled()
     m_budget_us = std::clamp(std::atoi(budget.c_str()), 0, 100'000);
   if (const std::string slow = GetEnv("ORCA_TEST_JITWARM_SLOW_US"); !slow.empty())
     m_test_slow_us = std::clamp(std::atoi(slow.c_str()), 0, 10'000);
+  if (const std::string frame = GetEnv("ORCA_JITWARM_LOAD_FRAME"); !frame.empty())
+    m_load_frame = std::clamp(std::atoi(frame.c_str()), 0, WARM_FRAMES - 1);
   const std::string log = GetEnv("ORCA_JITWARM_LOG");
   m_log_frames = log == "1" || log == "2";
   m_log_presence = log == "2";
@@ -523,6 +560,9 @@ void State::FinishRecording()
     INFO_LOG_FMT(ROLLBACK, "JIT warm-up: {} blocks kept ({} bytes)", count, bytes.size());
   });
   m_known.clear();
+  m_reserved = false;
+  m_spare_order.clear();
+  m_spare_cursor = 0;
   m_stable.clear();
   m_status.clear();
   m_queue.clear();
@@ -687,6 +727,203 @@ void State::Warm(const Core::CPUThreadGuard& guard)
     StopWarm();
 }
 
+bool State::TakeKnown()
+{
+  {
+    std::lock_guard lock(m_mutex);
+    if (m_ready)
+    {
+      m_known = std::move(*m_ready);
+      m_ready.reset();
+      m_spare_order.clear();
+      m_reserved = false;
+    }
+  }
+  if (m_known.empty())
+    return false;
+  if (m_io.joinable())
+    m_io.join();
+  if (m_spare_order.size() != m_known.size())
+  {
+    m_spare_order.resize(m_known.size());
+    std::iota(m_spare_order.begin(), m_spare_order.end(), 0u);
+    std::stable_sort(m_spare_order.begin(), m_spare_order.end(),
+                     [this](u32 a, u32 b) { return m_known[a].when < m_known[b].when; });
+    m_spare_cursor = 0;
+    m_spare_pass_compiled = false;
+    m_spare_idle_until = 0;
+  }
+  return true;
+}
+
+void State::ReserveOnce(JitBase& jit)
+{
+  if (m_reserved)
+    return;
+  m_reserved = true;
+  jit.ReserveForBlocks(m_known.size() + LATER_MATCH_BLOCKS);
+}
+
+State::Outcome State::CompileKnown(const Core::CPUThreadGuard& guard, JitBase& jit,
+                                   const Block& b)
+{
+  auto& system = guard.GetSystem();
+  auto& ppc_state = system.GetPPCState();
+  JitBaseBlockCache& cache = *jit.GetBlockCache();
+  const CPUEmuFeatureFlags flags = ppc_state.feature_flags;
+  if (b.flags != flags || system.GetMMU().InstructionBATTranslate(b.effective) != b.physical)
+    return Outcome::NotLoaded;
+  if (cache.GetBlockFromStartAddress(b.effective, flags))
+    return Outcome::Present;
+  if (HashRanges(Mem1(), Mem2(), b.ranges) != b.hash)
+    return Outcome::NotLoaded;
+  if (!jit.CanCompileFromHook())
+    return Outcome::NoRoom;
+  m_compiling = true;
+  PowerPC::RoundingModeUpdated(ppc_state);
+  const bool fit = jit.CompileFromHook(b.effective);
+  Common::FPU::LoadDefaultSIMDState();
+  m_compiling = false;
+  if (!fit)
+    return Outcome::NoRoom;
+  JitBlock* block = cache.GetBlockFromStartAddress(b.effective, flags);
+  bool same = block != nullptr;
+  if (same)
+  {
+    auto it = b.ranges.begin();
+    for (const auto& [range_start, range_end] : block->physical_addresses)
+    {
+      if (it == b.ranges.end() || it->first != range_start || it->second != range_end)
+      {
+        same = false;
+        break;
+      }
+      ++it;
+    }
+    same = same && it == b.ranges.end();
+  }
+  if (!same)
+  {
+    if (block)
+      cache.EraseSingleBlock(*block);
+    return Outcome::Discarded;
+  }
+  return Outcome::Compiled;
+}
+
+void State::WatchScene(const Core::CPUThreadGuard& guard)
+{
+  const std::optional<Scene> scene = CurrentScene(guard);
+  if (!scene || scene == m_last_scene)
+    return;
+  m_last_scene = scene;
+  const std::string name = SceneName(guard, scene->name);
+  const bool spare = name == CHARACTER_SELECT_SCENE || name == STAGE_SELECT_SCENE;
+  if (m_spare_scene && !spare && m_spare_compiled > 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "JIT warm-up: {} blocks compiled in spare frame time so far ({:.1f} ms)",
+                   m_spare_compiled, m_spare_ms);
+  }
+  if (spare && !m_spare_scene)
+  {
+    m_spare_compiled = 0;
+    m_spare_ms = 0;
+  }
+  m_spare_scene = spare;
+  m_spare_last_end.reset();
+}
+
+void State::WarmInSpareTime(const Core::CPUThreadGuard& guard)
+{
+  auto& system = guard.GetSystem();
+  const auto now = std::chrono::steady_clock::now();
+  const double slept = system.GetCoreTiming().ThrottleSleptMs();
+  const std::optional<std::chrono::steady_clock::time_point> last_end = m_spare_last_end;
+  const double last_slept = m_spare_last_slept;
+  m_spare_last_end = now;
+  m_spare_last_slept = slept;
+  if (!last_end || m_budget_us <= 0 || m_boundaries < m_spare_idle_until)
+    return;
+  auto* jit = static_cast<JitBase*>(system.GetJitInterface().GetCore());
+  if (!jit || !TakeKnown())
+    return;
+  const double busy_ms =
+      std::chrono::duration<double, std::milli>(now - *last_end).count() - (slept - last_slept);
+  const double budget_ms =
+      std::clamp(SPARE_FRAME_MS - SPARE_MARGIN_MS - busy_ms, 0.0, SPARE_MAX_MS);
+  if (budget_ms <= 0)
+    return;
+  ReserveOnce(*jit);
+  const auto deadline = now + std::chrono::microseconds(static_cast<s64>(budget_ms * 1000));
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    if (m_spare_cursor >= m_spare_order.size())
+    {
+      m_spare_cursor = 0;
+      if (!m_spare_pass_compiled)
+      {
+        m_spare_idle_until = m_boundaries + SPARE_IDLE_FRAMES;
+        break;
+      }
+      m_spare_pass_compiled = false;
+    }
+    const Outcome outcome = CompileKnown(guard, *jit, m_known[m_spare_order[m_spare_cursor]]);
+    if (outcome == Outcome::NoRoom)
+    {
+      m_spare_idle_until = m_boundaries + SPARE_IDLE_FRAMES;
+      break;
+    }
+    ++m_spare_cursor;
+    if (outcome == Outcome::Compiled)
+    {
+      ++m_spare_compiled;
+      m_spare_pass_compiled = true;
+    }
+  }
+  const auto end = std::chrono::steady_clock::now();
+  m_spare_ms += std::chrono::duration<double, std::milli>(end - now).count();
+  m_spare_last_end = end;
+}
+
+void State::WarmAll(const Core::CPUThreadGuard& guard, std::string_view when)
+{
+  auto* jit = static_cast<JitBase*>(guard.GetSystem().GetJitInterface().GetCore());
+  if (!jit || !TakeKnown())
+    return;
+  const auto start = std::chrono::steady_clock::now();
+  ReserveOnce(*jit);
+  const auto deadline = start + BURST_LIMIT;
+  int compiled = 0, present = 0, not_loaded = 0, discarded = 0;
+  const char* stopped = nullptr;
+  for (const u32 index : m_spare_order)
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      stopped = "out of time";
+      break;
+    }
+    const Outcome outcome = CompileKnown(guard, *jit, m_known[index]);
+    if (outcome == Outcome::NoRoom)
+    {
+      stopped = "the JIT is out of room";
+      break;
+    }
+    compiled += outcome == Outcome::Compiled;
+    present += outcome == Outcome::Present;
+    not_loaded += outcome == Outcome::NotLoaded;
+    discarded += outcome == Outcome::Discarded;
+  }
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "JIT warm-up: {}, {} of {} blocks compiled in {:.1f} ms, {} already compiled, {} "
+                 "not in memory, {} discarded{}{}",
+                 when, compiled, m_known.size(),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                     .count(),
+                 present, not_loaded, discarded, stopped ? "; stopped: " : "",
+                 stopped ? stopped : "");
+}
+
 void State::OnBoundary(const Core::CPUThreadGuard& guard)
 {
   if (!ScenesReadable() || !Enabled())
@@ -718,6 +955,12 @@ void State::OnBoundary(const Core::CPUThreadGuard& guard)
   ++m_boundaries;
   if (m_log_frames && m_in_match && m_match_frame < RECORD_FRAMES)
     LogGame(m_match_frame);
+  if (!m_in_match)
+  {
+    WatchScene(guard);
+    if (m_spare_scene)
+      WarmInSpareTime(guard);
+  }
   const std::optional<bool> in_match = InMatch(guard);
   if (!in_match)
     return;
@@ -733,8 +976,10 @@ void State::OnBoundary(const Core::CPUThreadGuard& guard)
     if (!m_seen_other_scene)
       return;
     StartMatch();
-    if (auto* jit = static_cast<JitBase*>(guard.GetSystem().GetJitInterface().GetCore()))
+    if (auto* jit = static_cast<JitBase*>(guard.GetSystem().GetJitInterface().GetCore());
+        jit && !m_reserved)
     {
+      m_reserved = true;
       const auto start = std::chrono::steady_clock::now();
       jit->ReserveForBlocks(m_matches == 1 ? std::max(m_known.size(), FIRST_MATCH_BLOCKS) :
                                              LATER_MATCH_BLOCKS);
@@ -768,9 +1013,15 @@ void State::OnBoundary(const Core::CPUThreadGuard& guard)
   if (m_warming)
   {
     if (m_match_frame >= WARM_FRAMES)
+    {
       StopWarm();
-    else
+    }
+    else if (m_match_frame >= m_load_frame)
+    {
+      if (m_match_frame == m_load_frame)
+        WarmAll(guard, fmt::format("on the loading screen at match frame {}", m_match_frame));
       Warm(guard);
+    }
   }
   if (m_log_frames && m_in_match && m_match_frame < RECORD_FRAMES && !m_logged_frame)
     NOTICE_LOG_FMT(ROLLBACK, "JIT warm-up: frame {}: nothing to warm", m_match_frame);

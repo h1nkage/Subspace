@@ -10,6 +10,7 @@
 #include "Core/Orca/Games/Brawl/MenuText.h"
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Games/Brawl/OnlineRules.h"
+#include "Core/Orca/Session/Online.h"
 
 namespace Orca::UX::CssTitle
 {
@@ -155,7 +156,7 @@ Title Wanted(const GuestMemory& m, int players)
   if (header.present && header.mode == Rules::Mode::Casual)
     return Title::Casual;
   if (header.present && header.mode == Rules::Mode::Ranked)
-    return Title::Ranked;
+    return Orca::Online::TournamentBestOf() != 0 ? Title::Game : Title::Ranked;
   const u32 pick = ReadPick(m);
   if (pick >= 24 && pick <= 27)
     return Title::Friends;

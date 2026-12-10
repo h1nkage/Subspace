@@ -52,6 +52,12 @@ void PrepareHostWrite(const void* ptr, std::size_t size);
 void OnMappingsChanged(Core::System& system);
 void StopTracking();
 
+bool WriteMarksEnabled();
+void RunOnHelpers(std::size_t total, const std::function<void(std::size_t, std::size_t)>& work);
+std::size_t HelperThreads();
+bool ShouldEmitWriteMarks();
+void ForgetCodeWithoutWriteMarks();
+
 struct Counters
 {
   u64 faults = 0;
@@ -59,6 +65,21 @@ struct Counters
   u64 pages_copied = 0;
   u64 pages_reprotected = 0;
   u64 remaps = 0;
+  u64 saves = 0;
+  u64 loads = 0;
+  u64 hot_pages_at_save = 0;
+  u64 hot_pages_compared = 0;
+  u64 hot_pages_changed = 0;
+  u64 hot_pages_skipped = 0;
+  u64 hot_pages_spot_checked = 0;
+  u64 changes_without_mark = 0;
+  u64 pages_shared = 0;
+  u64 pages_shared_on_load = 0;
+  u64 save_settle_ns = 0;
+  u64 save_copy_ns = 0;
+  u64 load_restore_ns = 0;
+  u64 load_settle_ns = 0;
+  u64 load_copy_ns = 0;
 };
 Counters GetCounters();
 }

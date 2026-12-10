@@ -1,5 +1,5 @@
 #!/bin/bash
-# Copyright 2026 Hinkage
+# Copyright 2026 Subspace
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 DOMAIN="${1:-thebattleshiphalberd.com}"

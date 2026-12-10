@@ -759,16 +759,21 @@ add_library(core
   PowerPC/SignatureDB/MEGASignatureDB.h
   PowerPC/SignatureDB/SignatureDB.cpp
   PowerPC/SignatureDB/SignatureDB.h
+  Rollback/ChunkChecksum.h
   Rollback/Cow.cpp
   Rollback/Cow.h
   Rollback/Diag.cpp
   Rollback/Diag.h
   Rollback/Harness.cpp
   Rollback/Harness.h
+  Rollback/InputAge.cpp
+  Rollback/InputAge.h
   Rollback/InputGate.cpp
   Rollback/InputGate.h
   Rollback/Loopback.cpp
   Rollback/Loopback.h
+  Rollback/Mirror.cpp
+  Rollback/Mirror.h
   Rollback/OnlineMatch.cpp
   Rollback/OnlineMatch.h
   Rollback/ReplayStream.cpp
@@ -779,6 +784,7 @@ add_library(core
   Rollback/SessionPort.h
   Rollback/UndoLog.cpp
   Rollback/UndoLog.h
+  Rollback/WriteMarks.h
   State.cpp
   State.h
   SyncIdentifier.h
@@ -960,7 +966,8 @@ set(ORCA_EMBED_DIR "${CMAKE_CURRENT_BINARY_DIR}/OrcaEmbed")
 foreach(orca_embed_src
     "${CMAKE_SOURCE_DIR}/Tools/orca/mods/ruleset.schema.json"
     "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2025.json"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json")
+    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2026.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Orca/Games/Brawl/Rulesets/brawl-supernova-2026-bo5.json")
   get_filename_component(orca_embed_name "${orca_embed_src}" NAME)
   file(READ "${orca_embed_src}" orca_embed_hex HEX)
   string(REGEX REPLACE "([0-9a-f][0-9a-f])" "'\\\\x\\1'," orca_embed_list "${orca_embed_hex}")

@@ -25,6 +25,7 @@ enum class Ruleset : u8
 
 constexpr u8 FLAG_SOLO = 0x01;
 constexpr u8 FLAG_QUEUE2 = 0x02;
+constexpr u8 FLAG_BEST_OF_5 = 0x04;
 
 struct FreshSeen
 {

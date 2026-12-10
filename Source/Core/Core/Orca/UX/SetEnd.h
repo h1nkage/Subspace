@@ -129,7 +129,8 @@ public:
   static constexpr double FADE_MS = 400;
 
   void MatchBegan(bool ranked, std::string opponent, double now);
-  void BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_before, double now);
+  void BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_before, double now,
+                    bool rated = true);
   void SetVerdict(Outcome out, bool forfeit, int mine, int theirs, int before, int after,
                   int rating_before, double now);
   void CasualGame(Outcome out, int mine, int theirs, double now);

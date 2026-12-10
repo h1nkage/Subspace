@@ -1,4 +1,4 @@
-// Copyright 2026 Hinkage
+// Copyright 2026 Subspace
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -23,4 +23,6 @@ bool Active();
 void SetNote(std::string note);
 std::string Text();
 void Tick(Core::System& system);
+void NotePlayScene();
+bool PlaySceneSeen();
 }

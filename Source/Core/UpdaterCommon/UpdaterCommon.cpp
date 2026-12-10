@@ -11,6 +11,7 @@
 #include <OptionParser.h>
 #include <ed25519.h>
 #include <fmt/format.h>
+#include <mldsa_native.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
 #include <zlib.h>
@@ -26,6 +27,7 @@
 #include "Common/StringUtil.h"
 #include "UpdaterCommon/Platform.h"
 #include "UpdaterCommon/UI.h"
+#include "UpdaterCommon/UpdatePqKey.h"
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -171,6 +173,37 @@ static bool VerifySignature(const std::string& data, const std::string& b64_sign
   const auto& pub_key = UPDATE_PUB_KEY;
   return ed25519_verify(signature, reinterpret_cast<const u8*>(data.data()), data.size(),
                         pub_key.data());
+}
+
+constexpr std::string_view PQ_SIGNATURE_PREFIX = "mldsa65:";
+constexpr std::string_view PQ_SIGNATURE_CONTEXT = "Subspace update manifest";
+
+static bool PqKeyKnown()
+{
+  return UPDATE_PQ_PUB_KEY_HEX.size() == 2 * MLDSA65_PUBLICKEYBYTES;
+}
+
+static bool VerifyPqSignature(const std::string& data, std::string_view b64_signature)
+{
+  std::array<u8, MLDSA65_PUBLICKEYBYTES> pub_key;
+  if (!HexDecode(std::string(UPDATE_PQ_PUB_KEY_HEX), pub_key.data(), pub_key.size()))
+    return false;
+
+  std::array<u8, MLDSA65_BYTES> signature;
+  size_t sig_size;
+  if (mbedtls_base64_decode(signature.data(), signature.size(), &sig_size,
+                            reinterpret_cast<const u8*>(b64_signature.data()),
+                            b64_signature.size()) ||
+      sig_size != signature.size())
+  {
+    LogToFile("Invalid post-quantum signature encoding.\n");
+    return false;
+  }
+
+  return subspace_mldsa_verify(signature.data(), reinterpret_cast<const u8*>(data.data()),
+                               data.size(),
+                               reinterpret_cast<const u8*>(PQ_SIGNATURE_CONTEXT.data()),
+                               PQ_SIGNATURE_CONTEXT.size(), pub_key.data()) == 0;
 }
 
 static void FlushLog()
@@ -600,17 +633,34 @@ static std::optional<Manifest> FetchAndParseManifest(const std::string& url)
 
   std::vector<std::string> signatures = SplitString(signature_block, '\n');
   bool found_valid_signature = false;
+  bool found_pq_signature = false;
   for (const auto& signature : signatures)
   {
-    if (VerifySignature(decompressed, signature))
+    if (signature.starts_with(PQ_SIGNATURE_PREFIX))
+    {
+      if (!PqKeyKnown())
+        continue;
+      if (!VerifyPqSignature(decompressed,
+                             std::string_view(signature).substr(PQ_SIGNATURE_PREFIX.size())))
+      {
+        LogToFile("The manifest's post-quantum signature is invalid.\n");
+        return {};
+      }
+      found_pq_signature = true;
+    }
+    else if (!found_valid_signature && VerifySignature(decompressed, signature))
     {
       found_valid_signature = true;
-      break;
     }
   }
   if (!found_valid_signature)
   {
     LogToFile("Could not verify signature of the manifest.\n");
+    return {};
+  }
+  if (UPDATE_REQUIRE_PQ_SIGNATURE && !found_pq_signature)
+  {
+    LogToFile("The manifest has no post-quantum signature.\n");
     return {};
   }
 

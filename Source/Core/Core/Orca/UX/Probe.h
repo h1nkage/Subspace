@@ -12,4 +12,6 @@ namespace Orca::UX
 {
 void ProbeFrame(const Core::CPUThreadGuard& guard, int frame);
 bool TestKnobsAllowed();
+bool ReleaseBuild();
+bool TestSwitchesBlocked();
 }

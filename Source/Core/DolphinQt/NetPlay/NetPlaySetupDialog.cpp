@@ -20,6 +20,7 @@
 #include "Core/Config/NetplaySettings.h"
 #include "Core/NetPlayProto.h"
 
+#include "DolphinQt/NetPlay/TournamentDialog.h"
 #include "DolphinQt/QtUtils/ModalMessageBox.h"
 #include "DolphinQt/QtUtils/NonDefaultQPushButton.h"
 #include "DolphinQt/QtUtils/UTF8CodePointCountValidator.h"
@@ -27,6 +28,16 @@
 
 #include "UICommon/GameFile.h"
 #include "UICommon/NetPlayIndex.h"
+
+namespace
+{
+bool s_spectate = false;
+}
+
+bool NetPlaySetupDialog::Spectate()
+{
+  return s_spectate;
+}
 
 NetPlaySetupDialog::NetPlaySetupDialog(const GameListModel& game_list_model, QWidget* parent)
     : QDialog(parent), m_game_list_model(game_list_model)
@@ -88,6 +99,11 @@ void NetPlaySetupDialog::CreateMainLayout()
   m_nickname_edit = new QLineEdit;
   m_connection_type = new QComboBox;
   m_reset_traversal_button = new NonDefaultQPushButton(tr("Reset Traversal Settings"));
+  m_tournament_button = new NonDefaultQPushButton(tr("Tournament Mode"));
+  m_spectate_check = new QCheckBox(tr("Spectate"));
+  m_spectate_check->setChecked(s_spectate);
+  m_spectate_check->setToolTip(
+      tr("When you join a room, you get no controller port and can watch the game."));
   m_tab_widget = new QTabWidget;
 
   m_nickname_edit->setValidator(
@@ -197,12 +213,15 @@ void NetPlaySetupDialog::CreateMainLayout()
   m_main_layout->addWidget(m_reset_traversal_button, 0, 2);
   m_main_layout->addWidget(new QLabel(tr("Display Name:")), 1, 0);
   m_main_layout->addWidget(m_nickname_edit, 1, 1);
+  m_main_layout->addWidget(m_tournament_button, 1, 2);
+  m_main_layout->addWidget(m_spectate_check, 1, 2);
   m_main_layout->addWidget(m_tab_widget, 2, 0, 1, -1);
   m_main_layout->addWidget(m_button_box, 3, 0, 1, -1);
 
   // Tabs
   m_tab_widget->addTab(connection_widget, tr("Connect"));
   m_tab_widget->addTab(host_widget, tr("Host"));
+  OnTabChanged(m_tab_widget->currentIndex());
 
   setLayout(m_main_layout);
 }
@@ -254,6 +273,12 @@ void NetPlaySetupDialog::ConnectWidgets()
   connect(m_button_box, &QDialogButtonBox::rejected, this, &QDialog::reject);
   connect(m_reset_traversal_button, &QPushButton::clicked, this,
           &NetPlaySetupDialog::ResetTraversalHost);
+  connect(m_spectate_check, &QCheckBox::toggled, this, [](bool checked) { s_spectate = checked; });
+  connect(m_tab_widget, &QTabWidget::currentChanged, this, &NetPlaySetupDialog::OnTabChanged);
+  connect(m_tournament_button, &QPushButton::clicked, this, [this] {
+    TournamentDialog dialog(this);
+    dialog.exec();
+  });
   connect(m_host_server_browser, &QCheckBox::toggled, this, [this](bool value) {
     m_host_server_region->setEnabled(value);
     m_host_server_name->setEnabled(value);
@@ -291,6 +316,14 @@ void NetPlaySetupDialog::SaveSettings()
   Config::SetBaseOrCurrent(Config::NETPLAY_INDEX_NAME, m_host_server_name->text().toStdString());
   Config::SetBaseOrCurrent(Config::NETPLAY_INDEX_PASSWORD,
                            m_host_server_password->text().toStdString());
+}
+
+void NetPlaySetupDialog::OnTabChanged(int index)
+{
+  constexpr int HOST_TAB = 1;
+  constexpr bool TOURNAMENT_MODE_OFFERED = false;
+  m_tournament_button->setVisible(TOURNAMENT_MODE_OFFERED && index == HOST_TAB);
+  m_spectate_check->setVisible(index != HOST_TAB);
 }
 
 void NetPlaySetupDialog::OnConnectionTypeChanged(int index)

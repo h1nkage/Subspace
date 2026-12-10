@@ -59,6 +59,7 @@ struct ReplayChunk
   std::vector<std::pair<int, u64>> checksums;
 };
 
+std::string ReplayFrameRefusal(const ReplayFrame& frame);
 std::vector<u8> PackReplayStreamHeader(const ReplayStreamInfo& info);
 std::vector<u8> PackReplayChunk(const ReplayChunk& chunk, bool history_start);
 

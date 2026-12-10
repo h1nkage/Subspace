@@ -1,4 +1,4 @@
-// Copyright 2026 Hinkage
+// Copyright 2026 Subspace
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "DolphinQt/ReplayLaunch.h"
@@ -197,7 +197,7 @@ bool StartEngine(const std::string& replay, const std::string& disc, std::string
   process.setProgram(engine);
   process.setArguments({QStringLiteral("-u"), user, QStringLiteral("-e"),
                         QString::fromStdString(disc)});
-  process.setStandardOutputFile(OrcaEngine::NextLogPath());
+  process.setStandardOutputFile(OrcaEngine::NextLogPath(), QIODevice::Append);
   if (!process.startDetached())
   {
     *error = "the game engine didn't start";

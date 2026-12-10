@@ -9,6 +9,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/Rollback/Cow.h"
 #include "Core/Rollback/Rollback.h"
+#include "Core/Rollback/WriteMarks.h"
 
 #include <algorithm>
 #include <array>
@@ -545,6 +546,20 @@ std::vector<GuestRamView> MemoryManager::GetGuestRamViews() const
   return views;
 }
 
+bool MemoryManager::LogicalRamMirrorsPhysical() const
+{
+  if (!m_page_table_mapped_entries.empty())
+    return false;
+  for (const auto& [logical_address, entry] : m_dbat_mapped_entries)
+  {
+    if ((entry.physical_address & ~0x1FFFFFFFu) != 0)
+      continue;
+    if ((logical_address & 0x1FFFFFFFu) != entry.physical_address)
+      return false;
+  }
+  return true;
+}
+
 u8* MemoryManager::GetRollbackAlias(bool exram)
 {
   const PhysicalMemoryRegion& region = m_physical_regions[exram ? 3 : 0];
@@ -594,13 +609,13 @@ void MemoryManager::DoState(PointerWrap& p)
     return;
   }
 
-  // Rollback snapshots copy RAM themselves (Core/Rollback), page by page on load. This skip follows
-  // Brawlback's (Project-Plus-Dolphin, GPL-2.0-or-later), which reached Orca through our prototype.
   const bool skip_ram = Rollback::InSnapshotDoState();
   if (!skip_ram)
   {
     p.DoArray(m_ram, current_ram_size);
     p.DoArray(m_l1_cache, current_l1_cache_size);
+    if (p.IsReadMode())
+      Rollback::WriteMarks::MarkRange(0, current_ram_size);
   }
   p.DoMarker("Memory RAM");
   // The ring copies MEM1, MEM2 and the L1 cache only; fake VMEM (GameCube without MMU emulation)
@@ -609,7 +624,11 @@ void MemoryManager::DoState(PointerWrap& p)
     p.DoArray(m_fake_vmem, current_fake_vmem_size);
   p.DoMarker("Memory FakeVMEM");
   if (current_have_exram && !skip_ram)
+  {
     p.DoArray(m_exram, current_exram_size);
+    if (p.IsReadMode())
+      Rollback::WriteMarks::MarkRange(0x10000000u, current_exram_size);
+  }
   p.DoMarker("Memory EXRAM");
 }
 
@@ -693,6 +712,14 @@ void MemoryManager::Clear()
 
 u8* MemoryManager::GetPointerForRange(u32 address, size_t size) const
 {
+  u8* const pointer = const_cast<u8*>(GetPointerForRangeReadOnly(address, size));
+  if (pointer)
+    Rollback::WriteMarks::MarkRange(address, size);
+  return pointer;
+}
+
+const u8* MemoryManager::GetPointerForRangeReadOnly(u32 address, size_t size) const
+{
   std::span<u8> span = GetSpanForAddress(address);
 
   if (span.data() == nullptr)
@@ -717,7 +744,7 @@ void MemoryManager::CopyFromEmu(void* data, u32 address, size_t size) const
   if (size == 0)
     return;
 
-  void* pointer = GetPointerForRange(address, size);
+  const void* pointer = GetPointerForRangeReadOnly(address, size);
   if (!pointer)
   {
     PanicAlertFmt("Invalid range in CopyFromEmu. {:x} bytes from {:#010x}", size, address);

@@ -12,6 +12,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <fmt/format.h>
@@ -19,6 +20,7 @@
 #include "Common/FileUtil.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
+#include "Common/Version.h"
 #include "Core/Core.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Engine/GuestMemory.h"
@@ -130,10 +132,45 @@ u32 Address(const Core::CPUThreadGuard& guard, std::string_view expr)
 }
 }
 
+bool ReleaseBuild()
+{
+  static const bool release = [] {
+    const std::string text = Common::GetScmDescStr();
+    std::string_view version = text;
+    constexpr std::string_view PREFIX = "Subspace-";
+    if (!version.starts_with(PREFIX))
+      return false;
+    version.remove_prefix(PREFIX.size());
+    int dots = 0;
+    bool digits = false;
+    for (const char c : version)
+    {
+      if (c >= '0' && c <= '9')
+      {
+        digits = true;
+        continue;
+      }
+      if (c != '.' || !digits)
+        return false;
+      ++dots;
+      digits = false;
+    }
+    return digits && dots == 2;
+  }();
+  return release;
+}
+
+bool TestSwitchesBlocked()
+{
+  return Orca::Online::Enabled() && ReleaseBuild();
+}
+
 bool TestKnobsAllowed()
 {
+  if (!Orca::Online::Enabled())
+    return true;
   const char* dev = std::getenv("ORCA_TEST_DEV_GAME");
-  return !Orca::Online::Enabled() || (dev && dev[0] != '\0');
+  return dev && dev[0] != '\0' && !ReleaseBuild();
 }
 
 void ProbeFrame(const Core::CPUThreadGuard& guard, int frame)

@@ -41,6 +41,7 @@ extern const Info<int> NETPLAY_SUBSPACE_MAX_PING;
 extern const Info<std::string> NETPLAY_SUBSPACE_RANKED_KEY;
 extern const Info<int> NETPLAY_SUBSPACE_MATCH_MODE;
 extern const Info<bool> NETPLAY_SUBSPACE_CORNER_PING;
+extern const Info<bool> NETPLAY_SUBSPACE_STALL_RAISE;
 extern const Info<bool> NETPLAY_SUBSPACE_DIRECT_LINKS;
 extern const Info<int> NETPLAY_SUBSPACE_BUFFER;
 extern const Info<int> NETPLAY_SUBSPACE_ROLLBACK;

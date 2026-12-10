@@ -61,6 +61,9 @@ struct OrcaLaunch
   std::string name;
   // The GameCube port (0-3) the host plays on: the game's seat-to-port table (ORCA_HOST_PORT).
   u8 host_port = 0;
+  u32 start_ping = 0;
+  u8 tournament = 0;
+  bool watching = false;
 };
 
 class NetPlayUI
@@ -155,6 +158,9 @@ public:
   void Stop();
   bool ChangeGame(const std::string& game);
   void SendChatMessage(const std::string& msg);
+  void RequestOrcaWatch();
+  void RequestOrcaSpectate();
+  void RequestOrcaJoin();
   void RequestStopGame();
   void SendPowerButtonEvent();
   void RequestGolfControl(PlayerId pid);

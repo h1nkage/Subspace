@@ -140,6 +140,7 @@ private:
   };
   u64 JournalMark();
   void JournalUndo(u64 mark);
+  bool JournalHasChangesSince(u64 mark) const;
   void UndoJournalEntry(const JournalEntry& entry);
   void JournalFst();
   void JournalCreated(const std::string& host_path);

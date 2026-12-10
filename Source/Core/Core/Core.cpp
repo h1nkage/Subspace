@@ -403,6 +403,7 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
 
   // Rollback snapshots' write-protected RAM needs the fault handler: writable again first.
   Rollback::Cow::StopTracking();
+  Rollback::Cow::ForgetCodeWithoutWriteMarks();
   if (exception_handler)
     EMM::UninstallExceptionHandler();
 
@@ -483,6 +484,7 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
     // Spawn the GPU thread.
     std::thread gpu_thread{[&] {
       Common::SetCurrentThreadName("Video thread");
+      Orca::PrioritizeThread(Orca::LatencyThread::Video);
 
       const bool is_init = init_video();
       init_from_thread.set_value(is_init);

@@ -579,6 +579,7 @@ unsigned int NetPlayServer::OnDisconnect(const Client& player)
   // A player who quits the lobby quits its rollback room too; the host quitting ends it.
   m_orca_room->PlayerLeftLobby(pid);
   std::erase_if(m_orca_uploads, [pid](const auto& upload) { return upload.first.first == pid; });
+  m_orca_asked.erase(pid);
 
   enet_peer_disconnect(player.socket, 0);
 
@@ -1364,6 +1365,23 @@ public:
     } while (offset < total);
   }
 
+  void StreamStarted(const Orca::Local::LaunchInfo& watch) override
+  {
+    std::lock_guard lkp(m_server.m_crit.players);
+    for (const auto& [pid, client] : m_server.m_players)
+    {
+      if (pid == 1 || std::ranges::find(watch.room_pids, pid) != watch.room_pids.end() ||
+          std::ranges::find(m_server.m_pad_map, pid) != m_server.m_pad_map.end())
+      {
+        continue;
+      }
+      sf::Packet packet;
+      packet << MessageID::OrcaRoom << Orca::Local::Op::Watch << watch.room << watch.host_port
+             << m_server.m_orca_tournament.load() << u8{0};
+      m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+    }
+  }
+
   void Launch(u8 pid, const Orca::Local::LaunchInfo& launch) override
   {
     sf::Packet packet;
@@ -1371,7 +1389,8 @@ public:
            << static_cast<u8>(launch.joining) << static_cast<u8>(launch.room_pids.size());
     for (const u8 room_pid : launch.room_pids)
       packet << room_pid;
-    packet << launch.host_port;
+    packet << launch.host_port << m_server.m_orca_start_ping.load()
+           << m_server.m_orca_tournament.load();
     m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
   }
 
@@ -1394,6 +1413,16 @@ void NetPlayServer::OrcaSend(PlayerId pid, sf::Packet&& packet, u8 channel_id)
 }
 
 // called from ---GUI--- thread
+void NetPlayServer::SetOrcaTournament(u8 best_of)
+{
+  m_orca_tournament.store(best_of == 3 || best_of == 5 ? best_of : u8{0});
+}
+
+u8 NetPlayServer::OrcaTournament() const
+{
+  return m_orca_tournament.load();
+}
+
 bool NetPlayServer::StartOrcaRoom(std::string* error)
 {
   std::vector<Orca::Local::RoomServer::Player> players;
@@ -1430,6 +1459,7 @@ bool NetPlayServer::StartOrcaRoom(std::string* error)
       return false;
     }
     players.push_back({1, host->second.name, 0});
+    u32 start_ping = 0;
     // Everyone else who plays: a GameCube port assigned (a player's first port, if several).
     for (size_t port = 0; port < m_pad_map.size(); ++port)
     {
@@ -1441,7 +1471,14 @@ bool NetPlayServer::StartOrcaRoom(std::string* error)
       }
       const int seat = port == 0 ? host_port : static_cast<int>(port);
       players.push_back({pid, m_players.at(pid).name, seat});
+      start_ping = std::max(start_ping, m_players.at(pid).ping);
     }
+    m_orca_start_ping.store(players.size() >= 2 ? std::max<u32>(start_ping, 1) : 0);
+  }
+  if (m_orca_tournament.load() != 0 && players.size() != 2)
+  {
+    *error = "Tournament Mode needs exactly 2 players with controller ports.";
+    return false;
   }
   const bool was_running = m_orca_room->Running();
   if (!was_running && players.size() < 2)
@@ -1454,6 +1491,24 @@ bool NetPlayServer::StartOrcaRoom(std::string* error)
   if (started == Orca::Local::RoomServer::PORTS_CHANGED)
   {
     *error = "Ports can't be changed while the game window is open.";
+    return false;
+  }
+  if (started == Orca::Local::RoomServer::TWO_SEAT_ROOM)
+  {
+    *error = "This game was started with 2 players, so nobody else can join it. To add another "
+             "player, close the game window and press Start again.";
+    const std::vector<u8> seated = m_orca_room->LaunchedPids();
+    for (const auto& player : players)
+    {
+      if (std::ranges::find(seated, player.pid) != seated.end())
+        continue;
+      sf::Packet notice;
+      notice << MessageID::ChatMessage << PlayerId{1}
+             << std::string("The game was started with 2 players, so you can't join yet. "
+                            "The host needs to close the game window and press Start again. "
+                            "Until then, spectate by clicking Watch.");
+      OrcaSend(player.pid, std::move(notice), DEFAULT_CHANNEL);
+    }
     return false;
   }
   if (started <= 0)
@@ -1475,11 +1530,42 @@ void NetPlayServer::StopOrcaRoom()
 }
 
 // called from ---NETPLAY--- thread
+bool NetPlayServer::FreeOrcaPorts(PlayerId pid)
+{
+  const std::vector<u8> seated = m_orca_room->LaunchedPids();
+  if (pid == 1 || std::ranges::find(seated, pid) != seated.end())
+    return false;
+  bool freed = false;
+  {
+    std::lock_guard lkp(m_crit.players);
+    for (PlayerId& mapping : m_pad_map)
+    {
+      if (mapping == pid)
+      {
+        mapping = 0;
+        freed = true;
+      }
+    }
+  }
+  if (freed)
+    UpdatePadMapping();
+  return true;
+}
+
 unsigned int NetPlayServer::OnOrcaRoom(sf::Packet& packet, Client& player)
 {
   using Orca::Local::Op;
   Op op{};
   packet >> op;
+  if (op == Op::Watch || op == Op::Join)
+  {
+    constexpr auto ASK_GAP = std::chrono::seconds(2);
+    const auto now = std::chrono::steady_clock::now();
+    const auto asked = m_orca_asked.find(player.pid);
+    if (asked != m_orca_asked.end() && now - asked->second < ASK_GAP)
+      return 0;
+    m_orca_asked[player.pid] = now;
+  }
   switch (op)
   {
   case Op::Open:
@@ -1522,6 +1608,13 @@ unsigned int NetPlayServer::OnOrcaRoom(sf::Packet& packet, Client& player)
       return 1;
     size_t size = 0;
     const u8* data = Orca::Local::RestOfPacketData(packet, &size);
+    const std::vector<u8> seated = m_orca_room->LaunchedPids();
+    if (std::ranges::find(seated, player.pid) == seated.end())
+    {
+      const std::string refusal = R"({"error":"forbidden"})";
+      m_orca_sink->KfResult(player.pid, req, 403, {refusal.begin(), refusal.end()});
+      break;
+    }
     const auto key = std::make_pair(player.pid, req);
     if (!m_orca_uploads.contains(key) &&
         std::ranges::count_if(m_orca_uploads, [&](const auto& entry) {
@@ -1560,6 +1653,54 @@ unsigned int NetPlayServer::OnOrcaRoom(sf::Packet& packet, Client& player)
       m_orca_room->KfGet(player.pid, req, room, id);
     else
       m_orca_room->KfDelete(player.pid, req, room, id);
+    break;
+  }
+  case Op::Spectate:
+  {
+    if (!FreeOrcaPorts(player.pid) || !m_orca_room->StreamStarted())
+      break;
+    const std::optional<Orca::Local::LaunchInfo> info = m_orca_room->WatchInfo(player.pid);
+    if (!info)
+      break;
+    sf::Packet reply;
+    reply << MessageID::OrcaRoom << Op::Watch << info->room << info->host_port
+          << m_orca_tournament.load() << u8{0};
+    OrcaSend(player.pid, std::move(reply), DEFAULT_CHANNEL);
+    break;
+  }
+  case Op::Join:
+  {
+    bool assigned = false;
+    {
+      std::lock_guard lkp(m_crit.players);
+      const bool has_port = std::ranges::find(m_pad_map, player.pid) != m_pad_map.end();
+      for (PlayerId& mapping : m_pad_map)
+      {
+        if (!has_port && !assigned && mapping == 0)
+        {
+          mapping = player.pid;
+          assigned = true;
+        }
+      }
+      assigned = assigned || has_port;
+    }
+    if (assigned)
+      UpdatePadMapping();
+    sf::Packet reply;
+    reply << MessageID::OrcaRoom << Op::Join << static_cast<u8>(assigned);
+    OrcaSend(player.pid, std::move(reply), DEFAULT_CHANNEL);
+    break;
+  }
+  case Op::Watch:
+  {
+    const bool playing = !FreeOrcaPorts(player.pid);
+    const std::optional<Orca::Local::LaunchInfo> info =
+        m_orca_room->StreamStarted() ? m_orca_room->WatchInfo(player.pid) : std::nullopt;
+    sf::Packet reply;
+    reply << MessageID::OrcaRoom << Op::Watch << (info ? info->room : std::string())
+          << (info ? info->host_port : u8{0}) << m_orca_tournament.load()
+          << static_cast<u8>(playing);
+    OrcaSend(player.pid, std::move(reply), DEFAULT_CHANNEL);
     break;
   }
   default:
@@ -2558,15 +2699,6 @@ bool NetPlayServer::PlayerHasControllerMapped(const PlayerId pid) const
 void NetPlayServer::AssignNewUserAPad(const Client& player)
 {
   for (PlayerId& mapping : m_pad_map)
-  {
-    // 0 means unmapped
-    if (mapping == 0)
-    {
-      mapping = player.pid;
-      break;
-    }
-  }
-  for (PlayerId& mapping : m_wiimote_map)
   {
     // 0 means unmapped
     if (mapping == 0)

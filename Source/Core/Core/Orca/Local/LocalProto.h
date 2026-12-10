@@ -51,6 +51,9 @@ enum class Op : u8
   KfResult = 9,
   Launch = 10,
   Delay = 11,
+  Watch = 12,
+  Spectate = 13,
+  Join = 14,
 };
 
 constexpr u64 KF_PART_BYTES = 1 << 20;
@@ -64,6 +67,8 @@ constexpr size_t MAX_PARTIAL_TRANSFERS = 4;
 constexpr size_t MAX_TEXT_BYTES = 1 << 20;
 // Seats in a room (Session/Session.h MAX_SEATS).
 constexpr int MAX_ROOM_SEATS = 4;
+inline constexpr const char* WATCH_TICKET = "watch";
+constexpr size_t MAX_WATCH_STREAM_BYTES = 32u << 20;
 
 // Tell this player's Dolphin to start its engine in the room.
 struct LaunchInfo

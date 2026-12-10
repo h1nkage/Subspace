@@ -63,6 +63,7 @@
 #include "VideoCommon/Resources/CustomResourceManager.h"
 #include "VideoCommon/TMEM.h"
 #include "VideoCommon/TextureCacheBase.h"
+#include "VideoCommon/TextureDecoder.h"
 #include "VideoCommon/VertexLoaderManager.h"
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VertexShaderManager.h"
@@ -103,7 +104,7 @@ void VideoBackendBase::Video_OutputXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride
   auto& system = Core::System::GetInstance();
   auto& core_timing = system.GetCoreTiming();
 
-  if (!g_ActiveConfig.bImmediateXFB && !VideoCommon_IsSkippingRender())
+  if (!g_ActiveConfig.bImmediateXFB && !VideoCommon_IsPresentSuppressed())
   {
     system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Swap);
 
@@ -280,6 +281,8 @@ void VideoBackendBase::DoState(PointerWrap& p)
     VideoCommon_DoState(p);
     return;
   }
+  if (VideoCommon_DoStateQueued(p))
+    return;
 
   AsyncRequests::GetInstance()->PushBlockingEvent([&] { VideoCommon_DoState(p); });
 
@@ -315,10 +318,12 @@ bool VideoBackendBase::InitializeShared(std::unique_ptr<AbstractGfx> gfx,
   memset(reinterpret_cast<u8*>(&g_main_cp_state), 0, sizeof(g_main_cp_state));
   memset(reinterpret_cast<u8*>(&g_preprocess_cp_state), 0, sizeof(g_preprocess_cp_state));
   s_tex_mem.fill(0);
+  TexDecoder_ResetTmemDirty();
 
   // do not initialize again for the config window
   m_initialized = true;
   VideoCommon_SetSkipRender(Orca::TestSkipRender());
+  VideoCommon_SetPresentSuppressed(Orca::TestSkipRender());
 
   g_gfx = std::move(gfx);
   g_vertex_manager = std::move(vertex_manager);

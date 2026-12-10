@@ -31,6 +31,7 @@
 #include "VideoCommon/DriverDetails.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/FramebufferShaderGen.h"
+#include "VideoCommon/GpuWorkProbe.h"
 #include "VideoCommon/PipelineUtils.h"
 #include "VideoCommon/Present.h"
 #include "VideoCommon/Statistics.h"
@@ -163,6 +164,7 @@ void ShaderCache::Reload()
 
 void ShaderCache::RetrieveAsyncShaders()
 {
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::ShaderResults);
   m_async_shader_compiler->RetrieveWorkItems();
 }
 
@@ -187,6 +189,7 @@ const AbstractPipeline* ShaderCache::GetPipelineForUid(const GXPipelineUid& uid)
 
   const bool exists_in_cache = it != m_gx_pipeline_cache.end();
   const Orca::Perf::CompileScope perf_compile;
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::Pipelines);
   std::unique_ptr<AbstractPipeline> pipeline;
   std::optional<AbstractPipelineConfig> pipeline_config = GetGXPipelineConfig(uid);
   if (pipeline_config)
@@ -220,6 +223,7 @@ const AbstractPipeline* ShaderCache::GetUberPipelineForUid(const GXUberPipelineU
     return it->second.first.get();
 
   const Orca::Perf::CompileScope perf_compile;
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::Pipelines);
   std::unique_ptr<AbstractPipeline> pipeline;
   std::optional<AbstractPipelineConfig> pipeline_config = GetGXPipelineConfig(uid);
   if (pipeline_config)
@@ -1546,6 +1550,7 @@ ShaderCache::GetEFBCopyToVRAMPipeline(const TextureConversionShaderGen::TCShader
     return iter->second.get();
 
   const Orca::Perf::CompileScope perf_compile;
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::Pipelines);
   auto shader_code = TextureConversionShaderGen::GeneratePixelShader(m_api_type, uid.GetUidData());
   auto shader = g_gfx->CreateShaderFromSource(
       ShaderStage::Pixel, shader_code.GetBuffer(), nullptr,
@@ -1580,6 +1585,7 @@ const AbstractPipeline* ShaderCache::GetEFBCopyToRAMPipeline(const EFBCopyParams
     return iter->second.get();
 
   const Orca::Perf::CompileScope perf_compile;
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::Pipelines);
   const std::string shader_code =
       TextureConversionShaderTiled::GenerateEncodingShader(uid, m_api_type);
   const auto shader =
@@ -1701,6 +1707,7 @@ const AbstractPipeline* ShaderCache::GetTextureReinterpretPipeline(TextureFormat
     return iter->second.get();
 
   const Orca::Perf::CompileScope perf_compile;
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::Pipelines);
   std::string shader_source =
       FramebufferShaderGen::GenerateTextureReinterpretShader(from_format, to_format);
   if (shader_source.empty())

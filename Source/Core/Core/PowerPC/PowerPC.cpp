@@ -65,6 +65,7 @@ PowerPCManager::PowerPCManager(Core::System& system)
     : m_breakpoints(system), m_memchecks(system), m_debug_interface(system, m_symbol_db),
       m_system(system)
 {
+  Rollback::WriteMarks::Bind(m_ppc_state.write_marks.data());
 }
 
 PowerPCManager::~PowerPCManager() = default;

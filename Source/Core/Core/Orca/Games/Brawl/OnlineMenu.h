@@ -154,6 +154,23 @@ constexpr u32 RNG_SEED = 0x04;
 u32 RngSeed(u32 seed, u32 rng);
 bool ApplySeed(GuestMemory& memory, u32 seed);
 
+constexpr u32 MUSIC_MANAGER = 0x805A01D8;
+constexpr u32 MUSIC_LIST_FIRST = 0xB8;
+constexpr u32 MUSIC_MENU_SONG = 0x190;
+constexpr u32 MUSIC_CURRENT_SONG = 0x178;
+constexpr u32 MUSIC_MENU_LIST = 0x2A;
+constexpr u32 MUSIC_ENTRY_BYTES = 8;
+constexpr u32 MUSIC_ENTRY_LIST = 6;
+constexpr u32 MUSIC_ENTRY_WEIGHT = 7;
+struct MenuSongPick
+{
+  u32 before = 0;
+  u32 after = 0;
+  int songs = 0;
+  u32 weight_total = 0;
+};
+std::optional<MenuSongPick> PickMenuSong(GuestMemory& memory, u32 seed);
+
 void Frame(const Core::CPUThreadGuard& guard, int frame);
 
 Seen LastSeen();

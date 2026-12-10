@@ -75,6 +75,11 @@ void HostFileSystem::JournalTrim(u64 mark)
   }
 }
 
+bool HostFileSystem::JournalHasChangesSince(u64 mark) const
+{
+  return !m_journal.empty() && m_journal.back().seq >= mark;
+}
+
 void HostFileSystem::JournalUndo(u64 mark)
 {
   m_usage.reset();

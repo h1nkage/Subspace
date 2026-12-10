@@ -48,6 +48,7 @@
 #include "Core/NetPlayProto.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 #include "UICommon/UICommon.h"
@@ -174,29 +175,36 @@ static void DoState(Core::System& system, PointerWrap& p)
   // state load, and the frame number must be up-to-date.
   system.GetMovie().DoState(p);
   p.DoMarker("Movie");
+  Rollback::NoteStateSection("Movie");
 
   // Begin with video backend, so that it gets a chance to clear its caches and writeback modified
   // things to RAM
   g_video_backend->DoState(p);
   p.DoMarker("video_backend");
+  Rollback::NoteStateSection("video_backend");
 
   // CoreTiming needs to be restored before restoring Hardware because
   // the controller code might need to schedule an event if the controller has changed.
   system.GetCoreTiming().DoState(p);
   p.DoMarker("CoreTiming");
+  Rollback::NoteStateSection("CoreTiming");
 
   // HW needs to be restored before PowerPC because the data cache might need to be flushed.
   HW::DoState(system, p);
   p.DoMarker("HW");
+  Rollback::NoteStateSection("HW");
 
   system.GetPowerPC().DoState(p);
   p.DoMarker("PowerPC");
+  Rollback::NoteStateSection("PowerPC");
 
   if (system.IsWii())
     Wiimote::DoState(p);
   p.DoMarker("Wiimote");
+  Rollback::NoteStateSection("Wiimote");
   Gecko::DoState(p);
   p.DoMarker("Gecko");
+  Rollback::NoteStateSection("Gecko");
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   AchievementManager::GetInstance().DoState(p);

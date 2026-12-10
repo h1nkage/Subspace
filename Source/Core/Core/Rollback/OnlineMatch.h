@@ -46,6 +46,9 @@ std::optional<int> OnBoundary(Core::System& system,
                               const std::function<void(int local_seat)>& local_pad_waiting = {});
 void OnScreenRefresh(const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
                      double ms_after_boundary);
+void OnEarlyRead(const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
+                 double ms_after_boundary);
+bool EarlyReadWanted();
 
 constexpr int KEYFRAME_FRESH_FRAMES = 30 * 60;
 

@@ -26,6 +26,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/Orca/GpuDiagnostics.h"
 #include "Core/Orca/JitWarm.h"
+#include "Core/Orca/Music.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/Gekko.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
@@ -426,6 +427,7 @@ void NoteScene(const Core::CPUThreadGuard& guard, int frame)
   s_scene_key = now;
   s_scene = JitWarm::SceneName(guard, now->name);
   s_scene_frame = frame;
+  Orca::Music::NoteScene(s_scene);
   FightStateFrame(guard, frame, s_scene == "scMelee");
 #ifdef _WIN32
   GpuDiagnostics::NoteScene(s_scene.empty() ? "unknown" : s_scene, frame);

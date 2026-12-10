@@ -151,8 +151,15 @@ std::optional<std::string> UpdateUrl(const picojson::value& path)
   if (!path.is<std::string>())
     return std::nullopt;
   const std::string& text = path.get<std::string>();
-  if (text.empty() || text.find("..") != std::string::npos)
+  constexpr std::string_view URL_CHARACTERS =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?=%+@";
+  if (text.empty() || text.size() > 512 || text.find("..") != std::string::npos ||
+      !std::ranges::all_of(text, [&](char c) {
+        return URL_CHARACTERS.find(c) != std::string_view::npos;
+      }))
+  {
     return std::nullopt;
+  }
   if (text.starts_with("https://"))
     return text;
   if (text.find(':') != std::string::npos || text.starts_with('/'))

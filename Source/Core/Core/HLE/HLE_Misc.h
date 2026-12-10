@@ -16,4 +16,6 @@ void GeckoCodeHandlerICacheFlush(const Core::CPUThreadGuard& guard);
 void GeckoReturnTrampoline(const Core::CPUThreadGuard& guard);
 void OrcaFrameBoundary(const Core::CPUThreadGuard& guard);
 void OrcaFrameMark(const Core::CPUThreadGuard& guard);
+void OrcaOneOffCopy(const Core::CPUThreadGuard& guard);
+void OrcaPendingCopy(const Core::CPUThreadGuard& guard);
 }  // namespace HLE_Misc

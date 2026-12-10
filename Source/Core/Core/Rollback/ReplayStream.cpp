@@ -38,6 +38,8 @@
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Probe.h"
 #include "Core/Orca/UX/Chat.h"
+#include "Core/Orca/UX/LoadCover.h"
+#include "Core/Orca/UX/Overlay.h"
 #include "Core/System.h"
 
 namespace Rollback::ReplayStream
@@ -454,7 +456,7 @@ void Writer::SendPacked()
   {
     return;
   }
-  if (m_gated && !Orca::Online::RecordWanted())
+  if (m_gated && (Orca::Online::LocalRoom() || !Orca::Online::RecordWanted()))
     return;
   if (m_packer && m_packer->TooBig(m_segment))
     return;
@@ -582,7 +584,10 @@ bool Writer::Pump(const Orca::Net::ReplayArchive& replay, int end, int live,
   Orca::Net::ReplayChunk chunk;
   chunk.first = m_written_end;
   chunk.live = live;
-  const int count = std::min(pending, 3600);
+  const int frames_left = static_cast<int>(Orca::Net::MAX_REPLAY_FRAMES) - chunk.first;
+  if (frames_left <= 0)
+    return true;
+  const int count = std::min({pending, 3600, frames_left});
   chunk.frames.reserve(static_cast<size_t>(count));
   for (int f = chunk.first; f < chunk.first + count; ++f)
   {
@@ -608,8 +613,25 @@ bool Writer::Pump(const Orca::Net::ReplayArchive& replay, int end, int live,
   const std::vector<u8> bytes = Orca::Net::PackReplayChunk(chunk, chunk.first == replay.first_frame);
   if (bytes.empty() || !Emit(bytes))
   {
-    ERROR_LOG_FMT(ROLLBACK, "Replay: couldn't write frames {}-{}", chunk.first,
-                  chunk.first + count);
+    std::string why = bytes.empty() ? "the frames could not be packed" : "the write failed";
+    for (size_t i = 0; bytes.empty() && i < chunk.frames.size(); ++i)
+    {
+      const Orca::Net::ReplayFrame& frame = chunk.frames[i];
+      std::string refusal = Orca::Net::ReplayFrameRefusal(frame);
+      const bool history_first = chunk.first == replay.first_frame && i == 0;
+      if (refusal.empty() && !history_first && (frame.menu_exit != 0 || frame.seed != 0))
+      {
+        refusal = fmt::format("menu exit {} or seed {:08x} on a frame after the history's first",
+                              frame.menu_exit, frame.seed);
+      }
+      if (!refusal.empty())
+      {
+        why = fmt::format("frame {}: {}", chunk.first + static_cast<int>(i), refusal);
+        break;
+      }
+    }
+    NOTICE_LOG_FMT(ROLLBACK, "Replay: couldn't write frames {}-{}: {}", chunk.first,
+                   chunk.first + count, why);
     return false;
   }
   emitted = true;
@@ -620,6 +642,13 @@ bool Writer::Pump(const Orca::Net::ReplayArchive& replay, int end, int live,
   }
   m_written_end = chunk.first + count;
   m_flushed = Clock::now();
+  if (m_written_end >= static_cast<int>(Orca::Net::MAX_REPLAY_FRAMES))
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay: the game has been open for an hour (frame {}); nothing more "
+                             "is written",
+                   m_written_end);
+    Orca::Status::Line("orca hour-limit");
+  }
   return true;
 }
 
@@ -749,8 +778,9 @@ void Player::WatchThread(std::string source)
         watch.auditing = false;
       }
       const std::string url = WatchTarget(source, &error);
-      if (m_product && !WatchSourceAllowed(url, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
-                                           Orca::UX::TestKnobsAllowed(), &error))
+      if (m_product &&
+          !WatchSourceAllowed(url, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
+                              Orca::UX::TestKnobsAllowed() || Orca::Online::LocalRoom(), &error))
       {
         fail(error, true);
         return;
@@ -959,8 +989,9 @@ bool Player::Poll(std::string* error)
   if (m_path.starts_with("ws://") || m_path.starts_with("wss://") ||
       (!m_product && m_path.starts_with("watch:")))
   {
-    if (m_product && !WatchSourceAllowed(m_path, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
-                                        Orca::UX::TestKnobsAllowed(), error))
+    if (m_product &&
+        !WatchSourceAllowed(m_path, Orca::GetEnv("ORCA_REPLAY_ROOMS_ORIGIN"),
+                            Orca::UX::TestKnobsAllowed() || Orca::Online::LocalRoom(), error))
       return false;
     if (!m_watch)
     {
@@ -1067,8 +1098,43 @@ void Player::Fail(const PlayerHost& host, const std::string& why)
     Finish(host, false, why);
 }
 
+void Player::WatchCard(bool catching, int frame)
+{
+  if (!m_watch)
+    return;
+  std::string note(Orca::UX::LoadCover::SPINNER);
+  if (catching && m_reader && m_reader->Info())
+  {
+    const Orca::Net::ReplayArchive& archive = m_reader->Archive();
+    const s64 total = archive.EndFrame() - archive.first_frame;
+    const s64 played = frame - archive.first_frame;
+    if (total > 0)
+    {
+      m_card_percent = std::max(
+          m_card_percent, static_cast<int>(std::clamp<s64>(played * 100 / total, 0, 99)));
+    }
+    note += fmt::format("{}%", m_card_percent);
+    Orca::UX::SetJoinCard("Catching up to the match...", std::move(note), true);
+  }
+  else
+  {
+    Orca::UX::SetJoinCard("Awaiting data from host game...", std::move(note), true);
+  }
+  m_card_up = true;
+  Orca::UX::RepresentForJoin();
+}
+
+void Player::ClearWatchCard()
+{
+  if (!m_card_up)
+    return;
+  m_card_up = false;
+  Orca::UX::ClearJoinCard();
+}
+
 void Player::Finish(const PlayerHost& host, bool ok, const std::string& why)
 {
+  ClearWatchCard();
   if (ok && m_product && (!m_reader || !m_reader->Complete() || m_reader->Archive().frames.empty()))
   {
     Finish(host, false, "the replay stream ended incomplete");
@@ -1118,6 +1184,7 @@ std::optional<int> Player::Step(Core::System& system, const PlayerHost& host, in
   {
     while (!m_reader->Info())
     {
+      WatchCard(false, 0);
       if (host.stopping())
         return std::nullopt;
       const auto limit = m_watch ? std::chrono::seconds(75) : std::chrono::seconds(30);
@@ -1242,6 +1309,16 @@ std::optional<int> Player::Step(Core::System& system, const PlayerHost& host, in
     rewound = to;
   }
   Orca::Net::ReplayArchive& archive = m_reader->Archive();
+  if (m_follow && m_watch && !m_seek_target &&
+      archive.EndFrame() >= static_cast<int>(Orca::Net::MAX_REPLAY_FRAMES))
+  {
+    Orca::Status::Error("watch_limit",
+                        "The host's game has been open for over an hour, so spectating is no "
+                        "longer possible. To watch, the host must close the game window and "
+                        "restart.");
+    Finish(host, false, "the host's game passed the one-hour stream limit");
+    return std::nullopt;
+  }
   if (m_follow && !m_seek_target)
   {
     if (archive.EndFrame() - frame <= m_delay)
@@ -1256,6 +1333,8 @@ std::optional<int> Player::Step(Core::System& system, const PlayerHost& host, in
         if (m_seek_target || archive.EndFrame() - frame > m_delay)
           break;
         PrintTime(m_position);
+        if (MsSince(wait_start) > 1000)
+          WatchCard(false, frame);
         const auto quiet_after = m_watch ? std::chrono::seconds(150) : std::chrono::seconds(5);
         const bool quiet = m_source_ended || Clock::now() - m_last_data > quiet_after;
         if (quiet && frame < archive.EndFrame())
@@ -1312,6 +1391,10 @@ std::optional<int> Player::Step(Core::System& system, const PlayerHost& host, in
     if (!catching && m_caught_up_ms < 0)
       m_caught_up_ms = MsSince(m_started);
   }
+  if (catching)
+    WatchCard(true, frame);
+  else
+    ClearWatchCard();
   if (m_follow && !catching)
   {
     const int behind_live = std::max(behind, m_reader->LiveFrame() - frame);

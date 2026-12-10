@@ -77,6 +77,8 @@ const int s_synctest_from = EnvInt("ORCA_SYNCTEST_FROM", 300);
 const int s_exit_after = EnvInt("ORCA_EXIT_AFTER", 0);
 const int s_shot_every = EnvInt("ORCA_SHOT_EVERY", 0);
 const int s_shot_from = EnvInt("ORCA_SHOT_FROM", 0);
+const int s_test_jitter = EnvInt("ORCA_TEST_JITTER", 0);
+const bool s_test_snap = Orca::GetEnv("ORCA_TEST_SNAP") == "1";
 const std::vector<int> s_shot_at = [] {
   std::vector<int> frames;
   std::istringstream list(Orca::GetEnv("ORCA_SHOT_AT"));
@@ -90,6 +92,7 @@ const std::vector<int> s_shot_at = [] {
 const int s_diag = EnvInt("ORCA_SYNCTEST_DIAG", 0);
 const int s_sections = EnvInt("ORCA_SYNCTEST_SECTIONS", 0);
 const int s_bench_k = EnvInt("ORCA_BENCH", 0);
+const int s_bench_every = std::max(EnvInt("ORCA_BENCH_EVERY", 60), 1);
 const int s_render_reruns = EnvInt("ORCA_SYNCTEST_RENDER", 0);
 const int s_clear_jit = EnvInt("ORCA_SYNCTEST_CLEARJIT", 0);
 const std::string s_loopback_path = Orca::GetEnv("ORCA_LOOPBACK");
@@ -197,7 +200,7 @@ struct InputRule
   std::string scene;
   int visit = 0;
   u16 buttons = 0;
-  int sx = -1, sy = -1, cx = -1, cy = -1;
+  int stick_x = -1, stick_y = -1, c_stick_x = -1, c_stick_y = -1;
 };
 
 std::mutex s_stdin_rules_mutex;
@@ -222,48 +225,48 @@ std::vector<InputRule> LoadInputScript(const std::string& path, bool* loaded = n
     std::string first;
     if (!(words >> first))
       continue;
-    InputRule r;
+    InputRule rule;
     if (first.size() > 1 && first[0] == '@')
     {
-      r.scene = first.substr(1);
-      if (const auto colon = r.scene.find(':'); colon != std::string::npos)
+      rule.scene = first.substr(1);
+      if (const auto colon = rule.scene.find(':'); colon != std::string::npos)
       {
-        r.visit = std::atoi(r.scene.c_str() + colon + 1);
-        r.scene.resize(colon);
+        rule.visit = std::atoi(rule.scene.c_str() + colon + 1);
+        rule.scene.resize(colon);
       }
       if (!(words >> first))
         continue;
     }
     if (first == "mash")
-      words >> r.from >> r.to >> r.port >> r.period;
+      words >> rule.from >> rule.to >> rule.port >> rule.period;
     else if (first == "fuzz")
-      words >> r.from >> r.to >> r.port >> r.fuzz_seed;
+      words >> rule.from >> rule.to >> rule.port >> rule.fuzz_seed;
     else
     {
-      r.from = std::atoi(first.c_str());
-      words >> r.to >> r.port;
+      rule.from = std::atoi(first.c_str());
+      words >> rule.to >> rule.port;
     }
-    r.port -= 1;
-    std::string w;
-    while (words >> w)
+    rule.port -= 1;
+    std::string word;
+    while (words >> word)
     {
       static const std::map<std::string, u16> names = {
           {"A", 0x0100},    {"B", 0x0200},     {"X", 0x0400},    {"Y", 0x0800},
           {"Z", 0x0010},    {"R", 0x0020},     {"L", 0x0040},    {"START", 0x1000},
           {"LEFT", 0x0001}, {"RIGHT", 0x0002}, {"DOWN", 0x0004}, {"UP", 0x0008}};
-      if (auto it = names.find(w); it != names.end())
-        r.buttons |= it->second;
-      else if (w.rfind("SX=", 0) == 0)
-        r.sx = std::atoi(w.c_str() + 3);
-      else if (w.rfind("SY=", 0) == 0)
-        r.sy = std::atoi(w.c_str() + 3);
-      else if (w.rfind("CX=", 0) == 0)
-        r.cx = std::atoi(w.c_str() + 3);
-      else if (w.rfind("CY=", 0) == 0)
-        r.cy = std::atoi(w.c_str() + 3);
+      if (auto it = names.find(word); it != names.end())
+        rule.buttons |= it->second;
+      else if (word.rfind("SX=", 0) == 0)
+        rule.stick_x = std::atoi(word.c_str() + 3);
+      else if (word.rfind("SY=", 0) == 0)
+        rule.stick_y = std::atoi(word.c_str() + 3);
+      else if (word.rfind("CX=", 0) == 0)
+        rule.c_stick_x = std::atoi(word.c_str() + 3);
+      else if (word.rfind("CY=", 0) == 0)
+        rule.c_stick_y = std::atoi(word.c_str() + 3);
     }
-    if (r.port >= 0 && r.port < 4)
-      rules.push_back(r);
+    if (rule.port >= 0 && rule.port < 4)
+      rules.push_back(rule);
   }
   NOTICE_LOG_FMT(ROLLBACK, "Harness input: {} rules from {}{}", rules.size(), path,
                  in.is_open() ? "" : " (could not open the file)");
@@ -350,7 +353,41 @@ std::vector<std::string> s_frame_events;
 u64 s_checked = 0, s_mismatches = 0, s_ram_mismatches = 0, s_loads = 0;
 std::map<std::string, u64> s_section_frames;
 
-void CountSectionDiffs(const FrameRecord& want, const FrameRecord& got)
+void LogSectionDiff(int frame, const std::string& name, const FrameRecord& want,
+                    const FrameRecord& got, std::size_t want_start, std::size_t want_end,
+                    std::size_t got_start, std::size_t got_end)
+{
+  const std::size_t want_size = want_end - want_start;
+  const std::size_t got_size = got_end - got_start;
+  const std::size_t common_size = std::min(want_size, got_size);
+  std::size_t first_diff = common_size;
+  std::size_t differing_bytes = 0;
+  for (std::size_t offset = 0; offset < common_size; ++offset)
+  {
+    if (want.dev_buf[want_start + offset] == got.dev_buf[got_start + offset])
+      continue;
+    if (first_diff == common_size)
+      first_diff = offset;
+    ++differing_bytes;
+  }
+  const std::size_t dump_start = first_diff >= 32 ? first_diff - 32 : 0;
+  const std::size_t dump_end = std::min(common_size, dump_start + 96);
+  std::string first_pass_bytes, rerun_bytes;
+  for (std::size_t offset = dump_start; offset < dump_end; ++offset)
+  {
+    first_pass_bytes += fmt::format("{:02x}", want.dev_buf[want_start + offset]);
+    rerun_bytes += fmt::format("{:02x}", got.dev_buf[got_start + offset]);
+  }
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Synctest section {} differs at frame {} (scene {}): size {} first pass, {} "
+                 "re-run; first difference at +{}, {} bytes differ; ticks {:+}",
+                 name, frame, s_scene, want_size, got_size, first_diff, differing_bytes,
+                 got.ticks - want.ticks);
+  NOTICE_LOG_FMT(ROLLBACK, "  first pass from +{}: {}", dump_start, first_pass_bytes);
+  NOTICE_LOG_FMT(ROLLBACK, "  re-run     from +{}: {}", dump_start, rerun_bytes);
+}
+
+void CountSectionDiffs(int frame, const FrameRecord& want, const FrameRecord& got)
 {
   using Ranges = std::map<std::string, std::vector<std::pair<std::size_t, std::size_t>>>;
   const auto sections = [](const FrameRecord& r) {
@@ -393,7 +430,30 @@ void CountSectionDiffs(const FrameRecord& want, const FrameRecord& got)
       differ.insert(name);
   }
   for (const std::string& name : differ)
-    ++s_section_frames[name];
+  {
+    if (++s_section_frames[name] > 3)
+      continue;
+    const auto want_it = a.find(name);
+    const auto got_it = b.find(name);
+    if (want_it == a.end() || got_it == b.end() || want_it->second.size() != got_it->second.size())
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Synctest section {} differs at frame {}: not in both snapshots",
+                     name, frame);
+      continue;
+    }
+    for (std::size_t k = 0; k < want_it->second.size(); ++k)
+    {
+      const auto [want_start, want_end] = want_it->second[k];
+      const auto [got_start, got_end] = got_it->second[k];
+      if (want_end - want_start != got_end - got_start ||
+          std::memcmp(want.dev_buf.data() + want_start, got.dev_buf.data() + got_start,
+                      want_end - want_start) != 0)
+      {
+        LogSectionDiff(frame, name, want, got, want_start, want_end, got_start, got_end);
+        break;
+      }
+    }
+  }
 }
 
 std::string DescribeSectionDiffs()
@@ -636,7 +696,7 @@ void SyncTest(Core::System& system)
     ++s_checked;
     const FrameRecord& want = it->second;
     if (s_sections && want.dev != rec.dev)
-      CountSectionDiffs(want, rec);
+      CountSectionDiffs(f, want, rec);
     if (want.ram != rec.ram || want.dev != rec.dev)
     {
       ++s_mismatches;
@@ -710,6 +770,7 @@ void Bench(Core::System& system, bool first_pass)
   static double s_first_ms = 0, s_rerun_ms = 0, s_save_ms = 0, s_load_ms = 0, s_first_max = 0,
                 s_rerun_max = 0;
   static u64 s_first = 0, s_reruns = 0, s_saves = 0, s_bench_loads = 0;
+  static clock::time_point s_window_start = clock::now();
   auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
 
   const double frame = ms(clock::now() - s_last);
@@ -726,7 +787,7 @@ void Bench(Core::System& system, bool first_pass)
     ring.Save(system, s_frame);
     s_save_ms += ms(clock::now() - t0);
     ++s_saves;
-    if (first_pass && s_frame % 60 == 0 && ring.Has(s_frame - s_bench_k))
+    if (first_pass && s_frame % s_bench_every == 0 && ring.Has(s_frame - s_bench_k))
     {
       t0 = clock::now();
       if (ring.Load(system, s_frame - s_bench_k))
@@ -740,11 +801,14 @@ void Bench(Core::System& system, bool first_pass)
     {
       NOTICE_LOG_FMT(ROLLBACK,
                      "Bench at frame {}: frame {:.2f} ms avg ({:.2f} max); re-run frame {:.2f} ms "
-                     "avg ({:.2f} max) over {}; save {:.2f} ms avg; load({}) {:.2f} ms avg over {}",
+                     "avg ({:.2f} max) over {}; save {:.2f} ms avg; load({}) {:.2f} ms avg over {}; "
+                     "{:.2f} ms per new frame overall",
                      s_frame, s_first_ms / s_first, s_first_max,
                      s_rerun_ms / std::max<u64>(s_reruns, 1), s_rerun_max, s_reruns,
                      s_save_ms / std::max<u64>(s_saves, 1), s_bench_k,
-                     s_load_ms / std::max<u64>(s_bench_loads, 1), s_bench_loads);
+                     s_load_ms / std::max<u64>(s_bench_loads, 1), s_bench_loads,
+                     ms(clock::now() - s_window_start) / s_first);
+      s_window_start = clock::now();
       s_first_ms = s_rerun_ms = s_save_ms = s_load_ms = s_first_max = s_rerun_max = 0;
       s_first = s_reruns = s_saves = s_bench_loads = 0;
     }
@@ -1077,75 +1141,110 @@ std::optional<GCPadStatus> InputOverride(int port)
   const auto& rules = stdin_rules ? *stdin_rules : Input();
   if (rules.empty())
     return std::nullopt;
-  const int f = s_frame;
+  const int frame = s_frame;
   int rules_port = port;
-  if (const int local = ReseatLocalPort(f); local >= 0 && port < 2)
+  if (const int local = ReseatLocalPort(frame); local >= 0 && port < 2)
   {
     if (port != local)
       return Orca::Net::DecodePad(Orca::Net::UNPLUGGED_PAD);
     rules_port = 0;
   }
   u16 buttons = 0;
-  int sx = 128, sy = 128, cx = 128, cy = 128;
-  for (const InputRule& r : rules)
+  int stick_x = 128, stick_y = 128, c_stick_x = 128, c_stick_y = 128;
+  for (const InputRule& rule : rules)
   {
-    if (r.port != rules_port)
+    if (rule.port != rules_port)
       continue;
-    int rf = f;
-    if (!r.scene.empty())
+    int rule_frame = frame;
+    if (!rule.scene.empty())
     {
-      if (r.scene != s_scene || (r.visit && r.visit != s_scene_visit))
+      if (rule.scene != s_scene || (rule.visit && rule.visit != s_scene_visit))
         continue;
-      rf = f - s_scene_start;
+      rule_frame = frame - s_scene_start;
     }
-    if (rf < r.from || rf > r.to)
+    if (rule_frame < rule.from || rule_frame > rule.to)
       continue;
-    if (r.period > 0 && (rf - r.from) % r.period >= 3)
+    if (rule.period > 0 && (rule_frame - rule.from) % rule.period >= 3)
       continue;
-    if (r.fuzz_seed)
+    if (rule.fuzz_seed)
     {
-      const u64 h = XXH3_64bits_withSeed(
-          &f, 0, (u64{r.fuzz_seed} << 32) ^ (static_cast<u64>(port) << 24) ^ (f / 8));
+      const u64 fuzz = XXH3_64bits_withSeed(
+          &frame, 0, (u64{rule.fuzz_seed} << 32) ^ (static_cast<u64>(port) << 24) ^ (frame / 8));
       static constexpr u16 BUTTONS[] = {0,      0x0100, 0x0200, 0x0400, 0x0800,
                                         0x0010, 0x0020, 0x0100, 0x0200, 0};
-      buttons |= BUTTONS[(h >> 8) % 10];
-      const int dir = static_cast<int>((h >> 16) % 9);
-      static constexpr int DX[] = {0, 1, 1, 0, -1, -1, -1, 0, 1};
-      static constexpr int DY[] = {0, 0, 1, 1, 1, 0, -1, -1, -1};
-      const int magnitude = 60 + static_cast<int>((h >> 24) % 68);
-      sx = 128 + DX[dir] * magnitude;
-      sy = 128 + DY[dir] * magnitude;
-      if (((h >> 32) & 7) == 0)
+      buttons |= BUTTONS[(fuzz >> 8) % 10];
+      const int direction = static_cast<int>((fuzz >> 16) % 9);
+      static constexpr int DIR_X[] = {0, 1, 1, 0, -1, -1, -1, 0, 1};
+      static constexpr int DIR_Y[] = {0, 0, 1, 1, 1, 0, -1, -1, -1};
+      const int magnitude = 60 + static_cast<int>((fuzz >> 24) % 68);
+      stick_x = 128 + DIR_X[direction] * magnitude;
+      stick_y = 128 + DIR_Y[direction] * magnitude;
+      if (((fuzz >> 32) & 7) == 0)
       {
-        cx = 128 + DX[(h >> 36) % 9] * 127;
-        cy = 128 + DY[(h >> 36) % 9] * 127;
+        c_stick_x = 128 + DIR_X[(fuzz >> 36) % 9] * 127;
+        c_stick_y = 128 + DIR_Y[(fuzz >> 36) % 9] * 127;
       }
       continue;
     }
-    buttons |= r.buttons;
-    if (r.sx >= 0)
-      sx = r.sx;
-    if (r.sy >= 0)
-      sy = r.sy;
-    if (r.cx >= 0)
-      cx = r.cx;
-    if (r.cy >= 0)
-      cy = r.cy;
+    buttons |= rule.buttons;
+    if (rule.stick_x >= 0)
+      stick_x = rule.stick_x;
+    if (rule.stick_y >= 0)
+      stick_y = rule.stick_y;
+    if (rule.c_stick_x >= 0)
+      c_stick_x = rule.c_stick_x;
+    if (rule.c_stick_y >= 0)
+      c_stick_y = rule.c_stick_y;
   }
   GCPadStatus pad;
   pad.button = buttons;
-  pad.stickX = static_cast<u8>(sx);
-  pad.stickY = static_cast<u8>(sy);
-  pad.substickX = static_cast<u8>(cx);
-  pad.substickY = static_cast<u8>(cy);
+  pad.stickX = static_cast<u8>(stick_x);
+  pad.stickY = static_cast<u8>(stick_y);
+  pad.substickX = static_cast<u8>(c_stick_x);
+  pad.substickY = static_cast<u8>(c_stick_y);
   pad.triggerLeft = (buttons & 0x0040) ? 255 : 0;
   pad.triggerRight = (buttons & 0x0020) ? 255 : 0;
   pad.analogA = 0;
   pad.analogB = 0;
   pad.isConnected = true;
-  GCPadStatus out = Orca::Net::DecodePad(Orca::Net::EncodePad(pad));
+  if (s_test_jitter && s_scene == "scMelee")
+  {
+    const u64 noise = XXH3_64bits_withSeed(&frame, sizeof(frame),
+                                           (u64(s_test_jitter) << 32) ^ (u64(port) << 24));
+    const auto jitter_axis = [](u8 value, u64 noise_bits) {
+      const int offset = value - 128;
+      if (offset >= -22 && offset <= 22)
+        return static_cast<u8>(128 - 22 + static_cast<int>(noise_bits % 45));
+      if (offset >= 80)
+        return static_cast<u8>(128 + 80 + static_cast<int>(noise_bits % 48));
+      if (offset <= -80)
+        return static_cast<u8>(128 - 128 + static_cast<int>(noise_bits % 49));
+      return value;
+    };
+    pad.stickX = jitter_axis(pad.stickX, noise);
+    pad.stickY = jitter_axis(pad.stickY, noise >> 8);
+    const int c_stick_offset_x = pad.substickX - 128, c_stick_offset_y = pad.substickY - 128;
+    if (c_stick_offset_x * c_stick_offset_x + c_stick_offset_y * c_stick_offset_y < 20)
+    {
+      static constexpr int REST_X[] = {0, 1, -1, 2, -2, 3, -3, 0, 4, -4, 2, -2};
+      static constexpr int REST_Y[] = {0, 2, -1, 3, -3, 0, 1, -4, 0, 1, -2, 2};
+      const int rest_index = static_cast<int>((noise >> 16) % 12);
+      pad.substickX = static_cast<u8>(128 + REST_X[rest_index]);
+      pad.substickY = static_cast<u8>(128 + REST_Y[rest_index]);
+    }
+    if (!(pad.button & 0x0040))
+      pad.triggerLeft = static_cast<u8>((noise >> 24) % 201);
+    if (!(pad.button & 0x0020))
+      pad.triggerRight = static_cast<u8>((noise >> 32) % 201);
+    pad.analogA = static_cast<u8>(noise >> 40);
+    pad.analogB = static_cast<u8>(noise >> 48);
+  }
+  Orca::Net::Pad wire = Orca::Net::EncodePad(pad);
+  if (s_test_snap && s_scene == "scMelee")
+    wire = Orca::Net::SnapFightPad(wire);
+  GCPadStatus out = Orca::Net::DecodePad(wire);
   if (port == 0 && !Orca::Online::Enabled())
-    out.button = ComboButtons(f, out.button);
+    out.button = ComboButtons(frame, out.button);
   return out;
 }
 
@@ -1475,7 +1574,10 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     s_scene_history.clear();
   }
   if (!s_loopback && !RingPort::Active())
+  {
     SetResimulating(s_frame <= s_max_frame && !s_render_reruns);
+    SetFinalResimFrame(s_frame == s_max_frame && !s_render_reruns);
+  }
 
   record_here = record_here && s_frame == frame_here + 1;
   if (record_here)

@@ -1,4 +1,4 @@
-// Copyright 2026 Hinkage
+// Copyright 2026 Subspace
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "DolphinQt/NetPlay/MatchDialog.h"
@@ -43,6 +43,7 @@
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/NetplaySettings.h"
 #include "Core/Orca/SafeJson.h"
+#include "Core/Orca/UX/Probe.h"
 #include "DolphinQt/GameList/GameListModel.h"
 #include "DolphinQt/NetPlay/OrcaEngine.h"
 #include "DolphinQt/QtUtils/QueueOnObject.h"
@@ -854,6 +855,19 @@ void MatchDialog::Launch(const MatchFound& match)
   {
     env.remove(QString::fromLatin1(name));
   }
+  if (Orca::UX::ReleaseBuild())
+  {
+    for (const QString& key : env.keys())
+    {
+      if (key.startsWith(QStringLiteral("ORCA_TEST_"), Qt::CaseInsensitive) ||
+          key.compare(QStringLiteral("ORCA_INPUT"), Qt::CaseInsensitive) == 0 ||
+          key.compare(QStringLiteral("ORCA_FIGHT_SNAP"), Qt::CaseInsensitive) == 0 ||
+          key.compare(QStringLiteral("ORCA_LATE_INPUT"), Qt::CaseInsensitive) == 0)
+      {
+        env.remove(key);
+      }
+    }
+  }
   env.insert(QStringLiteral("ORCA_SESSION"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_QUEUED_MATCH"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_SITE"), QString::fromStdString(match.server));
@@ -878,6 +892,9 @@ void MatchDialog::Launch(const MatchFound& match)
   env.insert(QStringLiteral("ORCA_ROLLBACK_CHOSEN"),
              overrides ? QStringLiteral("1") : QStringLiteral("0"));
   env.remove(QStringLiteral("ORCA_AUTO_DELAY_MIN"));
+  env.remove(QStringLiteral("ORCA_START_PING"));
+  if (match.ping > 0)
+    env.insert(QStringLiteral("ORCA_START_PING"), QString::number(match.ping));
   env.insert(QStringLiteral("ORCA_REPLAY_KIND"),
              match.ranked ? QStringLiteral("ranked") : QStringLiteral("casual"));
   env.insert(QStringLiteral("ORCA_SUBSPACE_COMMANDS"), QStringLiteral("1"));
@@ -893,7 +910,7 @@ void MatchDialog::Launch(const MatchFound& match)
              QString::fromStdString(File::GetUserPath(D_USER_IDX) + "jp-voices.brsar"));
 
   m_log = std::make_unique<QFile>(OrcaEngine::NextLogPath());
-  if (!m_log->open(QIODevice::WriteOnly | QIODevice::Truncate))
+  if (!m_log->open(QIODevice::WriteOnly | QIODevice::Append))
     m_log.reset();
   m_output.clear();
   m_error.clear();
@@ -1000,6 +1017,7 @@ void MatchDialog::SendSettings()
   send("cornerfps", number(Config::Get(Config::NETPLAY_SUBSPACE_CORNER_FPS) ? 1 : 0));
   send("framems", number(Config::Get(Config::NETPLAY_SUBSPACE_FRAME_MS) ? 1 : 0));
   send("cornerping", number(Config::Get(Config::NETPLAY_SUBSPACE_CORNER_PING) ? 1 : 0));
+  send("stallraise", number(Config::Get(Config::NETPLAY_SUBSPACE_STALL_RAISE) ? 1 : 0));
 }
 
 void MatchDialog::EngineFinished(int code)

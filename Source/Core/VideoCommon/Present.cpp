@@ -20,6 +20,7 @@
 #include "Core/Host.h"
 #include "Core/Orca/GpuDiagnostics.h"
 #include "Core/Orca/Perf.h"
+#include "Core/Rollback/InputAge.h"
 #include "Core/System.h"
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
@@ -29,6 +30,7 @@
 #include "VideoCommon/BroadcastPresentation.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/FramebufferManager.h"
+#include "VideoCommon/GpuWorkProbe.h"
 #include "VideoCommon/OnScreenUI.h"
 #include "VideoCommon/PostProcessing.h"
 #include "VideoCommon/VertexManagerBase.h"
@@ -1163,11 +1165,15 @@ void Presenter::Present(PresentInfo* present_info, bool window_requested)
     if (!m_test_framebuffer)
     {
       gpu_start = Clock::now();
+      const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::Present);
       g_gfx->PresentBackbuffer();
       if (time_gpu)
         Orca::Perf::AddPresent(Clock::now() - gpu_start);
       if (backbuffer_bound && m_xfb_entry && present_info)
+      {
         Orca::Perf::Presented();
+        Rollback::InputAge::Presented();
+      }
     }
     else
     {

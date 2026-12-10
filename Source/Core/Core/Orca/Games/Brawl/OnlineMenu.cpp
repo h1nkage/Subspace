@@ -8,11 +8,15 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
 #include "Common/Logging/Log.h"
+#include "Core/Orca/Music.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/Events.h"
 #include "Core/Orca/Session/Online.h"
@@ -413,7 +417,7 @@ bool Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
   }
   static const bool s_launcher_match = [] {
     const char* value = std::getenv("ORCA_QUEUED_MATCH");
-    return value && std::string_view(value) == "1";
+    return (value && std::string_view(value) == "1") || Orca::Online::TournamentBestOf() != 0;
   }();
   in.queue = !s_launcher_match && m.Read32(B::MAGIC) == B::MAGIC_VALUE &&
              m.Read8(B::VERSION) == B::VERSION_VALUE && m.Read8(B::MODE) != B::MODE_NONE;
@@ -527,6 +531,56 @@ bool ApplySeed(GuestMemory& m, u32 seed)
   return true;
 }
 
+std::optional<MenuSongPick> PickMenuSong(GuestMemory& m, u32 seed)
+{
+  constexpr u32 MOST_SONGS = 512;
+  constexpr u32 MOST_FIRST_INDEX = 0xFFFF;
+  if (seed == 0 || !m.Valid(MUSIC_MANAGER) || !m.Valid(MUSIC_MANAGER + 3))
+    return std::nullopt;
+  const u32 manager = m.Read32(MUSIC_MANAGER);
+  const u32 first_slot = manager + MUSIC_LIST_FIRST + MUSIC_MENU_LIST * 4;
+  if (!m.Valid(manager) || !m.Valid(manager + MUSIC_MENU_SONG + 3) || !m.Valid(first_slot + 3))
+    return std::nullopt;
+  const u32 table = m.Read32(manager);
+  const u32 first_index = m.Read32(first_slot);
+  if (first_index > MOST_FIRST_INDEX)
+    return std::nullopt;
+  const u32 song_before = m.Read32(manager + MUSIC_MENU_SONG);
+  std::vector<std::pair<u32, u32>> songs;
+  u32 weight_total = 0;
+  bool before_listed = false;
+  bool list_ended = false;
+  for (u32 i = 0; i < MOST_SONGS && !list_ended; ++i)
+  {
+    const u32 entry = table + (first_index + i) * MUSIC_ENTRY_BYTES;
+    if (!m.Valid(entry) || !m.Valid(entry + MUSIC_ENTRY_BYTES - 1))
+      return std::nullopt;
+    if (m.Read8(entry + MUSIC_ENTRY_LIST) != MUSIC_MENU_LIST)
+    {
+      list_ended = true;
+      continue;
+    }
+    const u32 song = m.Read32(entry);
+    const u32 weight = m.Read8(entry + MUSIC_ENTRY_WEIGHT);
+    before_listed = before_listed || song == song_before;
+    songs.emplace_back(song, weight);
+    weight_total += weight;
+  }
+  if (!list_ended || !before_listed || weight_total == 0)
+    return std::nullopt;
+  u32 roll = RngSeed(seed, MUSIC_MANAGER) % weight_total;
+  for (const auto& [song, weight] : songs)
+  {
+    if (roll < weight)
+    {
+      m.Write32(manager + MUSIC_MENU_SONG, song);
+      return MenuSongPick{song_before, song, static_cast<int>(songs.size()), weight_total};
+    }
+    roll -= weight;
+  }
+  return std::nullopt;
+}
+
 void Frame(const Core::CPUThreadGuard& guard, int frame)
 {
   if (!BrawlExecutable())
@@ -544,6 +598,19 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
                      "Online menu: frame {}: the game's random numbers start from this "
                      "history's seed {:08x}",
                      frame, record->seed);
+      if (const std::optional<MenuSongPick> pick = PickMenuSong(m, record->seed))
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Online menu: frame {}: the menu song changes from {:04x} to {:04x} ({} "
+                       "songs, weights add up to {})",
+                       frame, pick->before, pick->after, pick->songs, pick->weight_total);
+      }
+      else
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Online menu: frame {}: the menu song stays (its list was not "
+                                 "found)",
+                       frame);
+      }
     }
     else
     {
@@ -567,6 +634,20 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
                              "main menu to leave",
                    frame, record->menu_exit);
     }
+  }
+  if (Orca::Music::WaitingForMenuSong())
+  {
+    bool menu_song_playing = true;
+    if (m.Valid(MUSIC_MANAGER) && m.Valid(MUSIC_MANAGER + 3))
+    {
+      const u32 manager = m.Read32(MUSIC_MANAGER);
+      if (m.Valid(manager + MUSIC_CURRENT_SONG) && m.Valid(manager + MUSIC_MENU_SONG + 3))
+      {
+        menu_song_playing =
+            m.Read32(manager + MUSIC_CURRENT_SONG) == m.Read32(manager + MUSIC_MENU_SONG);
+      }
+    }
+    Orca::Music::NoteMenuSong(menu_song_playing);
   }
   s_seen = Read(m);
 }

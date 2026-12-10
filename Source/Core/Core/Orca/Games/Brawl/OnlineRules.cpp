@@ -310,7 +310,7 @@ Header ReadHeader(const GuestMemory& m)
   const u8 ruleset = m.Read8(B::RULESET);
   h.mode = mode <= 2 ? static_cast<Mode>(mode) : Mode::None;
   h.ruleset = ruleset <= 1 ? static_cast<Ruleset>(ruleset) : Ruleset::None;
-  h.flags = m.Read8(B::FLAGS) & (B::FLAG_SOLO | B::FLAG_QUEUE2);
+  h.flags = m.Read8(B::FLAGS) & (B::FLAG_SOLO | B::FLAG_QUEUE2 | B::FLAG_BEST_OF_5);
   h.coin = m.Read8(B::COIN);
   h.room = m.Read32(B::ROOM);
   return h;
@@ -324,7 +324,7 @@ Header HeaderFor(Mode mode, Ruleset ruleset, std::string_view code, u8 flags)
   h.present = true;
   h.mode = mode;
   h.ruleset = ruleset;
-  h.flags = flags & (B::FLAG_SOLO | B::FLAG_QUEUE2);
+  h.flags = flags & (B::FLAG_SOLO | B::FLAG_QUEUE2 | B::FLAG_BEST_OF_5);
   if ((h.flags & B::FLAG_SOLO) == 0)
   {
     h.coin = MatchBlock::CoinFromCode(code);
@@ -407,7 +407,7 @@ int WriteHeader(GuestMemory& m, Mode mode, Ruleset ruleset, u8 coin, u32 room, u
     return w.changed;
   }
   coin &= 1;
-  queue_flags &= B::FLAG_SOLO | B::FLAG_QUEUE2;
+  queue_flags &= B::FLAG_SOLO | B::FLAG_QUEUE2 | B::FLAG_BEST_OF_5;
   if (now.present && now.mode == mode && now.ruleset == ruleset && m.Read8(B::COIN) == coin &&
       m.Read32(B::ROOM) == room && m.Read8(B::FLAGS) == queue_flags)
   {
@@ -922,7 +922,7 @@ void OnFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating, bo
             WriteHeader(m, wanted.mode, ruleset, wanted.coin, wanted.room, wanted.flags);
         changed > 0 && !resimulating)
     {
-      NOTICE_LOG_FMT(ROLLBACK, "Online rules: header {}{} at frame {} ({} bytes{}), game 1's "
+      NOTICE_LOG_FMT(ROLLBACK, "Online rules: header {}{}{} at frame {} ({} bytes{}), game 1's "
                      "first striker port {}",
                      wanted.mode == Mode::Casual ? "casual" :
                      wanted.mode == Mode::Ranked ? "ranked" :
@@ -931,6 +931,9 @@ void OnFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating, bo
                      (wanted.flags & B::FLAG_SOLO) != 0   ? " (the queue's own character select)" :
                      (wanted.flags & B::FLAG_QUEUE2) != 0 ? " (queue2)" :
                                                             "",
+                     wanted.mode != Mode::None && (wanted.flags & B::FLAG_BEST_OF_5) != 0 ?
+                         " (best of 5)" :
+                         "",
                      frame, changed, alone ? "" : ", a friend on the way", wanted.coin + 1);
     }
     WriteRoomTeams(m, s_wanted_teams);

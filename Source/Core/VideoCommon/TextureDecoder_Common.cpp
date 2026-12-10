@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstring>
+#include <memory>
 #include <span>
 
 #include "Common/CommonTypes.h"
@@ -22,6 +25,110 @@ static bool TexFmt_Overlay_Center = false;
 // TRAM
 // STATE_TO_SAVE
 alignas(16) std::array<u8, TMEM_SIZE> s_tex_mem;
+
+namespace
+{
+std::array<u64, RollbackTmemSnapshot::PAGE_COUNT> s_tmem_page_version{};
+std::array<u64, RollbackTmemSnapshot::PAGE_COUNT> s_tmem_cached_version{};
+std::array<std::shared_ptr<const RollbackTmemPage>, RollbackTmemSnapshot::PAGE_COUNT>
+    s_tmem_cached_page{};
+u64 s_tmem_next_version = 1;
+std::atomic<u64> s_tmem_palette_loads{0};
+std::atomic<u64> s_tmem_preloads{0};
+std::atomic<u64> s_tmem_pages_copied_on_save{0};
+std::atomic<u64> s_tmem_pages_put_back_on_load{0};
+}  // namespace
+
+void TexDecoder_NoteTmemLoad(bool palette)
+{
+  (palette ? s_tmem_palette_loads : s_tmem_preloads).fetch_add(1, std::memory_order_relaxed);
+}
+
+RollbackTmemCounts TexDecoder_TakeTmemCounts()
+{
+  RollbackTmemCounts counts;
+  counts.palette_loads = s_tmem_palette_loads.exchange(0, std::memory_order_relaxed);
+  counts.preloads = s_tmem_preloads.exchange(0, std::memory_order_relaxed);
+  counts.pages_copied_on_save = s_tmem_pages_copied_on_save.exchange(0, std::memory_order_relaxed);
+  counts.pages_put_back_on_load =
+      s_tmem_pages_put_back_on_load.exchange(0, std::memory_order_relaxed);
+  return counts;
+}
+
+void TexDecoder_MarkTmemDirty(u32 offset, u32 size)
+{
+  if (size == 0 || offset >= TMEM_SIZE)
+    return;
+  const u32 end = std::min<u32>(TMEM_SIZE, offset + size);
+  for (u32 page = offset >> RollbackTmemPage::SHIFT; page <= (end - 1) >> RollbackTmemPage::SHIFT;
+       ++page)
+  {
+    s_tmem_page_version[page] = ++s_tmem_next_version;
+  }
+}
+
+void TexDecoder_MarkAllTmemDirty()
+{
+  for (u64& version : s_tmem_page_version)
+    version = ++s_tmem_next_version;
+}
+
+void TexDecoder_ResetTmemDirty()
+{
+  s_tmem_page_version.fill(0);
+  s_tmem_cached_version.fill(0);
+  for (auto& page : s_tmem_cached_page)
+    page.reset();
+}
+
+void TexDecoder_SaveRollbackTmem(RollbackTmemSnapshot* snapshot)
+{
+  for (u32 page = 0; page < RollbackTmemSnapshot::PAGE_COUNT; ++page)
+  {
+    const u64 version = s_tmem_page_version[page];
+    if (version == 0)
+    {
+      snapshot->page_version[page] = 0;
+      snapshot->pages[page].reset();
+      continue;
+    }
+    if (snapshot->page_version[page] == version && snapshot->pages[page])
+      continue;
+    if (s_tmem_cached_version[page] != version || !s_tmem_cached_page[page])
+    {
+      auto copy = std::make_shared<RollbackTmemPage>();
+      std::memcpy(copy->data.data(), s_tex_mem.data() + page * RollbackTmemPage::SIZE,
+                  RollbackTmemPage::SIZE);
+      s_tmem_cached_page[page] = std::move(copy);
+      s_tmem_cached_version[page] = version;
+      s_tmem_pages_copied_on_save.fetch_add(1, std::memory_order_relaxed);
+    }
+    snapshot->page_version[page] = version;
+    snapshot->pages[page] = s_tmem_cached_page[page];
+  }
+}
+
+void TexDecoder_LoadRollbackTmem(const RollbackTmemSnapshot& snapshot)
+{
+  for (u32 page = 0; page < RollbackTmemSnapshot::PAGE_COUNT; ++page)
+  {
+    const u64 version = snapshot.page_version[page];
+    if (version == s_tmem_page_version[page])
+      continue;
+    u8* const destination = s_tex_mem.data() + page * RollbackTmemPage::SIZE;
+    if (version == 0 || !snapshot.pages[page])
+    {
+      std::memset(destination, 0, RollbackTmemPage::SIZE);
+      s_tmem_page_version[page] = 0;
+      continue;
+    }
+    std::memcpy(destination, snapshot.pages[page]->data.data(), RollbackTmemPage::SIZE);
+    s_tmem_pages_put_back_on_load.fetch_add(1, std::memory_order_relaxed);
+    s_tmem_page_version[page] = version;
+    s_tmem_cached_version[page] = version;
+    s_tmem_cached_page[page] = snapshot.pages[page];
+  }
+}
 
 int TexDecoder_GetTexelSizeInNibbles(TextureFormat format)
 {

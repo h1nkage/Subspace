@@ -30,6 +30,8 @@ namespace
     return "room";
   case LatencyThread::Controllers:
     return "controller stream";
+  case LatencyThread::Video:
+    return "video";
   }
   return "?";
 }
@@ -41,7 +43,7 @@ bool Wanted(LatencyThread thread)
   const std::string knob = GetEnv("ORCA_THREAD_QOS");
   if (knob == "0")
     return false;
-  if (knob == "1" || thread != LatencyThread::Cpu)
+  if (knob == "1" || (thread != LatencyThread::Cpu && thread != LatencyThread::Video))
     return true;
   return !Rollback::Harness::Active() || Online::Enabled() || Rollback::Diag::KeepThrottle();
 }
@@ -52,7 +54,8 @@ void PrioritizeThread(LatencyThread thread)
   if (!Wanted(thread))
     return;
 #if defined(_WIN32)
-  const bool ok = SetThreadPriority(GetCurrentThread(), thread == LatencyThread::Cpu ?
+  const bool emulation = thread == LatencyThread::Cpu || thread == LatencyThread::Video;
+  const bool ok = SetThreadPriority(GetCurrentThread(), emulation ?
                                                             THREAD_PRIORITY_ABOVE_NORMAL :
                                                             THREAD_PRIORITY_HIGHEST) != 0;
   THREAD_POWER_THROTTLING_STATE throttling{};

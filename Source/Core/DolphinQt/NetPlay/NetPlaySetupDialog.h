@@ -32,6 +32,8 @@ public:
   void accept() override;
   void show();
 
+  static bool Spectate();
+
 signals:
   bool Join();
   bool Host(const UICommon::GameFile& game);
@@ -45,6 +47,7 @@ private:
   void SaveSettings();
 
   void OnConnectionTypeChanged(int index);
+  void OnTabChanged(int index);
 
   // Main Widget
   QDialogButtonBox* m_button_box;
@@ -53,6 +56,8 @@ private:
   QGridLayout* m_main_layout;
   QTabWidget* m_tab_widget;
   QPushButton* m_reset_traversal_button;
+  QPushButton* m_tournament_button;
+  QCheckBox* m_spectate_check;
 
   // Connection Widget
   QLabel* m_ip_label;

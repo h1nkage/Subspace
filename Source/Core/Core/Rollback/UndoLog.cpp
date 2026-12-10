@@ -11,6 +11,12 @@ namespace Rollback
 namespace
 {
 constexpr std::size_t BLOCK_PAGES = 64;
+constexpr std::size_t BUFFER_HEADER = 64;
+
+u32& ShareCount(u8* data)
+{
+  return *reinterpret_cast<u32*>(data - BUFFER_HEADER);
+}
 }
 
 UndoLog::UndoLog(std::size_t page_size, std::size_t page_count, u64 first_id)
@@ -42,7 +48,7 @@ u32 UndoLog::NextMark() const
 u64 UndoLog::Open()
 {
   m_logs.push_back(Log{m_next_id++, {}});
-  m_logs.back().entries.reserve(std::max<std::size_t>(1024, m_page_count / 8));
+  m_logs.back().entries.reserve(std::clamp<std::size_t>(m_page_count / 8, 1024, 4096));
   return m_logs.back().id;
 }
 
@@ -58,16 +64,61 @@ bool UndoLog::LoggedInNewest(std::size_t page) const
 
 bool UndoLog::Record(std::size_t page, const u8* contents)
 {
-  if (m_logs.empty() || LoggedInNewest(page))
+  u8* const data = PrepareRecord(page);
+  if (!data)
     return false;
-  u8* const data = TakeBuffer();
   std::memcpy(data, contents, m_page_size);
+  return true;
+}
+
+u8* UndoLog::PrepareRecord(std::size_t page)
+{
+  if (m_logs.empty() || LoggedInNewest(page))
+    return nullptr;
+  u8* const data = TakeBuffer();
   Log& newest = m_logs.back();
   newest.entries.push_back(Entry{static_cast<u32>(page), data});
   m_recorded_in[page] = newest.id;
   m_recorded_data[page] = data;
   ++m_pages_held;
+  return data;
+}
+
+bool UndoLog::RecordUnchanged(std::size_t page)
+{
+  if (m_logs.size() < 2 || LoggedInNewest(page) ||
+      m_recorded_in[page] != m_logs[m_logs.size() - 2].id)
+  {
+    return false;
+  }
+  u8* const data = m_recorded_data[page];
+  ++ShareCount(data);
+  Log& newest = m_logs.back();
+  newest.entries.push_back(Entry{static_cast<u32>(page), data});
+  m_recorded_in[page] = newest.id;
   return true;
+}
+
+void UndoLog::Hold(const u8* data)
+{
+  ++ShareCount(const_cast<u8*>(data));
+}
+
+bool UndoLog::Adopt(std::size_t page, const u8* data)
+{
+  if (m_logs.empty() || LoggedInNewest(page))
+    return false;
+  u8* const held = const_cast<u8*>(data);
+  Log& newest = m_logs.back();
+  newest.entries.push_back(Entry{static_cast<u32>(page), held});
+  m_recorded_in[page] = newest.id;
+  m_recorded_data[page] = held;
+  return true;
+}
+
+void UndoLog::Let(const u8* data)
+{
+  Release(const_cast<u8*>(data));
 }
 
 std::vector<u32> UndoLog::NewestPages() const
@@ -116,8 +167,7 @@ void UndoLog::Drop(u64 id)
   {
     if (m_scratch[entry.page] == mark)
     {
-      m_free.push_back(entry.data);
-      --m_pages_held;
+      Release(entry.data);
     }
     else
     {
@@ -150,10 +200,11 @@ void UndoLog::Reserve(std::size_t pages)
 {
   while (m_free.size() < pages)
   {
-    m_blocks.push_back(std::make_unique<u8[]>(BLOCK_PAGES * m_page_size));
+    const std::size_t stride = BUFFER_HEADER + m_page_size;
+    m_blocks.push_back(std::make_unique<u8[]>(BLOCK_PAGES * stride));
     u8* const block = m_blocks.back().get();
     for (std::size_t i = 0; i < BLOCK_PAGES; ++i)
-      m_free.push_back(block + i * m_page_size);
+      m_free.push_back(block + i * stride + BUFFER_HEADER);
   }
 }
 
@@ -163,14 +214,22 @@ u8* UndoLog::TakeBuffer()
     Reserve(1);
   u8* const data = m_free.back();
   m_free.pop_back();
+  ShareCount(data) = 1;
   return data;
 }
 
 void UndoLog::FreeEntries(Log* log)
 {
   for (const Entry& entry : log->entries)
-    m_free.push_back(entry.data);
-  m_pages_held -= log->entries.size();
+    Release(entry.data);
   log->entries.clear();
+}
+
+void UndoLog::Release(u8* data)
+{
+  if (--ShareCount(data) != 0)
+    return;
+  m_free.push_back(data);
+  --m_pages_held;
 }
 }

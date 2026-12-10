@@ -38,6 +38,8 @@ public:
 
   bool IsBNE() const;
 
+  size_t GetGatherPipeCount();
+
   // Write
   void Write8(u8 value);
   void Write16(u16 value);
@@ -53,7 +55,6 @@ public:
   void FastWrite64(u64 value);
 
 private:
-  size_t GetGatherPipeCount();
   void SetGatherPipeCount(size_t size);
 
   // More room for the fastmodes

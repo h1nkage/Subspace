@@ -56,6 +56,7 @@
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/WriteMarks.h"
 #include "Core/System.h"
 
 #include "VideoCommon/EFBInterface.h"
@@ -474,6 +475,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     if (!m_ppc_state.m_enable_dcache || wi || flag != XCheckTLBFlag::Write)
       std::memcpy(&m_memory.GetRAM()[em_address], &swapped_data, size);
 
+    Rollback::WriteMarks::MarkRange(em_address, size);
     return;
   }
 
@@ -491,6 +493,7 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     if (!m_ppc_state.m_enable_dcache || wi || flag != XCheckTLBFlag::Write)
       std::memcpy(&m_memory.GetEXRAM()[em_address], &swapped_data, size);
 
+    Rollback::WriteMarks::MarkRange(0x10000000u + em_address, size);
     return;
   }
 

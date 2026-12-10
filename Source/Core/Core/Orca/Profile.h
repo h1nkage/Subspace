@@ -76,6 +76,7 @@ enum class LatencyThread
   Cpu,
   Room,
   Controllers,
+  Video,
 };
 void PrioritizeThread(LatencyThread thread);
 
@@ -83,6 +84,7 @@ bool HarnessInputActive();
 std::string HarnessReport(std::string json);
 int TestPads();
 bool TestSkipRender();
+bool TestSingleCore();
 std::optional<int> TestNetDelayMs();
 int TestNetJitterMs();
 struct TestBlackout

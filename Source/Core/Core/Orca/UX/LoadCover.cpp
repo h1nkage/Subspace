@@ -1,4 +1,4 @@
-// Copyright 2026 Hinkage
+// Copyright 2026 Subspace
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/Orca/UX/LoadCover.h"
@@ -26,6 +26,7 @@ bool s_was_muted = false;
 bool s_muting = false;
 int s_frames = 0;
 int s_limit = 0;
+std::atomic<bool> s_play_scene_seen{false};
 }
 
 void Begin(std::string text, int limit_frames, std::string note)
@@ -104,6 +105,17 @@ void SetNote(std::string note)
 bool Active()
 {
   return s_active;
+}
+
+void NotePlayScene()
+{
+  if (!s_play_scene_seen.exchange(true))
+    NOTICE_LOG_FMT(ROLLBACK, "Load cover: controls unlocked, the players are past the menus");
+}
+
+bool PlaySceneSeen()
+{
+  return s_play_scene_seen;
 }
 
 std::string Text()

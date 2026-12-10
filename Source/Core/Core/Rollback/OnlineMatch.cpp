@@ -29,6 +29,7 @@
 #include <sys/clonefile.h>
 #endif
 
+#include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
 #include "Common/HookableEvent.h"
 #include "Common/Logging/Log.h"
@@ -242,6 +243,7 @@ struct Match
   int idle_frames = 0;
 
   std::optional<Clock::time_point> linger_until;
+  std::optional<Clock::time_point> tournament_close_at;
   bool friend_left_told = false;
 
   struct QueueImage
@@ -359,6 +361,58 @@ bool IsLocal(const Match& match, int seat)
       seat == match.local_seat || std::ranges::find(match.co_seats, seat) != match.co_seats.end();
 }
 
+const bool s_subspace_delay_wanted = [] {
+  const char* env = std::getenv("ORCA_TEST_SUBSPACE_DELAY");
+  return env && std::string_view(env) == "1";
+}();
+
+bool SubspaceDelay()
+{
+  return s_subspace_delay_wanted && !Orca::UX::TestSwitchesBlocked();
+}
+
+int HostSeat(const Match& match)
+{
+  if (!match.session)
+    return -1;
+  if (const int authority = match.session->AuthoritySeat(); authority >= 0)
+    return authority;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS && seat < 4; ++seat)
+  {
+    const int lead = match.session->LeadOf(seat);
+    if (lead == seat && match.session->Plugged(lead, match.running))
+      return seat;
+  }
+  return -1;
+}
+
+int PlayerPingMs(const Match& match, int room_round_trip_ms)
+{
+  if (!match.session || room_round_trip_ms <= 0)
+    return -1;
+  const Orca::Net::DirectSummary direct = Orca::Online::Direct();
+  int ping = -1;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS && seat < 4; ++seat)
+  {
+    const int lead = match.session->LeadOf(seat);
+    if (IsLocal(match, seat) || lead < 0 || lead >= Orca::Net::MAX_SEATS ||
+        !match.session->Plugged(lead, match.running))
+      continue;
+    const std::optional<int> theirs = match.session->PeerRoundTrip(lead);
+    const int via_room = theirs ? room_round_trip_ms + *theirs : -1;
+    const int direct_ms = direct.seat_rtt_ms[lead];
+    int seat_ping = -1;
+    if (!SubspaceDelay())
+      seat_ping = direct_ms > 0 ? direct_ms : via_room;
+    else if (direct_ms > 0 && via_room > 0)
+      seat_ping = std::min(direct_ms, via_room);
+    else
+      seat_ping = std::max(direct_ms, via_room);
+    ping = std::max(ping, seat_ping);
+  }
+  return ping;
+}
+
 void ClearQueuedLocal(Match& match)
 {
   for (auto& queue : match.queued_local)
@@ -432,7 +486,11 @@ constexpr std::size_t AUTO_DELAY_SAMPLES = 8;
 constexpr std::size_t AUTO_DELAY_KEEP = 32;
 constexpr int AUTO_DELAY_REDUCTION = 2;
 constexpr int AUTO_WINDOW_RTT_FACTOR = 3;
-constexpr int AUTO_DELAY_EXTRA_FROM_MS = 60;
+constexpr int AUTO_DELAY_MIN_FRAMES = 1;
+constexpr int AUTO_DELAY_START_FRAMES = 2;
+constexpr int AUTO_DELAY_LOW_PING_MS = 100;
+constexpr int AUTO_DELAY_ABOVE_LOW_PING_FRAMES = 2;
+constexpr int AUTO_DELAY_SHARE_WAIT_FRAMES = 600;
 
 bool s_auto_delay = [] {
   const char* env = std::getenv("ORCA_INPUT_DELAY");
@@ -440,7 +498,9 @@ bool s_auto_delay = [] {
 }();
 int s_auto_floor = [] {
   const char* env = std::getenv("ORCA_AUTO_DELAY_MIN");
-  return env && *env ? std::clamp(std::atoi(env), 1, Orca::Net::Config{}.max_delay) : 1;
+  return env && *env ?
+             std::clamp(std::atoi(env), AUTO_DELAY_MIN_FRAMES, Orca::Net::Config{}.max_delay) :
+             AUTO_DELAY_MIN_FRAMES;
 }();
 int s_auto_reduction = [] {
   const char* env = std::getenv("ORCA_AUTO_DELAY_REDUCTION");
@@ -449,16 +509,35 @@ int s_auto_reduction = [] {
 }();
 std::vector<int> s_auto_round_trips;
 bool s_auto_decided = false;
+std::optional<int> s_auto_own_ping;
+int s_auto_own_frame = 0;
+bool s_auto_shared = false;
 int s_auto_ping = 0;
 int s_auto_frames = 0;
 std::optional<int> s_auto_window;
+std::optional<int> s_start_ping_ms;
+const bool s_lobby_ping_expected = [] {
+  const char* env = std::getenv("ORCA_SUBSPACE_COMMANDS");
+  return env && std::string_view(env) == "1";
+}();
+
+int DelayForPing(int ping);
+
+void PollStartPing()
+{
+  if (const std::optional<int> start = Orca::Online::TakeStartPing())
+    s_start_ping_ms = *start + 4 * Orca::TestNetDelayMs().value_or(0);
+}
 
 std::optional<int> ChosenDelay()
 {
   if (const std::optional<int> chosen = Orca::Online::ChosenDelay())
     return chosen;
+  PollStartPing();
+  if (s_auto_delay && !SubspaceDelay() && s_start_ping_ms)
+    return DelayForPing(*s_start_ping_ms);
   if (s_auto_delay)
-    return std::max(2, s_auto_floor);
+    return std::max(AUTO_DELAY_START_FRAMES, s_auto_floor);
   if (const char* env = std::getenv("ORCA_INPUT_DELAY"); env && *env)
   {
     const int frames = std::atoi(env);
@@ -474,62 +553,311 @@ struct PendingDelay
   int frames = 0;
   int at = 0;
   bool automatic = false;
+  std::string raised_because;
 };
 std::optional<PendingDelay> s_pending_delay;
+constexpr int STALL_SOURCE_MIN_SPARED = 3;
+bool s_stall_seen_fight = false;
+bool s_stall_checked = false;
+constexpr int SLOWER_MARGIN_MS = 20;
+constexpr int SLOWER_FRAMES = 600;
+std::vector<int> s_auto_server_samples;
+std::optional<int> s_server_baseline;
+std::optional<int> s_slower_since;
+int s_slower_target = 0;
+int s_slower_told = 0;
 std::optional<int> s_auto_target;
 
-void DecideAutoDelay()
+int DelayForPing(int ping)
 {
-  if (s_auto_round_trips.empty())
-    return;
-  std::vector<int> sorted = s_auto_round_trips;
-  std::sort(sorted.begin(), sorted.end());
-  const int ping = sorted[sorted.size() / 2];
   const int network_frames = (ping * 3 + 50) / 100;
-  const int extra = (ping >= AUTO_DELAY_EXTRA_FROM_MS ? 1 : 0) +
-                    (s_auto_reduction == AUTO_DELAY_REDUCTION ? 1 : 0);
-  const int frames = std::max(
-      std::clamp(std::max(network_frames - s_auto_reduction, 1) + extra, 1,
-                 Orca::Net::Config{}.max_delay),
-      s_auto_floor);
+  const int ping_floor = SubspaceDelay() && ping > AUTO_DELAY_LOW_PING_MS ?
+                             AUTO_DELAY_ABOVE_LOW_PING_FRAMES :
+                             AUTO_DELAY_MIN_FRAMES;
+  return std::max(std::clamp(std::max(network_frames - s_auto_reduction, ping_floor), 1,
+                             Orca::Net::Config{}.max_delay),
+                  s_auto_floor);
+}
+
+void DecideAutoDelay(int ping, bool shared, const char* source = nullptr)
+{
+  const int frames = DelayForPing(ping);
   s_auto_decided = true;
+  s_auto_shared = shared;
   s_auto_ping = ping;
   s_auto_frames = frames;
   s_auto_window = s_rollback_frames;
   NOTICE_LOG_FMT(ROLLBACK,
-                 "Subspace: automatic input delay {} (ping {} ms, room minimum {}, reduction {})",
-                 frames, ping, s_auto_floor, s_auto_reduction);
+                 "Subspace: automatic input delay {} (player ping {} ms, {}, room minimum {}, "
+                 "reduction {})",
+                 frames, ping,
+                 source ? source : shared ? "agreed with the other players" : "this side's only",
+                 s_auto_floor, s_auto_reduction);
   if (Orca::Online::ChosenDelay() == frames && !s_pending_delay)
     return;
   s_auto_target = frames;
 }
 
-void TakeAutoDelay(std::optional<int> round_trip_ms)
+int SharedPlayerPing(const Match& match, int own_ping, bool* all_heard)
+{
+  *all_heard = true;
+  int shared = own_ping;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS && seat < 4; ++seat)
+  {
+    const int lead = match.session->LeadOf(seat);
+    if (IsLocal(match, seat) || lead < 0 || lead >= Orca::Net::MAX_SEATS ||
+        !match.session->Plugged(lead, match.running))
+      continue;
+    if (const std::optional<int> theirs = match.session->PeerPlayerPing(seat))
+      shared = std::max(shared, *theirs);
+    else
+      *all_heard = false;
+  }
+  return shared;
+}
+
+void TakeAutoDelay(Match& match, std::optional<int> server_ping_ms,
+                   std::optional<int> player_ping_ms)
 {
   if (const std::optional<Orca::Online::AutoDelayRequest> floor =
           Orca::Online::TakeAutoDelayRequest())
   {
     s_auto_delay = true;
-    s_auto_floor = floor->floor;
+    s_auto_floor = std::max(floor->floor, AUTO_DELAY_MIN_FRAMES);
     s_auto_reduction = floor->reduction;
     if (s_auto_decided)
-      DecideAutoDelay();
+      DecideAutoDelay(s_auto_ping, s_auto_shared);
   }
-  if (!s_auto_delay)
+  PollStartPing();
+  if (!s_auto_delay || s_auto_decided)
     return;
-  if (round_trip_ms && *round_trip_ms > 0)
+  if (!SubspaceDelay())
   {
-    s_auto_round_trips.push_back(*round_trip_ms);
-    if (s_auto_round_trips.size() > AUTO_DELAY_KEEP)
-      s_auto_round_trips.erase(s_auto_round_trips.begin());
+    const bool fight = Rollback::BoundaryInFight();
+    if (s_start_ping_ms)
+    {
+      DecideAutoDelay(*s_start_ping_ms, true, "measured before the match");
+      return;
+    }
+    if (!s_auto_own_ping)
+    {
+      if (!player_ping_ms || *player_ping_ms <= 0)
+      {
+        if (!fight)
+          return;
+        s_auto_decided = true;
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Subspace: no ping measured before the game started; input delay stays at "
+                       "{}",
+                       match.session->GetStats().delay);
+        return;
+      }
+      s_auto_own_ping = *player_ping_ms;
+      s_auto_own_frame = match.running;
+      match.session->SetPlayerPing(*s_auto_own_ping);
+    }
+    if (s_lobby_ping_expected && !fight &&
+        match.running - s_auto_own_frame < AUTO_DELAY_SHARE_WAIT_FRAMES)
+    {
+      return;
+    }
+    const int host = HostSeat(match);
+    if (host < 0 || IsLocal(match, host))
+    {
+      DecideAutoDelay(*s_auto_own_ping, true, "measured by this side as host");
+      return;
+    }
+    if (const std::optional<int> hosts = match.session->PeerPlayerPing(host))
+    {
+      DecideAutoDelay(*hosts, true, "the host's");
+      return;
+    }
+    if (fight || match.running - s_auto_own_frame >= AUTO_DELAY_SHARE_WAIT_FRAMES)
+      DecideAutoDelay(*s_auto_own_ping, false, "this side's only, the host's never arrived");
+    return;
   }
-  if (!s_auto_decided && s_auto_round_trips.size() >= AUTO_DELAY_SAMPLES)
-    DecideAutoDelay();
+  if (!s_auto_own_ping)
+  {
+    if (player_ping_ms && *player_ping_ms > 0 && server_ping_ms)
+    {
+      s_auto_round_trips.push_back(*player_ping_ms);
+      s_auto_server_samples.push_back(*server_ping_ms);
+      if (s_auto_round_trips.size() > AUTO_DELAY_KEEP)
+      {
+        s_auto_round_trips.erase(s_auto_round_trips.begin());
+        s_auto_server_samples.erase(s_auto_server_samples.begin());
+      }
+    }
+    if (s_auto_round_trips.size() < AUTO_DELAY_SAMPLES)
+      return;
+    std::vector<int> sorted = s_auto_round_trips;
+    std::sort(sorted.begin(), sorted.end());
+    s_auto_own_ping = sorted[sorted.size() / 2];
+    std::vector<int> server_sorted = s_auto_server_samples;
+    std::sort(server_sorted.begin(), server_sorted.end());
+    s_server_baseline = server_sorted[server_sorted.size() / 2];
+    s_auto_own_frame = match.running;
+    match.session->SetPlayerPing(s_auto_own_ping);
+  }
+  bool all_heard = false;
+  const int shared = SharedPlayerPing(match, *s_auto_own_ping, &all_heard);
+  if (all_heard || match.running - s_auto_own_frame >= AUTO_DELAY_SHARE_WAIT_FRAMES)
+    DecideAutoDelay(shared, all_heard);
+}
+
+bool ChosenDelayIsAutomatic()
+{
+  if (Orca::Online::ChosenDelay())
+    return Orca::Online::ChosenDelayIsAutomatic();
+  return s_auto_delay;
+}
+
+void WatchForSlowerConnection(const Match& match, std::optional<int> server_ping_ms,
+                              std::optional<int> player_ping_ms)
+{
+  if (!SubspaceDelay() || !s_auto_decided || !s_server_baseline || !server_ping_ms ||
+      !player_ping_ms || match.session->Resimulating())
+    return;
+  const int current = match.session->GetStats().delay;
+  const int target = DelayForPing(*player_ping_ms);
+  if (*server_ping_ms < *s_server_baseline + SLOWER_MARGIN_MS || target <= current)
+  {
+    s_slower_since.reset();
+    return;
+  }
+  if (!s_slower_since)
+  {
+    s_slower_since = match.running;
+    s_slower_target = target;
+    return;
+  }
+  s_slower_target = std::min(s_slower_target, target);
+  if (match.running - *s_slower_since < SLOWER_FRAMES)
+    return;
+  s_slower_since.reset();
+  if (s_slower_target <= current)
+    return;
+  s_server_baseline = *server_ping_ms;
+
+  const int next = match.running + 1;
+  const bool automatic = s_auto_delay && ChosenDelayIsAutomatic();
+  if (Orca::Online::StallRaise() && automatic)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Subspace: automatic input delay {} -> {}: this side's connection got slower "
+                   "for 10 seconds (server ping {} ms, player ping {} ms)",
+                   current, s_slower_target, *server_ping_ms, *player_ping_ms);
+    s_auto_frames = s_slower_target;
+    s_auto_ping = *player_ping_ms;
+    s_pending_delay = PendingDelay{s_slower_target,
+                                   match.joining ? next : next + DELAY_SWITCH_LEAD, true,
+                                   "your connection got slower"};
+    return;
+  }
+  if (s_slower_target <= s_slower_told)
+    return;
+  s_slower_told = s_slower_target;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Subspace: this side's connection got slower for 10 seconds (server ping {} ms, "
+                 "player ping {} ms), buffer {} would suit it; player told",
+                 *server_ping_ms, *player_ping_ms, s_slower_target);
+  Core::DisplayMessage(
+      fmt::format("Your connection has been slower for 10 seconds ({} ms ping). A buffer of {} "
+                  "would suit it: you can raise your buffer in Overrides.",
+                  *player_ping_ms, s_slower_target),
+      10000);
+}
+
+void CheckStallSource(const Match& match)
+{
+  if (!SubspaceDelay() || s_stall_checked || match.session->Resimulating())
+    return;
+  if (Rollback::BoundaryInFight())
+  {
+    s_stall_seen_fight = true;
+    return;
+  }
+  if (!s_stall_seen_fight)
+    return;
+  s_stall_checked = true;
+
+  const int me = match.session->LocalSeat();
+  int caused = 0;
+  int spared = 0;
+  int theirs = 0;
+  int worst_seat = -1;
+  int remote_players = 0;
+  bool exact = true;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS && seat < 4; ++seat)
+  {
+    const int lead = match.session->LeadOf(seat);
+    if (IsLocal(match, seat) || lead < 0 || lead >= Orca::Net::MAX_SEATS || lead != seat ||
+        !match.session->Plugged(lead, match.running))
+      continue;
+    ++remote_players;
+    int seat_caused = 0;
+    int seat_spared = 0;
+    if (const std::optional<int> by_me = match.session->PeerStallsCausedBy(seat, me))
+    {
+      seat_caused = *by_me;
+      seat_spared = match.session->PeerStallsSparedFor(seat, me).value_or(0);
+    }
+    else
+    {
+      seat_caused = match.session->PeerCountedStalls(seat);
+      seat_spared = match.session->PeerStallsSparedByOneFrame(seat);
+      exact = false;
+    }
+    const int seat_theirs = match.session->StallsCausedBy(seat);
+    if (seat_spared >= STALL_SOURCE_MIN_SPARED && seat_caused > seat_theirs &&
+        seat_spared > spared)
+    {
+      caused = seat_caused;
+      spared = seat_spared;
+      theirs = seat_theirs;
+      worst_seat = seat;
+    }
+  }
+  if (worst_seat < 0)
+    return;
+
+  const int port = Orca::Online::SeatPort(worst_seat);
+  const std::string who = remote_players <= 1 || port < 0 ?
+                              std::string("the other player") :
+                              fmt::format("P{}", port + 1);
+  const Orca::Net::Stats stats = match.session->GetStats();
+  const int next = match.running + 1;
+  const bool automatic = s_auto_delay && s_auto_decided && ChosenDelayIsAutomatic();
+  const int raised = std::min(stats.delay + 1, Orca::Net::Config{}.max_delay);
+  if (Orca::Online::StallRaise() && automatic && raised > stats.delay)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Subspace: automatic input delay {} -> {}: this side's inputs caused {} stalls "
+                   "for seat {} in the first game ({} the other way{}), {} would have been spared "
+                   "by one more frame",
+                   stats.delay, raised, caused, worst_seat, theirs,
+                   exact ? "" : ", their version reports totals only", spared);
+    s_auto_frames = raised;
+    s_pending_delay = PendingDelay{raised, match.joining ? next : next + DELAY_SWITCH_LEAD, true,
+                                   fmt::format("your connection made {}'s game pause", who)};
+    return;
+  }
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Subspace: this side's inputs caused {} stalls for seat {} in the first game ({} "
+                 "the other way{}), {} would have been spared by one more frame of buffer; player "
+                 "told",
+                 caused, worst_seat, theirs, exact ? "" : ", their version reports totals only",
+                 spared);
+  Core::DisplayMessage(
+      fmt::format("Your connection made {}'s game pause {} times. One more buffer frame would "
+                  "have prevented {} of them: you can raise your buffer in Overrides.",
+                  who, caused, spared),
+      10000);
 }
 
 int WindowFor(bool doubles)
 {
-  return doubles && !s_rollback_chosen ? MAX_ROLLBACK : s_rollback_frames;
+  return SubspaceDelay() && doubles && !s_rollback_chosen ? MAX_ROLLBACK : s_rollback_frames;
 }
 
 void TakeLobbyRollback(const Match& match)
@@ -563,6 +891,90 @@ void TakeLobbyRollback(const Match& match)
                  window, s_auto_ping, s_auto_frames, s_rollback_frames);
 }
 
+constexpr u64 SLOW_PC_MIN_FRAMES = 100;
+constexpr u64 SLOW_PC_PERCENT = 25;
+bool s_early_fight_seen = false;
+bool s_early_logged = false;
+
+void LogPcSpeed(const char* when)
+{
+  u64 frames = 0;
+  u64 over_budget = 0;
+  Rollback::SlowFrameShare(&frames, &over_budget);
+  if (frames < SLOW_PC_MIN_FRAMES)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Subspace: PC speed {}: only {} fight frames with a 1- or 2-frame rollback, "
+                   "too few to judge",
+                   when, frames);
+    return;
+  }
+  const bool slow = over_budget * 100 > frames * SLOW_PC_PERCENT;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Subspace: PC speed {}: {} of {} fight frames with a 1- or 2-frame rollback "
+                 "took over 16.7 ms ({:.1f}%), this PC {} (over {}% counts as slow)",
+                 when, over_budget, frames, over_budget * 100.0 / frames,
+                 slow ? "counts as slow" : "keeps up", SLOW_PC_PERCENT);
+}
+
+std::optional<bool> ForcedEarlyRead()
+{
+  if (Orca::UX::TestSwitchesBlocked())
+    return std::nullopt;
+  const char* env = std::getenv("ORCA_TEST_EARLY_READ");
+  if (!env || (*env != '0' && *env != '1'))
+    return std::nullopt;
+  return *env == '1';
+}
+
+void UpdateEarlyRead(Match& match)
+{
+  const std::optional<bool> forced = ForcedEarlyRead();
+  const bool early = forced.value_or(true);
+  match.session->SetEarlyRead(early);
+  if (!s_early_logged)
+  {
+    s_early_logged = true;
+    NOTICE_LOG_FMT(ROLLBACK, "Subspace: this game reads the controller {} ({})",
+                   early ? "early" : "at the frame boundary",
+                   forced ? "forced by ORCA_TEST_EARLY_READ" : "the default");
+  }
+  const bool fight = Rollback::BoundaryInFight();
+  if (fight == s_early_fight_seen)
+    return;
+  s_early_fight_seen = fight;
+  if (fight)
+    LogPcSpeed("in the games so far");
+}
+
+void ResetAutoDelay()
+{
+  LogPcSpeed("at the end of the session");
+  s_early_fight_seen = false;
+  s_early_logged = false;
+  s_start_ping_ms.reset();
+  s_auto_round_trips.clear();
+  s_auto_decided = false;
+  s_auto_own_ping.reset();
+  s_stall_seen_fight = false;
+  s_stall_checked = false;
+  s_auto_server_samples.clear();
+  s_server_baseline.reset();
+  s_slower_since.reset();
+  s_slower_target = 0;
+  s_slower_told = 0;
+  s_auto_own_frame = 0;
+  s_auto_shared = false;
+  s_auto_ping = 0;
+  s_auto_frames = 0;
+  s_auto_window.reset();
+  s_auto_target.reset();
+  if (s_pending_delay && s_pending_delay->automatic)
+    s_pending_delay.reset();
+  if (Orca::Online::ChosenDelayIsAutomatic())
+    Orca::Online::SetChosenDelay(std::nullopt);
+}
+
 void TakeLobbyDelay(const Match& match)
 {
   const int next = match.running + 1;
@@ -587,8 +999,8 @@ void TakeLobbyDelay(const Match& match)
   }
   if (s_auto_target && s_auto_delay)
   {
-    s_pending_delay = PendingDelay{*s_auto_target, match.joining ? next : next + DELAY_SWITCH_LEAD,
-                                   true};
+    const bool now = match.joining || (!SubspaceDelay() && Rollback::BoundaryInFight());
+    s_pending_delay = PendingDelay{*s_auto_target, now ? next : next + DELAY_SWITCH_LEAD, true};
     s_auto_target.reset();
   }
   if (s_pending_delay && next >= s_pending_delay->at)
@@ -598,11 +1010,20 @@ void TakeLobbyDelay(const Match& match)
       WARN_LOG_FMT(ROLLBACK, "Subspace: input delay {} heard {} frames after frame {}",
                    s_pending_delay->frames, next - s_pending_delay->at, s_pending_delay->at);
     }
-    Orca::Online::SetChosenDelay(s_pending_delay->frames);
-    Core::DisplayMessage(s_pending_delay->automatic ?
-                             fmt::format("Buffer calculated to {}", s_pending_delay->frames) :
-                             fmt::format("Buffer changed to {}", s_pending_delay->frames),
-                         4000);
+    Orca::Online::SetChosenDelay(s_pending_delay->frames, s_pending_delay->automatic);
+    if (!s_pending_delay->raised_because.empty())
+    {
+      Core::DisplayMessage(fmt::format("Buffer raised to {}: {}", s_pending_delay->frames,
+                                       s_pending_delay->raised_because),
+                           6000);
+    }
+    else
+    {
+      Core::DisplayMessage(s_pending_delay->automatic ?
+                               fmt::format("Buffer calculated to {}", s_pending_delay->frames) :
+                               fmt::format("Buffer changed to {}", s_pending_delay->frames),
+                           4000);
+    }
     s_pending_delay.reset();
   }
 }
@@ -761,8 +1182,9 @@ void StartKeyframe(Core::System& system, Match& match, int frame,
   const Orca::Net::ReplayFrame* boundary = match.replay.At(frame);
   if (!boundary || static_cast<size_t>(frame) > Orca::Net::MAX_REPLAY_FRAMES)
   {
+    const bool past_the_hour = static_cast<size_t>(frame) > Orca::Net::MAX_REPLAY_FRAMES;
     job->error = "restart the game to accept more players";
-    job->refusal = "replay_limit";
+    job->refusal = past_the_hour ? "hour_limit" : "replay_limit";
     job->done = true;
     match.job = std::move(job);
     return;
@@ -822,6 +1244,7 @@ void StartKeyframe(Core::System& system, Match& match, int frame,
 }
 
 void EndFresh(Match& match, const char* why);
+void SetRoomEndedJoinError(Match& match);
 
 Pad FreshPad(Match& match, const Pad& local, int frame)
 {
@@ -1101,19 +1524,37 @@ u8 RoomFlags()
   return Orca::Status::Cap("queue2") ? Orca::Engine::FLAG_QUEUE2 : u8{0};
 }
 
+bool TournamentRoom()
+{
+  return Orca::Online::TournamentBestOf() != 0 && !Orca::Online::RoomEnded() &&
+         Orca::Online::Seat() >= 0 && Orca::Online::RoomQueue() == "private";
+}
+
+std::pair<Orca::Engine::Mode, u8> RoomRules(bool room_open)
+{
+  if (TournamentRoom())
+  {
+    const u8 best_of_5 =
+        Orca::Online::TournamentBestOf() == 5 ? Orca::Engine::FLAG_BEST_OF_5 : u8{0};
+    return {Orca::Engine::Mode::Ranked, static_cast<u8>(RoomFlags() | best_of_5)};
+  }
+  if (!room_open)
+    return {Orca::Engine::Mode::None, RoomFlags()};
+  return {QueueMode(Orca::Online::RoomQueue()), RoomFlags()};
+}
+
 std::pair<Orca::Engine::Mode, u8> WantedRulesMode(const Match& match)
 {
   using Orca::Engine::Mode;
   namespace MB = Orca::Engine;
   if (match.joining)
     return {Mode::None, 0};
-  const Mode mode =
-      Orca::Online::RoomEnded() ? Mode::None : QueueMode(Orca::Online::RoomQueue());
+  const auto [mode, flags] = RoomRules(!Orca::Online::RoomEnded());
   if (mode != Mode::None &&
       (match.local_seat == 0 ||
        ((match.linger_until || Orca::Online::SetOver()) && mode == Mode::Ranked)))
   {
-    return {mode, RoomFlags()};
+    return {mode, flags};
   }
   if (mode == Mode::None && Orca::UX::QueueApp::Active() && Orca::Status::Cap("queue2") &&
       match.local_seat == 0 && !match.session && !match.linger_until)
@@ -1693,10 +2134,14 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
       job->thread.join();
     if (!job->ok && !job->refusal.empty())
     {
-      const std::string why = job->refusal == "signed_out" || job->refusal == "replay_limit" ?
+      const std::string why = job->refusal == "signed_out" || job->refusal == "replay_limit" ||
+                                      job->refusal == "hour_limit" ?
                                   job->refusal : "refused";
-      ERROR_LOG_FMT(ROLLBACK, "Drop-in: keyframe of frame {} refused ({}): {}; {} waiting told",
-                    job->frame, job->refusal, job->error, match.waiting.size());
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Drop-in: keyframe of frame {} refused ({}): {}; {} waiting told; replay "
+                     "frames {}-{}, fresh {}",
+                     job->frame, job->refusal, job->error, match.waiting.size(),
+                     match.replay.first_frame, match.replay.EndFrame(), match.fresh.has_value());
       for (const auto& [seat, arrival] : match.waiting)
         Orca::Online::DropPeer(seat, why);
       if (!match.waiting.empty())
@@ -1709,7 +2154,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
     }
     else if (!job->ok)
     {
-      ERROR_LOG_FMT(ROLLBACK, "Drop-in: keyframe of frame {} failed: {}", job->frame, job->error);
+      NOTICE_LOG_FMT(ROLLBACK, "Drop-in: keyframe of frame {} failed: {}", job->frame, job->error);
       match.keyframe_wanted = !match.waiting.empty();
     }
     else
@@ -2121,6 +2566,8 @@ enum class JoinPump
 
 void UpdateJoinCard(const Match& match, bool blocked)
 {
+  if (match.replay_play)
+    return;
   if (!match.joining || match.joined || !match.host_here)
   {
     if (!Orca::UX::LoadCover::Active())
@@ -2185,7 +2632,7 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
           return JoinPump::Failed;
         }
         match.join_error_code = "peer_left";
-        match.join_error = "Your friend left before you could join";
+        match.join_error = "The host left during the join";
         return JoinPump::Failed;
       }
       else if (event.kind == Orca::Net::PeerEvent::Kind::Hold && !match.download)
@@ -2231,10 +2678,8 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
     }
     if (Orca::Online::RoomEnded())
     {
-      match.join_error_code.clear();
       NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the room ended before the join: {}", Orca::Online::StatusLine());
-      match.join_error = fmt::format("Couldn't join: Room {}: failed to establish connection",
-                                     Orca::Online::Code());
+      SetRoomEndedJoinError(match);
       return JoinPump::Failed;
     }
     if (match.host_room_wait.Expired(Clock::now()))
@@ -2242,7 +2687,7 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
       NOTICE_LOG_FMT(ROLLBACK, "Drop-in: host back wait ended: room hold expired");
       Orca::Status::Event("room-away host ended hold-expired");
       match.join_error_code = "peer_left";
-      match.join_error = "Your friend did not return to the room";
+      match.join_error = "The host stepped away and didn't come back before the hold ran out";
       return JoinPump::Failed;
     }
     if (std::string status = Orca::Online::StatusLine(); status != *last_status)
@@ -2268,11 +2713,40 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
     if (!match.host_room_wait.until && Clock::now() - match.boot_time > JOIN_LIMIT)
     {
       match.join_error_code = "network";
-      match.join_error = "Your friend's game never sent its state";
+      match.join_error = "The host's game sent nothing within the join time limit";
       return JoinPump::Failed;
     }
   }
   return JoinPump::Waiting;
+}
+
+void SetRoomEndedJoinError(Match& match)
+{
+  if (Orca::Online::RoomErrorCode() == "room_mismatch")
+  {
+    const std::string status = Orca::Online::StatusLine();
+    match.join_error_code = "room_mismatch";
+    if (status.starts_with("Room: ranked doubles") ||
+        status.starts_with("This room is not a Subspace lobby"))
+    {
+      match.join_error = fmt::format("Couldn't join: {}", status);
+    }
+    else
+    {
+      match.join_error = "Couldn't join: you and the host have different Subspace versions. Both "
+                         "players need the same version.";
+    }
+    return;
+  }
+  match.join_error_code.clear();
+  if (const std::string status = Orca::Online::StatusLine();
+      status.starts_with("The host's game has been open for over an hour"))
+  {
+    match.join_error = status;
+    return;
+  }
+  match.join_error = fmt::format("Couldn't join: Room {}: failed to establish connection",
+                                 Orca::Online::Code());
 }
 
 void FailJoin(Core::System& system, Match& match)
@@ -2577,8 +3051,10 @@ void FinishReplay(Match& match)
   match.running = frame - 1;
   match.stats_frame = -1;
   EndQueueForJoin(match);
-  Orca::UX::Game().Header().ExpectHeader(QueueMode(Orca::Online::RoomQueue()), Orca::Online::Code(),
-                                RoomFlags(), Orca::Online::KnownSetGames());
+  const auto [expected_mode, expected_flags] = RoomRules(true);
+  Orca::UX::Game().Header().ExpectHeader(expected_mode, Orca::Online::Code(), expected_flags,
+                                         TournamentRoom() ? -1 :
+                                                            Orca::Online::KnownSetGames());
   NOTICE_LOG_FMT(ROLLBACK, "Drop-in: rebuilt replay frame {} locally in {:.0f} ms", frame,
                  MsSince(match.loaded_time));
   match.replaying.reset();
@@ -2640,20 +3116,18 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
     }
     if (Orca::Online::RoomEnded())
     {
-      match.join_error_code.clear();
       NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the room ended before the join: {}", Orca::Online::StatusLine());
-      match.join_error = fmt::format("Couldn't join: Room {}: failed to establish connection",
-                                     Orca::Online::Code());
+      SetRoomEndedJoinError(match);
     }
     else if (Orca::Online::HostLeftPending())
     {
       match.join_error_code = "peer_left";
-      match.join_error = "Your friend left before you could join";
+      match.join_error = "The host left during the join";
     }
     else
     {
       match.join_error_code = "network";
-      match.join_error = "Couldn't finish rebuilding your friend's game";
+      match.join_error = "The replay stopped partway for a network reason";
     }
     FailJoin(system, match);
     return ReplayStep::Failed;
@@ -2687,7 +3161,7 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
       return ReplayStep::Failed;
     }
     match.join_error_code = "room_mismatch";
-    match.join_error = "Your friend's replay didn't reproduce the same game";
+    match.join_error = "The history is missing a frame";
     FailJoin(system, match);
     return ReplayStep::Failed;
   }
@@ -2720,7 +3194,7 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
       return ReplayStep::Failed;
     }
     match.join_error_code = "room_mismatch";
-    match.join_error = "Your friend's replay didn't reproduce the same game";
+    match.join_error = "The replay finished but the memory checksum doesn't match the target";
     FailJoin(system, match);
     return ReplayStep::Failed;
   }
@@ -3630,6 +4104,19 @@ void Linger(Match& match)
   }
 }
 
+constexpr auto TOURNAMENT_CLOSE_GUEST = std::chrono::seconds(8);
+constexpr auto TOURNAMENT_CLOSE_HOST = std::chrono::seconds(10);
+
+void CloseAfterTournamentSet(Core::System& system, Match& match)
+{
+  if (!match.tournament_close_at || Clock::now() < *match.tournament_close_at)
+    return;
+  match.tournament_close_at.reset();
+  NOTICE_LOG_FMT(ROLLBACK, "Tournament mode: the set is over, closing the game");
+  StopEmulation(system, "The set is over");
+  End("tournament set over");
+}
+
 void ConfirmResults(Match& match)
 {
   if (!match.started || match.finished || !match.port)
@@ -3692,6 +4179,11 @@ void ConfirmResults(Match& match)
       NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: the set ended with game {}: {}", r.number,
                      r.set_done == 1 ? fmt::format("port {} won", r.set_winner + 1) :
                                        std::string("void"));
+      if (TournamentRoom() && !match.tournament_close_at)
+      {
+        match.tournament_close_at =
+            Clock::now() + (match.local_seat == 0 ? TOURNAMENT_CLOSE_HOST : TOURNAMENT_CLOSE_GUEST);
+      }
     }
     NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: a game ended at frame {}: {}", r.frame,
                    report.kind == Orca::Net::GameReport::Kind::Win ?
@@ -4269,10 +4761,18 @@ std::optional<int> Boundary(Core::System& system,
     return std::nullopt;
 
   const auto round_trip_ms = NewRoundTrip(&match.round_trip_sequence);
+  std::optional<int> player_ping_ms;
   if (round_trip_ms)
+  {
     match.session->OnRoundTrip(*round_trip_ms);
-  TakeAutoDelay(round_trip_ms);
-  match.session->SetFixedDelay(ChosenDelay());
+    if (const int ping = PlayerPingMs(match, *round_trip_ms); ping > 0)
+      player_ping_ms = ping;
+  }
+  TakeAutoDelay(match, round_trip_ms, player_ping_ms);
+  WatchForSlowerConnection(match, round_trip_ms, player_ping_ms);
+  UpdateEarlyRead(match);
+  CheckStallSource(match);
+  match.session->SetFixedDelay(ChosenDelay(), ChosenDelayIsAutomatic());
   const auto now = Clock::now();
   const auto held = std::chrono::duration_cast<Clock::duration>(
       std::chrono::duration<double, std::milli>(LastFrameHeldMs()));
@@ -4385,6 +4885,7 @@ static std::optional<int> SessionBoundary(
         });
     perf_scope.reset();
     Orca::Perf::AddWait(waited);
+    Rollback::NoteBoundaryWait(waited);
     match.last_return = Clock::now();
     if (stall_shown)
     {
@@ -4755,13 +5256,60 @@ void SetOverLeave(Match& match)
 
 namespace
 {
+bool SnapFightInputs()
+{
+  static const bool off = Orca::GetEnv("ORCA_FIGHT_SNAP") == "0";
+  return !off && Orca::UX::Game().Results().LatestScene() == Orca::Engine::SceneKind::Fight;
+}
+
+Pad LockedPad(const Pad& pad)
+{
+  GCPadStatus status = Orca::Net::DecodePad(pad);
+  if (!status.isConnected)
+    return pad;
+  status.button = 0;
+  status.stickX = GCPadStatus::MAIN_STICK_CENTER_X;
+  status.stickY = GCPadStatus::MAIN_STICK_CENTER_Y;
+  status.substickX = GCPadStatus::C_STICK_CENTER_X;
+  status.substickY = GCPadStatus::C_STICK_CENTER_Y;
+  status.triggerLeft = 0;
+  status.triggerRight = 0;
+  status.analogA = 0;
+  status.analogB = 0;
+  return Orca::Net::EncodePad(status);
+}
+
 Pad SeenLocalPad(const Match& match, const std::function<Pad(int)>& sample, int seat)
 {
-  const Pad pad = sample(seat);
+  Pad pad = SnapFightInputs() ? Orca::Net::SnapFightPad(sample(seat)) : sample(seat);
+  if (Orca::Online::LocalRoom() && !Orca::UX::LoadCover::PlaySceneSeen())
+    pad = LockedPad(pad);
   if (seat == LeadSeat(match))
     s_local_pad = pad;
   return pad;
 }
+}
+
+bool EarlyReadWanted()
+{
+  const Match& match = TheMatch();
+  return match.session && match.port && !match.replaying && match.session->EarlyRead();
+}
+
+void OnEarlyRead(const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
+                 double ms_after_boundary)
+{
+  Match& match = TheMatch();
+  if (!match.session || !match.port || match.replaying || match.port->Resimulating() ||
+      match.port->CatchingUp() || !match.session->EarlySampleDue())
+    return;
+  Orca::Net::Pads pads{};
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+  {
+    if (match.session->IsLocal(seat))
+      pads[seat] = SeenLocalPad(match, local_pad, seat);
+  }
+  match.session->SampleEarly(pads, ms_after_boundary);
 }
 
 void OnScreenRefresh(const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
@@ -4801,6 +5349,7 @@ std::optional<int> OnBoundary(Core::System& system,
   ConfirmResults(TheMatch());
   NoteRankedFight(TheMatch());
   SetOverLeave(TheMatch());
+  CloseAfterTournamentSet(system, TheMatch());
   Orca::UX::Game().SetLocalPort(Orca::Online::SeatPort(TheMatch().local_seat));
   s_solo_idle = SoloIdle(TheMatch());
   return rewound_to;
@@ -4820,19 +5369,25 @@ void LogStats(const char* when)
       "(+{} -{} reverted {}), {} counted stalls a frame more would have spared, {} checksums "
       "matched, confirmed frame {}, round trip {} ms (median {} ms here, {} ms there), link {}, "
       "{} snapshots (every {}, {:.2f} ms each), {} found late, input read late {} times and at "
-      "the boundary {} times ({:.2f} ms after the boundary on average){}{}",
+      "the boundary {} times ({:.2f} ms after the boundary on average), read early {} times "
+      "({:.2f} ms after the boundary on average), desync checksums {:.2f} ms each ({:.2f} max){}{}",
       when, match.session->CurrentFrame(), stats.rollbacks, stats.resimulated_frames,
       stats.deepest_rollback, stats.stalls, stats.counted_stalls, stats.waits, stats.hitches,
       stats.load_hitches, stats.peer_hitches, stats.frame_advantage,
       match.session->SpeedScale(), stats.delay,
-      stats.delay_fixed ? " (chosen)" : "", stats.delay_raises, stats.delay_lowers,
+      stats.delay_fixed ? (stats.delay_automatic ? " (automatic)" : " (chosen)") : "",
+      stats.delay_raises, stats.delay_lowers,
       stats.delay_reverts, stats.spared_stalls, stats.checksums_matched, stats.confirmed_frame,
       Orca::Online::RoundTripMs(), stats.rtt_median, stats.peer_rtt_median,
       Orca::Online::Direct().line, stats.saves, stats.snapshot_every,
       match.port ? match.port->SaveMs() : 0.0, stats.late_seats, stats.late_samples,
       stats.boundary_samples,
       stats.late_samples > 0 ? stats.late_sample_ms / stats.late_samples : 0.0,
-      match.session->Error().empty() ? "" : "; ", match.session->Error());
+      stats.early_samples,
+      stats.early_samples > 0 ? stats.early_sample_ms / stats.early_samples : 0.0,
+      stats.checksums_made > 0 ? stats.checksum_ms / stats.checksums_made : 0.0,
+      stats.checksum_max_ms, match.session->Error().empty() ? "" : "; ", match.session->Error());
+  NOTICE_LOG_FMT(ROLLBACK, "Online match {}: {}", when, Rollback::DescribeFrameWork());
 }
 
 void ReportJoinFailure(std::string_view code, std::string_view sentence)
@@ -4883,6 +5438,8 @@ void End(const char* reason)
   Orca::UX::SetLocalPadCount(1);
   s_solo_idle = false;
   LogStats(fmt::format("ended ({})", reason).c_str());
+  ResetAutoDelay();
+  Rollback::ResetFrameWork();
   if (match.store)
     match.store->Cancel();
   match.session.reset();

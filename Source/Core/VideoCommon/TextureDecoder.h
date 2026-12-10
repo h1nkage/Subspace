@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <span>
 #include <tuple>
 
@@ -17,6 +18,36 @@ enum
   TMEM_LINE_SIZE = 32,
 };
 alignas(16) extern std::array<u8, TMEM_SIZE> s_tex_mem;
+
+struct RollbackTmemPage
+{
+  static constexpr u32 SHIFT = 12;
+  static constexpr u32 SIZE = 1u << SHIFT;
+  std::array<u8, SIZE> data;
+};
+
+struct RollbackTmemSnapshot
+{
+  static constexpr u32 PAGE_COUNT = TMEM_SIZE / RollbackTmemPage::SIZE;
+  std::array<u64, PAGE_COUNT> page_version{};
+  std::array<std::shared_ptr<const RollbackTmemPage>, PAGE_COUNT> pages;
+};
+
+void TexDecoder_MarkTmemDirty(u32 offset, u32 size);
+void TexDecoder_MarkAllTmemDirty();
+void TexDecoder_ResetTmemDirty();
+void TexDecoder_SaveRollbackTmem(RollbackTmemSnapshot* snapshot);
+void TexDecoder_LoadRollbackTmem(const RollbackTmemSnapshot& snapshot);
+
+struct RollbackTmemCounts
+{
+  u64 palette_loads = 0;
+  u64 preloads = 0;
+  u64 pages_copied_on_save = 0;
+  u64 pages_put_back_on_load = 0;
+};
+void TexDecoder_NoteTmemLoad(bool palette);
+RollbackTmemCounts TexDecoder_TakeTmemCounts();
 
 enum class TextureFormat
 {

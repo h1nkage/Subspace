@@ -4,6 +4,7 @@
 #include "Core/Orca/Local/RoomServer.h"
 
 #include <algorithm>
+#include <utility>
 
 #include <picojson.h>
 
@@ -89,6 +90,10 @@ int RoomServer::Start(const std::vector<Player>& players, int host_port)
     m_away.clear();
     m_keyframes.clear();
     m_keyframe_bytes = 0;
+    m_watchers.clear();
+    m_watch_opened.clear();
+    ClearStreamLocked();
+    m_stream_announced = false;
     const size_t count = std::min<size_t>(players.size(), MAX_ROOM_SEATS);
     // Two engines play an ordinary friends room; three or four the four-seat room (the
     // "doubles" room, which runs every player's inputs separately). Both are tested modes.
@@ -107,10 +112,16 @@ int RoomServer::Start(const std::vector<Player>& players, int host_port)
 
   // Drop-in: newcomers take the seat their port gives them.
   int added = 0;
+  bool two_seat_refused = false;
   for (const Player& player : players)
   {
     if (m_launched.contains(player.pid))
       continue;
+    if (!m_doubles && m_launched.size() >= 2)
+    {
+      two_seat_refused = true;
+      continue;
+    }
     std::set<int> used;
     for (const auto& [pid, seat] : m_launched)
       used.insert(seat.seat);
@@ -126,6 +137,11 @@ int RoomServer::Start(const std::vector<Player>& players, int host_port)
       LaunchLocked(player.pid, true);
     else
       m_pending.push_back(player.pid);
+  }
+  if (added == 0 && two_seat_refused)
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Orca local room {}: two-seat room, another player refused", m_code);
+    return TWO_SEAT_ROOM;
   }
   return added;
 }
@@ -151,6 +167,98 @@ std::vector<u8> RoomServer::LaunchedPids() const
   return pids;
 }
 
+std::optional<LaunchInfo> RoomServer::WatchInfo(u8 pid) const
+{
+  std::lock_guard lock(m_mutex);
+  if (!m_running || m_launched.contains(pid))
+    return std::nullopt;
+  LaunchInfo info;
+  info.room = m_code;
+  info.ticket = WATCH_TICKET;
+  info.host_port = static_cast<u8>(m_host_port);
+  return info;
+}
+
+bool RoomServer::StreamStarted() const
+{
+  std::lock_guard lock(m_mutex);
+  return m_running && m_stream_announced;
+}
+
+void RoomServer::ClearStreamLocked()
+{
+  m_stream.clear();
+  m_stream_bytes = 0;
+  m_stream_over = false;
+}
+
+void RoomServer::OpenWatcherLocked(u8 pid, u32 conn)
+{
+  if (m_stream_over)
+  {
+    m_sink.OpenResult(pid, conn, 409, Error("This match is too long to start watching"));
+    return;
+  }
+  constexpr auto WATCH_OPEN_GAP = std::chrono::seconds(3);
+  const auto now = std::chrono::steady_clock::now();
+  if (const auto opened = m_watch_opened.find(pid);
+      opened != m_watch_opened.end() && now - opened->second < WATCH_OPEN_GAP)
+  {
+    m_sink.OpenResult(pid, conn, 429, Error("Watching was opened a moment ago"));
+    return;
+  }
+  m_watch_opened[pid] = now;
+  if (const auto old = m_watchers.find(pid); old != m_watchers.end() && old->second != conn)
+    m_sink.Closed(pid, old->second);
+  m_watchers[pid] = conn;
+  m_sink.OpenResult(pid, conn, 101, "");
+  for (const std::string& text : m_stream)
+    m_sink.Text(pid, conn, text);
+  NOTICE_LOG_FMT(NETPLAY, "Orca local room {}: player {} is watching ({} stream messages sent)",
+                 m_code, pid, m_stream.size());
+}
+
+void RoomServer::StreamFromHostLocked(const std::string& text, const std::string& encoded)
+{
+  if (encoded.starts_with("U1NSU"))
+  {
+    ClearStreamLocked();
+    for (const auto& [pid, conn] : m_watchers)
+      m_sink.Text(pid, conn, R"({"t":"reset"})");
+  }
+  if (m_stream_over)
+    return;
+  if (m_stream_bytes + text.size() > MAX_WATCH_STREAM_BYTES)
+  {
+    WARN_LOG_FMT(NETPLAY, "Orca local room {}: the watch stream is over {} MiB; watching ends",
+                 m_code, MAX_WATCH_STREAM_BYTES >> 20);
+    m_stream.clear();
+    m_stream_bytes = 0;
+    m_stream_over = true;
+    for (const auto& [pid, conn] : m_watchers)
+    {
+      m_sink.Text(pid, conn, R"({"t":"end"})");
+      m_sink.Closed(pid, conn);
+    }
+    m_watchers.clear();
+    return;
+  }
+  m_stream_bytes += text.size();
+  m_stream.push_back(text);
+  for (const auto& [pid, conn] : m_watchers)
+    m_sink.Text(pid, conn, text);
+  if (!std::exchange(m_stream_announced, true))
+  {
+    LaunchInfo watch;
+    watch.room = m_code;
+    watch.ticket = WATCH_TICKET;
+    watch.host_port = static_cast<u8>(m_host_port);
+    for (const auto& [launched, seat] : m_launched)
+      watch.room_pids.push_back(launched);
+    m_sink.StreamStarted(watch);
+  }
+}
+
 void RoomServer::Stop()
 {
   std::lock_guard lock(m_mutex);
@@ -163,6 +271,15 @@ void RoomServer::StopLocked()
     return;
   for (const auto& [pid, conn] : m_sockets)
     m_sink.Closed(pid, conn);
+  for (const auto& [pid, conn] : m_watchers)
+  {
+    m_sink.Text(pid, conn, R"({"t":"end"})");
+    m_sink.Closed(pid, conn);
+  }
+  m_watchers.clear();
+  m_watch_opened.clear();
+  ClearStreamLocked();
+  m_stream_announced = false;
   NOTICE_LOG_FMT(NETPLAY, "Orca local room {} closed", m_code);
   m_running = false;
   m_launched.clear();
@@ -257,6 +374,11 @@ void RoomServer::Open(u8 pid, u32 conn, const std::string& room, const std::stri
     m_sink.OpenResult(pid, conn, 403, Json({{"code", picojson::value("host_gone")}}));
     return;
   }
+  if (!m_launched.contains(pid) && ticket == WATCH_TICKET)
+  {
+    OpenWatcherLocked(pid, conn);
+    return;
+  }
   if (!m_launched.contains(pid) || ticket != IdLocked(pid))
   {
     // Not seated in this game: the engine says the room is full.
@@ -267,6 +389,11 @@ void RoomServer::Open(u8 pid, u32 conn, const std::string& room, const std::stri
   const bool returning = m_joined.contains(pid);
   if (const auto old = m_sockets.find(pid); old != m_sockets.end() && old->second != conn)
     m_sink.Closed(pid, old->second);
+  if (const auto watching = m_watchers.find(pid); watching != m_watchers.end())
+  {
+    m_sink.Closed(pid, watching->second);
+    m_watchers.erase(watching);
+  }
   m_members.insert(pid);
   m_away.erase(pid);
   m_joined.insert(pid);
@@ -293,6 +420,16 @@ void RoomServer::Open(u8 pid, u32 conn, const std::string& room, const std::stri
 void RoomServer::Text(u8 pid, u32 conn, const std::string& text)
 {
   std::lock_guard lock(m_mutex);
+  if (const auto watching = m_watchers.find(pid);
+      watching != m_watchers.end() && watching->second == conn)
+  {
+    if (text == R"({"t":"leave"})")
+    {
+      m_watchers.erase(watching);
+      m_sink.Closed(pid, conn);
+    }
+    return;
+  }
   const auto socket = m_sockets.find(pid);
   if (!m_running || socket == m_sockets.end() || socket->second != conn)
     return;
@@ -337,6 +474,14 @@ void RoomServer::Text(u8 pid, u32 conn, const std::string& text)
     {
       SendOthersLocked(pid, out);
     }
+  }
+  else if (t == "rs")
+  {
+    const picojson::value* encoded = field("b");
+    if (!encoded || !encoded->is<std::string>() || !m_launched.contains(pid) ||
+        m_launched.at(pid).seat != 0)
+      return;
+    StreamFromHostLocked(text, encoded->get<std::string>());
   }
   else if (t == "local-add" || t == "local-remove")
   {
@@ -386,6 +531,12 @@ void RoomServer::ForgetLocked(u8 pid)
 void RoomServer::Close(u8 pid, u32 conn)
 {
   std::lock_guard lock(m_mutex);
+  if (const auto watching = m_watchers.find(pid);
+      watching != m_watchers.end() && watching->second == conn)
+  {
+    m_watchers.erase(watching);
+    return;
+  }
   const auto socket = m_sockets.find(pid);
   if (socket == m_sockets.end() || socket->second != conn)
     return;
@@ -401,6 +552,7 @@ void RoomServer::Close(u8 pid, u32 conn)
 void RoomServer::PlayerLeftLobby(u8 pid)
 {
   std::lock_guard lock(m_mutex);
+  m_watchers.erase(pid);
   if (!m_running || !m_launched.contains(pid))
     return;
   if (m_launched.at(pid).seat == 0)

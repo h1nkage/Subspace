@@ -50,8 +50,9 @@ void SendReplayStream(const std::vector<u8>& bytes);
 void SendReplayPacked(const std::vector<std::vector<u8>>& pieces, int frames, u64 generation);
 u64 RoomGeneration();
 void ReportStall();
-void SetChosenDelay(std::optional<int> frames);
+void SetChosenDelay(std::optional<int> frames, bool automatic = false);
 std::optional<int> ChosenDelay();
+bool ChosenDelayIsAutomatic();
 struct DelayRequest
 {
   int frames = 0;
@@ -67,12 +68,15 @@ struct AutoDelayRequest
   int reduction = 2;
 };
 std::optional<AutoDelayRequest> TakeAutoDelayRequest();
+std::optional<int> TakeStartPing();
+int TournamentBestOf();
 bool ShowPing();
 int HudNames();
 bool ShowCornerSprite();
 bool ShowCornerFps();
 bool ShowFrameMs();
 bool ShowCornerPing();
+bool StallRaise();
 void SetDirectWanted(bool on);
 bool DirectWanted();
 enum class RecordChoice

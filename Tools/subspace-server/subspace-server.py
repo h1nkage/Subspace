@@ -28,6 +28,7 @@ ROOM_IDLE_SECONDS = 600
 NAME_PATTERN = re.compile(r"[^\x00-\x1f\x7f]{1,24}")
 VERSION_PATTERN = re.compile(r"[A-Za-z0-9._+-]{1,64}")
 KEY_PATTERN = re.compile(r"[0-9a-f]{64}")
+ICE_SERVERS = [{"urls": "stun:stun.l.google.com:19302"}]
 RELEASE_PATTERN = re.compile(r"Subspace-\d+\.\d+\.\d+(-\d+)?")
 RANKED_START = 1000.0
 RANKED_WINDOW = 100
@@ -1211,7 +1212,7 @@ class Handler(BaseHTTPRequestHandler):
         proxied = self.client_address[0] in ("127.0.0.1", "::1")
         scheme = "https" if proxied and self.headers.get("X-Forwarded-Proto") == "https" else "http"
         self.reply({"url": scheme + "://" + self.headers.get("Host", ""), "ticket": token,
-                    "direct": True, "ice": []})
+                    "direct": True, "ice": ICE_SERVERS})
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path)

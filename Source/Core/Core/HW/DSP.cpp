@@ -40,6 +40,7 @@
 #include "Core/Orca/Music.h"
 #include "Core/Orca/Voices.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/WriteMarks.h"
 #include "Core/System.h"
 
 namespace DSP
@@ -549,6 +550,7 @@ void DSPManager::Do_ARAM_DMA()
         {
           *(u64*)&m_aram.ptr[m_aram_dma.ARAddr & m_aram.mask] =
               Common::swap64(memory.Read_U64(m_aram_dma.MMAddr));
+          MarkARAMWritten(m_aram_dma.ARAddr, 8);
         }
         else if ((m_aram_info.Hex & 0xf) == 4)
         {
@@ -556,14 +558,17 @@ void DSPManager::Do_ARAM_DMA()
           {
             *(u64*)&m_aram.ptr[(m_aram_dma.ARAddr + 0x400000) & m_aram.mask] =
                 Common::swap64(memory.Read_U64(m_aram_dma.MMAddr));
+            MarkARAMWritten(m_aram_dma.ARAddr + 0x400000, 8);
           }
           *(u64*)&m_aram.ptr[m_aram_dma.ARAddr & m_aram.mask] =
               Common::swap64(memory.Read_U64(m_aram_dma.MMAddr));
+          MarkARAMWritten(m_aram_dma.ARAddr, 8);
         }
         else
         {
           *(u64*)&m_aram.ptr[m_aram_dma.ARAddr & m_aram.mask] =
               Common::swap64(memory.Read_U64(m_aram_dma.MMAddr));
+          MarkARAMWritten(m_aram_dma.ARAddr, 8);
         }
 
         m_aram_dma.MMAddr += 8;
@@ -619,6 +624,13 @@ void DSPManager::WriteARAM(u8 value, u32 address)
 {
   // TODO: verify this on Wii
   m_aram.ptr[address & m_aram.mask] = value;
+  MarkARAMWritten(address, 1);
+}
+
+void DSPManager::MarkARAMWritten(u32 address, u32 size) const
+{
+  if (m_aram.wii_mode)
+    Rollback::WriteMarks::MarkRange(0x10000000u + (address & m_aram.mask), size);
 }
 
 u8* DSPManager::GetARAMPtr() const

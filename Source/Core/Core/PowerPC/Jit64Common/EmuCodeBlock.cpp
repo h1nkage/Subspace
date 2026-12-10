@@ -4,6 +4,7 @@
 #include "Core/PowerPC/Jit64Common/EmuCodeBlock.h"
 
 #include <functional>
+#include <utility>
 
 #include "Common/Assert.h"
 #include "Common/CPUDetect.h"
@@ -18,6 +19,8 @@
 #include "Core/PowerPC/Jit64Common/Jit64PowerPCState.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Cow.h"
+#include "Core/Rollback/WriteMarks.h"
 #include "Core/System.h"
 
 using namespace Gen;
@@ -137,9 +140,160 @@ FixupBranch EmuCodeBlock::CheckIfSafeAddress(const OpArg& reg_value, X64Reg reg_
   return J_CC(CC_Z, m_far_code.Enabled() ? Jump::Near : Jump::Short);
 }
 
-void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int accessSize, s32 offset,
-                                       bool swap, MovInfo* info)
+void EmuCodeBlock::EmitWriteMark(X64Reg reg_addr, s32 offset, int access_size,
+                                 BitSet32 registers_in_use, const OpArg& reg_value)
 {
+  if (std::exchange(m_write_mark_covered, false))
+    return;
+  if (!Rollback::Cow::ShouldEmitWriteMarks())
+    return;
+
+  const X64Reg value_reg = reg_value.IsSimpleReg() ? reg_value.GetSimpleReg() : INVALID_REG;
+  BitSet32 busy = registers_in_use;
+  busy[reg_addr] = true;
+  if (value_reg != INVALID_REG)
+    busy[value_reg] = true;
+
+  X64Reg scratch = INVALID_REG;
+  for (const X64Reg candidate : {RSCRATCH2, RSCRATCH, RSCRATCH_EXTRA})
+  {
+    if (!busy[candidate])
+    {
+      scratch = candidate;
+      break;
+    }
+  }
+  bool pushed = false;
+  if (scratch == INVALID_REG)
+  {
+    for (const X64Reg candidate : {RSCRATCH2, RSCRATCH, RSCRATCH_EXTRA})
+    {
+      if (candidate != reg_addr && candidate != value_reg)
+      {
+        scratch = candidate;
+        break;
+      }
+    }
+    PUSH(scratch);
+    pushed = true;
+  }
+
+  const int size = access_size >> 3;
+  const OpArg mark = MComplex(RPPCSTATE, scratch, SCALE_1, PPCSTATE_OFF(write_marks));
+  if (offset != 0)
+    LEA(32, scratch, MDisp(reg_addr, offset));
+  else
+    MOV(32, R(scratch), R(reg_addr));
+  if (size > 1)
+  {
+    const bool use_far_code = m_far_code.Enabled() && !m_far_code.IsInSpace(GetCodePtr());
+    TEST(32, R(scratch), Imm32(static_cast<u32>(size - 1)));
+    FixupBranch unaligned = J_CC(CC_NZ, use_far_code ? Jump::Near : Jump::Short);
+    AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
+    SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+    MOV(8, mark, Imm8(1));
+    if (use_far_code)
+    {
+      SwitchToFarCode();
+      SetJumpTarget(unaligned);
+      AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
+      SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+      MOV(16, mark, Imm16(0x0101));
+      FixupBranch back = J(Jump::Near);
+      SwitchToNearCode();
+      SetJumpTarget(back);
+    }
+    else
+    {
+      FixupBranch done = J(Jump::Short);
+      SetJumpTarget(unaligned);
+      AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
+      SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+      MOV(16, mark, Imm16(0x0101));
+      SetJumpTarget(done);
+    }
+  }
+  else
+  {
+    AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
+    SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+    MOV(8, mark, Imm8(1));
+  }
+
+  if (pushed)
+    POP(scratch);
+}
+
+void EmuCodeBlock::EmitWriteMark(u32 address, int access_size)
+{
+  if (!Rollback::Cow::ShouldEmitWriteMarks())
+    return;
+
+  const u32 first =
+      (address & Rollback::WriteMarks::ADDRESS_MASK) >> Rollback::WriteMarks::PAGE_SHIFT;
+  const u32 last = ((address + (access_size >> 3) - 1) & Rollback::WriteMarks::ADDRESS_MASK) >>
+                   Rollback::WriteMarks::PAGE_SHIFT;
+  MOV(8, MDisp(RPPCSTATE, PPCSTATE_OFF(write_marks) + static_cast<s32>(first)), Imm8(1));
+  if (last != first)
+    MOV(8, MDisp(RPPCSTATE, PPCSTATE_OFF(write_marks) + static_cast<s32>(last)), Imm8(1));
+}
+
+void EmuCodeBlock::EmitWriteMarkSpan(X64Reg reg_addr, s32 span_low, s32 span_high,
+                                     BitSet32 registers_in_use, const OpArg& reg_value)
+{
+  const X64Reg value_reg = reg_value.IsSimpleReg() ? reg_value.GetSimpleReg() : INVALID_REG;
+  BitSet32 busy = registers_in_use;
+  busy[reg_addr] = true;
+  if (value_reg != INVALID_REG)
+    busy[value_reg] = true;
+
+  X64Reg scratch = INVALID_REG;
+  for (const X64Reg candidate : {RSCRATCH2, RSCRATCH, RSCRATCH_EXTRA})
+  {
+    if (!busy[candidate])
+    {
+      scratch = candidate;
+      break;
+    }
+  }
+  bool pushed = false;
+  if (scratch == INVALID_REG)
+  {
+    for (const X64Reg candidate : {RSCRATCH2, RSCRATCH, RSCRATCH_EXTRA})
+    {
+      if (candidate != reg_addr && candidate != value_reg)
+      {
+        scratch = candidate;
+        break;
+      }
+    }
+    PUSH(scratch);
+    pushed = true;
+  }
+
+  const OpArg mark = MComplex(RPPCSTATE, scratch, SCALE_1, PPCSTATE_OFF(write_marks));
+  for (const s32 point : {span_low, span_high})
+  {
+    if (point != 0)
+      LEA(32, scratch, MDisp(reg_addr, point));
+    else
+      MOV(32, R(scratch), R(reg_addr));
+    AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
+    SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+    MOV(8, mark, Imm8(1));
+    if (span_high == span_low)
+      break;
+  }
+
+  if (pushed)
+    POP(scratch);
+}
+
+void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int accessSize, s32 offset,
+                                       bool swap, MovInfo* info, BitSet32 registers_in_use)
+{
+  EmitWriteMark(reg_addr, offset, accessSize, registers_in_use, reg_value);
+
   if (info)
   {
     info->address = GetWritableCodePtr();
@@ -164,9 +318,10 @@ void EmuCodeBlock::UnsafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int acc
 }
 
 void EmuCodeBlock::UnsafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize,
-                                       s32 offset, bool swap, Gen::MovInfo* info)
+                                       s32 offset, bool swap, Gen::MovInfo* info,
+                                       BitSet32 registers_in_use)
 {
-  UnsafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, swap, info);
+  UnsafeWriteRegToReg(R(reg_value), reg_addr, accessSize, offset, swap, info, registers_in_use);
 }
 
 bool EmuCodeBlock::UnsafeLoadToReg(X64Reg reg_value, OpArg opAddress, int accessSize, s32 offset,
@@ -502,13 +657,31 @@ void EmuCodeBlock::SafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int acces
   // set the correct immediate format
   reg_value = FixImmediate(accessSize, reg_value);
 
+  const WriteMarkPlan mark_plan = m_pending_write_mark_plan;
+  const int mark_gpr = m_pending_write_mark_gpr;
+  ClearPendingWriteMarkPlan();
+
   auto& js = m_jit.js;
   if (m_jit.jo.fastmem && !(flags & (SAFE_LOADSTORE_NO_FASTMEM | SAFE_LOADSTORE_NO_UPDATE_PC)) &&
       !force_slow_access)
   {
+    if (mark_gpr >= 0 && mark_gpr < 32 && Rollback::Cow::ShouldEmitWriteMarks())
+    {
+      if (mark_plan.action == WriteMarkAction::Span)
+      {
+        EmitWriteMarkSpan(reg_addr, mark_plan.span_low, mark_plan.span_high, registersInUse,
+                          reg_value);
+        m_write_mark_span_emitted[mark_gpr] = true;
+        m_write_mark_covered = true;
+      }
+      else if (mark_plan.action == WriteMarkAction::Skip && m_write_mark_span_emitted[mark_gpr])
+      {
+        m_write_mark_covered = true;
+      }
+    }
     u8* backpatchStart = GetWritableCodePtr();
     MovInfo mov;
-    UnsafeWriteRegToReg(reg_value, reg_addr, accessSize, offset, swap, &mov);
+    UnsafeWriteRegToReg(reg_value, reg_addr, accessSize, offset, swap, &mov, registersInUse);
     TrampolineInfo& info = m_back_patch_info[mov.address];
     info.pc = js.compilerPC;
     info.nonAtomicSwapStoreSrc = mov.nonAtomicSwapStore ? mov.nonAtomicSwapStoreSrc : INVALID_REG;
@@ -554,7 +727,7 @@ void EmuCodeBlock::SafeWriteRegToReg(OpArg reg_value, X64Reg reg_addr, int acces
   if (fast_check_address)
   {
     FixupBranch slow = CheckIfSafeAddress(reg_value, reg_addr, registersInUse);
-    UnsafeWriteRegToReg(reg_value, reg_addr, accessSize, 0, swap);
+    UnsafeWriteRegToReg(reg_value, reg_addr, accessSize, 0, swap, nullptr, registersInUse);
     if (m_far_code.Enabled())
       SwitchToFarCode();
     else
@@ -691,6 +864,7 @@ void EmuCodeBlock::WriteToConstRamAddress(int accessSize, OpArg arg, u32 address
   if (arg.IsImm())
   {
     arg = SwapImmediate(accessSize, arg);
+    EmitWriteMark(address, accessSize);
     MOV(32, R(RSCRATCH), Imm32(address));
     MOV(accessSize, MRegSum(RMEM, RSCRATCH), arg);
     return;
@@ -706,6 +880,7 @@ void EmuCodeBlock::WriteToConstRamAddress(int accessSize, OpArg arg, u32 address
     reg = arg.GetSimpleReg();
   }
 
+  EmitWriteMark(address, accessSize);
   MOV(32, R(RSCRATCH2), Imm32(address));
   if (swap)
     SwapAndStore(accessSize, MRegSum(RMEM, RSCRATCH2), reg);

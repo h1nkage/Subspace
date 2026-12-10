@@ -153,6 +153,8 @@ private:
   void WatchThread(std::string source);
   void Finish(const PlayerHost& host, bool ok, const std::string& why);
   void PrintTime(int frame, bool force = false);
+  void WatchCard(bool catching, int frame);
+  void ClearWatchCard();
 
   std::string m_path;
   bool m_product = false;
@@ -163,7 +165,7 @@ private:
   std::chrono::steady_clock::time_point m_time_printed{};
   bool m_follow = false;
   bool m_realtime = false;
-  int m_delay = 12;
+  int m_delay = 60;
   std::optional<std::pair<int, int>> m_seek;
   std::string m_repack;
   std::unique_ptr<File::IOFile> m_file;
@@ -173,6 +175,8 @@ private:
   bool m_source_ended = false;
   std::unique_ptr<Orca::Net::ReplayStreamReader> m_reader;
   bool m_loaded = false;
+  int m_card_percent = 0;
+  bool m_card_up = false;
   bool m_over = false;
   bool m_catching = true;
   int m_played = 0;

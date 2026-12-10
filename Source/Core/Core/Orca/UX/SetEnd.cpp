@@ -231,7 +231,8 @@ void Model::OpenPanel(bool ranked, Outcome out, int mine, int theirs, bool forfe
     m_rating.Start(rating_before, now);
 }
 
-void Model::BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_before, double now)
+void Model::BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_before, double now,
+                         bool rated)
 {
   std::lock_guard lk(m_lock);
   if (m_block_key_set && m_block_key == key)
@@ -245,6 +246,14 @@ void Model::BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_bef
   if (m_panel && m_panel_ranked)
     return;
   OpenPanel(true, won ? Outcome::Won : Outcome::Lost, mine, theirs, false, rating_before, now);
+  if (!rated)
+  {
+    m_rating = RatingCount{};
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: {} {}–{} against {} (the match block), tournament mode, "
+                   "not rated",
+                   won ? "VICTORY" : "DEFEAT", mine, theirs, Name());
+    return;
+  }
   NOTICE_LOG_FMT(ROLLBACK, "Set end: {} {}–{} against {} (the match block), rating {} going in",
                  won ? "VICTORY" : "DEFEAT", mine, theirs, Name(), rating_before);
 }

@@ -592,8 +592,7 @@ Kit::Box PortraitRect(int port, ImVec2 pic, ImVec2 pic_size)
           ImVec2(cx + half, pic.y + pic_size.y * 0.864f)};
 }
 
-constexpr float DOTS_Y = 1.9f;
-constexpr float TOP_FIRST = 1.6f, TOP_UNDER_DOTS = 3.9f;
+constexpr float TOP_FIRST = 1.6f;
 
 struct GameTimerPlace
 {
@@ -904,8 +903,6 @@ Scene Gather(double now)
     if (s.picker >= 0)
       s.picker_ribbon = game.picker_ribbon;
   }
-  if ((QueueApp::OnQueueCss() && !QueueApp::OnSoloCss()) || game.cursors.on)
-    s.dots = game.dots;
   {
     std::lock_guard lk(s_join_lock);
     s.join_title = s_join_title;
@@ -1327,11 +1324,6 @@ void DrawScene()
     Kit::SearchRing(dl, ImVec2((seat.min.x + seat.max.x) / 2, (seat.min.y + seat.max.y) / 2),
                     pic_size.y * 0.072f, unit, now_s);
   }
-  if (s.dots.on)
-  {
-    Kit::SetDots(dl, ImVec2(pic.x + pic_size.x / 2, pic.y + DOTS_Y * unit), unit, s.dots.games,
-                 s.dots.current);
-  }
   if ((f.show_signal || f.replay_names) && Config::Get(Config::SYSCONF_WIDESCREEN))
   {
     const u8 ports = s.display.hud_ports & 0x0F;
@@ -1448,8 +1440,7 @@ void DrawScene()
   std::string guide;
   const Kit::Box centre =
       DrawTopCentre(dl, s, vis, vis_size, unit, now_s,
-                    std::max(pic.y + (s.dots.on ? TOP_UNDER_DOTS : TOP_FIRST) * unit,
-                             vis.y + TOP_FIRST * unit),
+                    std::max(pic.y + TOP_FIRST * unit, vis.y + TOP_FIRST * unit),
                     &guide);
   if (s.band_seconds >= 0)
   {

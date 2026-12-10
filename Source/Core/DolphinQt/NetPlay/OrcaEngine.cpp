@@ -1,10 +1,11 @@
-// Copyright 2026 Hinkage
+// Copyright 2026 Subspace
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "DolphinQt/NetPlay/OrcaEngine.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -12,6 +13,7 @@
 
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
+#include "Common/Version.h"
 #include "Core/Config/GraphicsSettings.h"
 
 namespace OrcaEngine
@@ -48,19 +50,23 @@ bool CopyFolder(const QString& from, const QString& to)
 
 QString NextLogPath()
 {
-  constexpr int KEEP = 5;
+  constexpr int OLD_NUMBERED_LOGS = 5;
+  constexpr qint64 MAX_LOG_BYTES = 20 * 1024 * 1024;
   const QString logs = QString::fromStdString(File::GetUserPath(D_LOGS_IDX));
-  const auto name = [&logs](int n) -> QString {
-    return n == 0 ? logs + QStringLiteral("orca-engine.log") :
-                    logs + QStringLiteral("orca-engine.%1.log").arg(n);
-  };
-  QFile::remove(name(KEEP));
-  for (int n = KEEP - 1; n >= 0; --n)
+  for (int n = 1; n <= OLD_NUMBERED_LOGS; ++n)
+    QFile::remove(logs + QStringLiteral("orca-engine.%1.log").arg(n));
+  const QString path = logs + QStringLiteral("orca-engine.log");
+  if (QFileInfo(path).size() > MAX_LOG_BYTES)
+    QFile::remove(path);
+  QFile log(path);
+  if (log.open(QIODevice::WriteOnly | QIODevice::Append))
   {
-    if (QFile::exists(name(n)))
-      QFile::rename(name(n), name(n + 1));
+    const QString started = QDateTime::currentDateTime().toString(Qt::ISODate);
+    log.write(QStringLiteral("\n==== %1 game started %2 ====\n")
+                  .arg(QString::fromStdString(Common::GetScmDescStr()), started)
+                  .toUtf8());
   }
-  return name(0);
+  return path;
 }
 
 // The YG engine is built next to Dolphin (Binary/<arch>/ on Windows, the build's Binaries/ folder

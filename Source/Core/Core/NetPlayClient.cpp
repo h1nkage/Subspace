@@ -580,9 +580,14 @@ void NetPlayClient::OnChunkedDataEnd(sf::Packet& packet)
 
   INFO_LOG_FMT(NETPLAY, "Ending data chunk {}.", cid);
 
-  auto& data_packet = data_packet_iter->second;
-  OnData(data_packet);
+  sf::Packet data_packet = std::move(data_packet_iter->second);
   m_chunked_data_receive_queue.erase(data_packet_iter);
+  const u8* bytes = static_cast<const u8*>(data_packet.getData());
+  const bool nested_chunk = data_packet.getDataSize() > 0 &&
+                            bytes[0] >= static_cast<u8>(MessageID::ChunkedDataStart) &&
+                            bytes[0] <= static_cast<u8>(MessageID::ChunkedDataAbort);
+  if (!nested_chunk)
+    OnData(data_packet);
   m_dialog->HideChunkedProgressDialog();
 
   sf::Packet complete_packet;
@@ -2800,6 +2805,27 @@ private:
   NetPlayClient& m_client;
 };
 
+void NetPlayClient::RequestOrcaWatch()
+{
+  sf::Packet packet;
+  packet << MessageID::OrcaRoom << Orca::Local::Op::Watch;
+  SendAsync(std::move(packet));
+}
+
+void NetPlayClient::RequestOrcaJoin()
+{
+  sf::Packet packet;
+  packet << MessageID::OrcaRoom << Orca::Local::Op::Join;
+  SendAsync(std::move(packet));
+}
+
+void NetPlayClient::RequestOrcaSpectate()
+{
+  sf::Packet packet;
+  packet << MessageID::OrcaRoom << Orca::Local::Op::Spectate;
+  SendAsync(std::move(packet));
+}
+
 void NetPlayClient::StopOrcaGateway()
 {
   std::shared_ptr<Orca::Local::Gateway> gateway;
@@ -2864,9 +2890,14 @@ void NetPlayClient::OnOrcaRoom(sf::Packet& packet)
       pids.push_back(pid);
     }
     u8 host_port = 0;
-    packet >> host_port;
+    u32 start_ping = 0;
+    packet >> host_port >> start_ping;
     if (!packet || !Orca::Local::ValidRoomCode(room) || host_port > 3)
       break;
+    u8 tournament = 0;
+    packet >> tournament;
+    if (tournament != 3 && tournament != 5)
+      tournament = 0;
     if (!m_orca_backend)
       m_orca_backend = std::make_unique<OrcaBackend>(*this);
     auto fresh = std::make_shared<Orca::Local::Gateway>(*m_orca_backend, room, ticket);
@@ -2888,9 +2919,63 @@ void NetPlayClient::OnOrcaRoom(sf::Packet& packet)
     launch.ticket = ticket;
     launch.joining = joining != 0;
     launch.host_port = host_port;
+    launch.start_ping = start_ping;
+    launch.tournament = tournament;
     launch.site = fresh->Site();
     launch.name = m_player_name;
     m_dialog->LaunchOrca(launch);
+    break;
+  }
+  case Op::Watch:
+  {
+    std::string room;
+    u8 host_port = 0, tournament = 0, playing = 0;
+    packet >> room >> host_port >> tournament >> playing;
+    if (!packet || !Orca::Local::ValidRoomCode(room) || host_port > 3)
+    {
+      m_dialog->AppendChat(playing != 0 ?
+                               "You're playing in the host's game, so you can't watch it." :
+                               "You're set to watch and have no port. Your watch window opens "
+                               "when the match starts.");
+      break;
+    }
+    if (!m_orca_backend)
+      m_orca_backend = std::make_unique<OrcaBackend>(*this);
+    auto fresh = std::make_shared<Orca::Local::Gateway>(*m_orca_backend, room,
+                                                        Orca::Local::WATCH_TICKET);
+    std::string error;
+    if (!fresh->Start(&error))
+    {
+      m_dialog->AppendChat(fmt::format("Watching can't start ({}).", error));
+      break;
+    }
+    StopOrcaGateway();
+    {
+      std::lock_guard lock(m_orca_mutex);
+      m_orca_gateway = fresh;
+      m_orca_room_pids.clear();
+    }
+    m_orca_downloads.clear();
+    OrcaLaunch launch;
+    launch.room = room;
+    launch.ticket = Orca::Local::WATCH_TICKET;
+    launch.watching = true;
+    launch.host_port = host_port;
+    launch.tournament = tournament == 3 || tournament == 5 ? tournament : u8{0};
+    launch.site = fresh->Site();
+    launch.name = m_player_name;
+    m_dialog->LaunchOrca(launch);
+    break;
+  }
+  case Op::Join:
+  {
+    u8 assigned = 0;
+    packet >> assigned;
+    if (!packet)
+      break;
+    m_dialog->AppendChat(assigned != 0 ?
+                             "You have a port. The host presses Start to bring you into the game." :
+                             "All ports are taken.");
     break;
   }
   case Op::Delay:

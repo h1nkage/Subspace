@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "Common/CommonTypes.h"
+#include "Core/Orca/Engine/MatchTypes.h"
 #include "Core/Orca/Games/Brawl/FreeSpace.h"
 
 namespace Orca::UX
@@ -25,6 +26,7 @@ constexpr u32 HDR_MAGIC = 0x00;
 constexpr u32 HDR_VERSION = 0x04;
 constexpr u32 HDR_MODE = 0x05;
 constexpr u32 HDR_RULESET = 0x06;
+constexpr u32 HDR_FLAGS = 0x0C;
 
 enum class Mode : u8
 {
@@ -43,6 +45,7 @@ struct Header
 {
   Mode mode = Mode::None;
   Ruleset ruleset = Ruleset::None;
+  bool best_of_5 = false;
   bool operator==(const Header&) const = default;
 };
 

@@ -501,9 +501,15 @@ std::optional<u32> FetchWord(Memory::MemoryManager& memory, u32 address)
 }
 
 const bool g_jit_code_log = s_jit_code_file != nullptr;
+static int s_jit_blocks_compiled = 0;
 
 void JitCodeSetFrame(int frame)
 {
+  if (s_jit_code_file && s_jit_blocks_compiled > 0)
+  {
+    std::fprintf(s_jit_code_file, "%d compiled %d\n", s_jit_frame, s_jit_blocks_compiled);
+    s_jit_blocks_compiled = 0;
+  }
   s_jit_frame = frame;
   if (s_jit_code_file && frame % 60 == 0)
     std::fflush(s_jit_code_file);
@@ -513,6 +519,7 @@ void JitCodeCompiled(u32 block_start, const std::vector<std::pair<u32, u32>>& wo
 {
   if (!s_jit_code_file)
     return;
+  ++s_jit_blocks_compiled;
   auto& memory = Core::System::GetInstance().GetMemory();
   for (const auto& [address, word] : words)
   {

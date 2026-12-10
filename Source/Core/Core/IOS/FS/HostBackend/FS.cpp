@@ -300,9 +300,13 @@ void HostFileSystem::DoState(PointerWrap& p)
   {
     handles_copy = std::move(m_handles);
     m_handles = {};
-    for (Handle& handle : handles_copy)
-      handle.host_file.reset();
+    if (!rollback_snapshot)
+    {
+      for (Handle& handle : handles_copy)
+        handle.host_file.reset();
+    }
   }
+  bool nand_unchanged = false;
 
   // The format for the next part of the save state is follows:
   // 1. bool is_full_nand_in_state (movie active && temporary wii root)
@@ -323,7 +327,8 @@ void HostFileSystem::DoState(PointerWrap& p)
 
   // Rollback snapshots keep the handle table below but not the NAND contents (a game's "/tmp" can
   // be tens of MB; Brawl's is about 37 MB). They record a journal mark instead, and loading one
-  // undoes the NAND changes journaled since (Journal.cpp), with every host file closed.
+  // undoes the NAND changes journaled since (Journal.cpp), closing the host files first if
+  // there is anything to undo.
   bool is_full_nand_in_state = is_full_nand_wanted && !rollback_snapshot;
   p.Do(is_full_nand_in_state);
 
@@ -335,7 +340,15 @@ void HostFileSystem::DoState(PointerWrap& p)
     u64 journal_mark = p.IsWriteMode() ? JournalMark() : m_journal_mark;
     p.Do(journal_mark);
     if (p.IsReadMode())
+    {
+      nand_unchanged = !JournalHasChangesSince(journal_mark);
+      if (!nand_unchanged)
+      {
+        for (Handle& handle : handles_copy)
+          handle.host_file.reset();
+      }
       JournalUndo(journal_mark);
+    }
   }
   else if (!p.IsReadMode())
   {
@@ -381,7 +394,7 @@ void HostFileSystem::DoState(PointerWrap& p)
     // The journal should have restored every file an open handle refers to. If one is missing,
     // opening it would prompt and leave a null host_file that the next access dereferences; close
     // the handle instead.
-    if (rollback_snapshot && p.IsReadMode() && !File::Exists(host_path))
+    if (rollback_snapshot && p.IsReadMode() && !nand_unchanged && !File::Exists(host_path))
     {
       ERROR_LOG_FMT(IOS_FS, "Rollback load: NAND file {} for an open handle no longer exists",
                     handle.wii_path);

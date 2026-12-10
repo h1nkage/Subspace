@@ -5,6 +5,9 @@
 
 #include <SFML/Network/Packet.hpp>
 
+#include <atomic>
+#include <chrono>
+
 #include <map>
 #include <memory>
 #include <mutex>
@@ -83,6 +86,8 @@ public:
   bool OrcaRoomRunning() const;
   void SendOrcaDelay(u32 frames, s32 at);
   void StopOrcaRoom();
+  void SetOrcaTournament(u8 best_of);
+  u8 OrcaTournament() const;
 
   u16 GetPort() const;
 
@@ -155,6 +160,7 @@ private:
   unsigned int OnData(sf::Packet& packet, Client& player);
   unsigned int OnOrcaRoom(sf::Packet& packet, Client& player);
   void OrcaSend(PlayerId pid, sf::Packet&& packet, u8 channel_id);
+  bool FreeOrcaPorts(PlayerId pid);
 
   void OnTraversalStateChanged() override;
   void OnConnectReady(ENetAddress) override {}
@@ -235,7 +241,10 @@ private:
   class OrcaSink;
   std::unique_ptr<OrcaSink> m_orca_sink;
   std::unique_ptr<Orca::Local::RoomServer> m_orca_room;
+  std::atomic<u32> m_orca_start_ping{0};
+  std::atomic<u8> m_orca_tournament{0};
   // Keyframe uploads arriving in parts, by player and request (server thread only).
   std::map<std::pair<PlayerId, u32>, Orca::Local::PartAssembly> m_orca_uploads;
+  std::map<PlayerId, std::chrono::steady_clock::time_point> m_orca_asked;
 };
 }  // namespace NetPlay

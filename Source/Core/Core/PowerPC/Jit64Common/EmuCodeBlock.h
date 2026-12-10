@@ -59,9 +59,55 @@ public:
                                       BitSet32 registers_in_use);
   // these return the address of the MOV, for backpatching
   void UnsafeWriteRegToReg(Gen::OpArg reg_value, Gen::X64Reg reg_addr, int accessSize,
-                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr);
+                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr,
+                           BitSet32 registers_in_use = BitSet32::AllTrue(32));
   void UnsafeWriteRegToReg(Gen::X64Reg reg_value, Gen::X64Reg reg_addr, int accessSize,
-                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr);
+                           s32 offset = 0, bool swap = true, Gen::MovInfo* info = nullptr,
+                           BitSet32 registers_in_use = BitSet32::AllTrue(32));
+
+  void EmitWriteMark(Gen::X64Reg reg_addr, s32 offset, int access_size,
+                     BitSet32 registers_in_use, const Gen::OpArg& reg_value);
+  void EmitWriteMark(u32 address, int access_size);
+  void EmitWriteMarkSpan(Gen::X64Reg reg_addr, s32 span_low, s32 span_high,
+                         BitSet32 registers_in_use, const Gen::OpArg& reg_value);
+
+  enum class WriteMarkAction : u8
+  {
+    Normal,
+    Skip,
+    Span,
+  };
+
+  struct WriteMarkPlan
+  {
+    WriteMarkAction action = WriteMarkAction::Normal;
+    s32 span_low = 0;
+    s32 span_high = 0;
+  };
+
+  void ResetWriteMarkPlans()
+  {
+    m_pending_write_mark_plan = {};
+    m_pending_write_mark_gpr = -1;
+    m_write_mark_span_emitted = {};
+    m_write_mark_covered = false;
+  }
+  void ClearPendingWriteMarkPlan()
+  {
+    m_pending_write_mark_plan = {};
+    m_pending_write_mark_gpr = -1;
+  }
+  void SetPendingWriteMarkPlan(int gpr_base, WriteMarkPlan plan)
+  {
+    m_pending_write_mark_gpr = gpr_base;
+    m_pending_write_mark_plan = plan;
+  }
+  void ClearWriteMarkSpan(int gpr_base)
+  {
+    if (gpr_base >= 0 && gpr_base < 32)
+      m_write_mark_span_emitted[gpr_base] = false;
+  }
+  void ClearAllWriteMarkSpans() { m_write_mark_span_emitted = {}; }
 
   bool UnsafeLoadToReg(Gen::X64Reg reg_value, Gen::OpArg opAddress, int accessSize, s32 offset,
                        bool signExtend, Gen::MovInfo* info = nullptr);
@@ -142,4 +188,9 @@ protected:
 
   std::unordered_map<u8*, TrampolineInfo> m_back_patch_info;
   std::unordered_map<u8*, u8*> m_exception_handler_at_loc;
+
+  WriteMarkPlan m_pending_write_mark_plan{};
+  int m_pending_write_mark_gpr = -1;
+  BitSet32 m_write_mark_span_emitted{};
+  bool m_write_mark_covered = false;
 };

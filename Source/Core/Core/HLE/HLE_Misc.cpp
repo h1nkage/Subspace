@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/HLE/HLE_Misc.h"
+
+#include <cstdlib>
+
 #include "Core/HLE/HLE.h"
 #include "Core/Rollback/Diag.h"
 #include "Core/Rollback/Rollback.h"
@@ -14,6 +17,7 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
+#include "VideoCommon/VideoState.h"
 
 namespace HLE_Misc
 {
@@ -98,5 +102,40 @@ void OrcaFrameBoundary(const Core::CPUThreadGuard& guard)
 void OrcaFrameMark(const Core::CPUThreadGuard&)
 {
   Rollback::Diag::FrameMark(HLE::CurrentHookAddress());
+}
+
+void OrcaOneOffCopy(const Core::CPUThreadGuard&)
+{
+  static const bool off = [] {
+    const char* env = std::getenv("ORCA_TEST_NO_COPY_DRAW");
+    return env && *env == '1';
+  }();
+  if (off || !Rollback::DrawingSkipped())
+    return;
+  static u64 s_forced = 0;
+  if (++s_forced <= 20 || s_forced % 100 == 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "One-off texture copy at {:08x} on a frame drawn skipped: drawing "
+                             "the rest of this frame ({} so far)",
+                   HLE::CurrentHookAddress(), s_forced);
+  }
+  VideoCommon_DrawRestOfFrame();
+}
+
+void OrcaPendingCopy(const Core::CPUThreadGuard& guard)
+{
+  if (!Rollback::DrawingSkipped())
+    return;
+  const u32 flags_address = guard.GetSystem().GetPPCState().gpr[3];
+  const u8 flags = PowerPC::MMU::HostRead<u8>(guard, flags_address);
+  if ((flags & 0xC0) != 0xC0)
+    return;
+  static u64 s_pending = 0;
+  if (++s_pending <= 20 || s_pending % 100 == 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Pending screen copy on a frame drawn skipped ({} so far): its "
+                             "picture comes from the previous frame, which was not drawn",
+                   s_pending);
+  }
 }
 }  // namespace HLE_Misc

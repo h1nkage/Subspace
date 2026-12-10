@@ -331,6 +331,8 @@ add_executable(dolphin-emu
   NetPlay/OrcaEngine.h
   NetPlay/PadMappingDialog.cpp
   NetPlay/PadMappingDialog.h
+  NetPlay/TournamentDialog.cpp
+  NetPlay/TournamentDialog.h
   NANDRepairDialog.cpp
   NANDRepairDialog.h
   NKitWarningDialog.cpp

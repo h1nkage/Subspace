@@ -35,7 +35,10 @@ void AsyncRequests::QueueEvent(Event&& event)
   m_queue.Push(std::move(event));
 
   auto& system = Core::System::GetInstance();
-  system.GetFifo().RunGpu();
+  if (system.GetFifo().UseDeterministicGPUThread())
+    system.GetFifo().WakeGpuThread();
+  else
+    system.GetFifo().RunGpu();
 }
 
 void AsyncRequests::WaitForEmptyQueue()

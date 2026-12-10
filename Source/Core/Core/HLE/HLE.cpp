@@ -31,7 +31,7 @@ static std::map<u32, u32> s_hooked_addresses;
 static u32 s_current_hook_address = 0;
 
 // clang-format off
-constexpr std::array<Hook, 25> os_patches{{
+constexpr std::array<Hook, 27> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -67,6 +67,8 @@ constexpr std::array<Hook, 25> os_patches{{
 
     {"OrcaFrameBoundary",            HLE_Misc::OrcaFrameBoundary,           HookType::Start,   HookFlag::Fixed},
     {"OrcaFrameMark",                HLE_Misc::OrcaFrameMark,               HookType::Start,   HookFlag::Fixed},
+    {"OrcaOneOffCopy",               HLE_Misc::OrcaOneOffCopy,              HookType::Start,   HookFlag::Fixed},
+    {"OrcaPendingCopy",              HLE_Misc::OrcaPendingCopy,             HookType::Start,   HookFlag::Fixed},
 }};
 // clang-format on
 
@@ -136,6 +138,30 @@ void PatchFixedFunctions(Core::System& system)
     {
       ERROR_LOG_FMT(ROLLBACK, "{}: expected {:08x} at {:08x}, found {:08x}; no frame boundary hook",
                     profile->game_id, *profile->frame_hook_word, hook, word);
+    }
+    if (profile->game_id == "RSBE01")
+    {
+      struct CopyHook
+      {
+        u32 address;
+        u32 word;
+        const char* hook;
+      };
+      static constexpr std::array<CopyHook, 3> copy_hooks{{
+          {0x800E10B0, 0x9421FCA0, "OrcaOneOffCopy"},
+          {0x800E8F1C, 0x9421FB30, "OrcaOneOffCopy"},
+          {0x80024D6C, 0x9421FFF0, "OrcaPendingCopy"},
+      }};
+      int installed = 0;
+      for (const CopyHook& copy_hook : copy_hooks)
+      {
+        if (system.GetMemory().Read_U32(copy_hook.address & 0x1FFFFFFF) != copy_hook.word)
+          continue;
+        Patch(system, copy_hook.address, copy_hook.hook);
+        ++installed;
+      }
+      NOTICE_LOG_FMT(ROLLBACK, "{}: {} of {} texture copy hooks installed", profile->game_id,
+                     installed, copy_hooks.size());
     }
   }
 }

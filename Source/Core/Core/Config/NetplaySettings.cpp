@@ -35,6 +35,8 @@ const Info<bool> NETPLAY_SUBSPACE_CORNER_SPRITE{{System::Main, "NetPlay", "Subsp
 const Info<bool> NETPLAY_SUBSPACE_CORNER_FPS{{System::Main, "NetPlay", "SubspaceCornerFps"}, true};
 const Info<bool> NETPLAY_SUBSPACE_CORNER_PING{{System::Main, "NetPlay", "SubspaceCornerPing"},
                                               true};
+const Info<bool> NETPLAY_SUBSPACE_STALL_RAISE{{System::Main, "NetPlay", "SubspaceStallRaise"},
+                                              true};
 const Info<bool> NETPLAY_SUBSPACE_DIRECT_LINKS{{System::Main, "NetPlay", "SubspaceDirectLinks"},
                                                true};
 const Info<bool> NETPLAY_SUBSPACE_FRAME_MS{{System::Main, "NetPlay", "SubspaceFrameMs"}, false};

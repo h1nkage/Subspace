@@ -30,6 +30,7 @@
 #include "VideoCommon/VideoState.h"
 #include "VideoCommon/XFMemory.h"
 #include "VideoCommon/XFStateManager.h"
+#include "VideoCommon/XFStructs.h"
 
 namespace OpcodeDecoder
 {
@@ -45,6 +46,11 @@ public:
 
     if constexpr (!is_preprocess)
     {
+      if (VideoCommon_IsSkippingRender())
+      {
+        LoadXFRegSkipRender(address, count, data);
+        return;
+      }
       LoadXFReg(address, count, data);
 
       INCSTAT(g_stats.this_frame.num_xf_loads);
@@ -121,6 +127,9 @@ public:
 
     if constexpr (is_preprocess)
       PreprocessIndexedXF(array, index, address, size);
+    else if (VideoCommon_IsSkippingRender() &&
+             !Core::System::GetInstance().GetFifo().UseDeterministicGPUThread())
+      LoadIndexedXFSkipRender(array, index, address, size);
     else
       LoadIndexedXF(array, index, address, size);
   }
@@ -161,7 +170,7 @@ public:
       if constexpr (is_preprocess)
       {
         auto& memory = system.GetMemory();
-        const u8* const start_address = memory.GetPointerForRange(address, size);
+        const u8* const start_address = memory.GetPointerForRangeReadOnly(address, size);
 
         system.GetFifo().PushFifoAuxBuffer(start_address, size);
 
@@ -182,7 +191,7 @@ public:
         else
         {
           auto& memory = system.GetMemory();
-          start_address = memory.GetPointerForRange(address, size);
+          start_address = memory.GetPointerForRangeReadOnly(address, size);
         }
 
         // Avoid the crash if memory.GetPointerForRange failed ..
@@ -233,6 +242,8 @@ public:
     ASSERT(size >= 1);
     if constexpr (!is_preprocess)
     {
+      if (!m_in_display_list)
+        VideoCommon_NoteDecodedBytes(size);
       // Display lists get added directly into the FIFO stream since this same callback is used to
       // process them.
       if (g_record_fifo_data && static_cast<Opcode>(data[0]) != Opcode::GX_CMD_CALL_DL)
@@ -252,6 +263,14 @@ public:
 
   OPCODE_CALLBACK(u32 GetVertexSize(u8 vat))
   {
+    if constexpr (!is_preprocess)
+    {
+      if (VideoCommon_IsSkippingRender())
+      {
+        return VertexLoaderBase::GetVertexSize(g_main_cp_state.vtx_desc,
+                                               g_main_cp_state.vtx_attr[vat]);
+      }
+    }
     VertexLoaderBase* loader = VertexLoaderManager::RefreshLoader<is_preprocess>(vat);
     return loader->m_vertex_size;
   }

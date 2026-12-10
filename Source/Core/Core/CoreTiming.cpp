@@ -366,6 +366,7 @@ void CoreTimingManager::Advance()
   m_globals.slice_length = MAX_SLICE_LENGTH;
 
   m_is_global_timer_sane = true;
+  Rollback::EarlyReadCheck();
 
   while (!m_event_queue.empty() && m_event_queue.front().time <= m_globals.global_timer)
   {

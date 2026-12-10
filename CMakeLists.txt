@@ -706,6 +706,8 @@ message(STATUS "Using ed25519 from Externals")
 add_subdirectory(Externals/ed25519)
 include_directories(Externals/ed25519)
 
+add_subdirectory(Externals/mldsa-native)
+
 if(ENABLE_CUBEB)
   dolphin_find_optional_system_library(CUBEB Externals/cubeb)
   add_definitions(-DHAVE_CUBEB)

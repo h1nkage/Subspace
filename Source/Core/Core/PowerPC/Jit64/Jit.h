@@ -18,6 +18,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 
 #include "Common/CommonTypes.h"
 #include "Common/RangeSizeSet.h"
@@ -81,6 +82,7 @@ public:
   BitSet8 ComputeStaticGQRs(const PPCAnalyst::CodeBlock&) const;
 
   void IntializeSpeculativeConstants();
+  void ComputeWriteMarkPlans(u32 num_instructions);
 
   void FlushRegistersBeforeSlowAccess();
 
@@ -293,6 +295,8 @@ private:
   FPURegCache fpr{*this};
 
   JitCommon::ConstantPropagation m_constant_propagation;
+
+  std::vector<WriteMarkPlan> m_write_mark_plans;
 
   Jit64AsmRoutineManager asm_routines{*this};
 

@@ -174,6 +174,17 @@ void NetPlayPane::CreateLayout()
                         "Disabling this option will force all your inputs to be relayed through "
                         "the room host, which may add lag."));
   link_layout->addWidget(direct);
+  auto* stall_raise =
+      new ConfigBool(tr("Raise my buffer if my connection causes stalls or gets slower"),
+                     Config::NETPLAY_SUBSPACE_STALL_RAISE);
+  stall_raise->SetTitle({});
+  stall_raise->setToolTip(
+      tr("Your automatic buffer goes up when:\n- after the first game of a match, your inputs "
+         "reaching the other player late made their game pause (one frame more), or\n- your "
+         "connection has been slower for 10 seconds (to the buffer that suits the new "
+         "ping).\nOff: you are only told, and can raise your buffer yourself in Overrides."));
+  link_layout->addWidget(stall_raise);
+  stall_raise->setVisible(qEnvironmentVariable("ORCA_TEST_SUBSPACE_DELAY") == QStringLiteral("1"));
 
 
   auto* main_layout = new QVBoxLayout;

@@ -320,6 +320,8 @@ picojson::object PacketToJson(const Packet& packet)
     d["v"] = picojson::value(static_cast<double>(*packet.advantage));
   if (packet.rtt)
     d["l"] = picojson::value(static_cast<double>(*packet.rtt));
+  if (packet.player_ping)
+    d["pp"] = picojson::value(static_cast<double>(*packet.player_ping));
   if (packet.stalls >= 0)
     d["n"] = picojson::value(static_cast<double>(packet.stalls));
   if (packet.hitches >= 0)
@@ -330,6 +332,18 @@ picojson::object PacketToJson(const Packet& packet)
     for (const int n : *packet.spared)
       spared.emplace_back(static_cast<double>(n));
     d["sp"] = picojson::value(spared);
+  }
+  if (packet.stalls_by_seat && packet.spared_by_seat)
+  {
+    picojson::array stalls;
+    picojson::array spared;
+    for (int seat = 0; seat < MAX_SEATS; ++seat)
+    {
+      stalls.emplace_back(static_cast<double>((*packet.stalls_by_seat)[seat]));
+      spared.emplace_back(static_cast<double>((*packet.spared_by_seat)[seat]));
+    }
+    d["sb"] = picojson::value(stalls);
+    d["sb1"] = picojson::value(spared);
   }
   if (packet.checksum_frame)
   {
@@ -497,10 +511,34 @@ bool PacketFromJson(const picojson::object& d, Packet* packet)
     out.resimulated = *resimulated;
   out.advantage = ClampedInt(d, "v", -MAX_ADVANTAGE, MAX_ADVANTAGE);
   out.rtt = ClampedInt(d, "l", 0, MAX_RTT);
+  out.player_ping = ClampedInt(d, "pp", 0, MAX_RTT);
   if (const auto stalls = ClampedInt(d, "n", 0, MAX_STALLS))
     out.stalls = *stalls;
   if (const auto hitches = ClampedInt(d, "j", 0, MAX_STALLS))
     out.hitches = *hitches;
+  const auto seat_counts = [&d](const char* key) -> std::optional<std::array<int, MAX_SEATS>> {
+    const auto it = d.find(key);
+    if (it == d.end() || !it->second.is<picojson::array>() ||
+        it->second.get<picojson::array>().size() != MAX_SEATS)
+      return std::nullopt;
+    std::array<int, MAX_SEATS> counts{};
+    for (int seat = 0; seat < MAX_SEATS; ++seat)
+    {
+      const picojson::value& v = it->second.get<picojson::array>()[seat];
+      if (!v.is<double>() || std::isnan(v.get<double>()))
+        return std::nullopt;
+      counts[seat] =
+          static_cast<int>(std::clamp(v.get<double>(), 0.0, static_cast<double>(MAX_STALLS)));
+    }
+    return counts;
+  };
+  out.stalls_by_seat = seat_counts("sb");
+  out.spared_by_seat = seat_counts("sb1");
+  if (!out.stalls_by_seat || !out.spared_by_seat)
+  {
+    out.stalls_by_seat.reset();
+    out.spared_by_seat.reset();
+  }
   if (const auto sp = d.find("sp"); sp != d.end() && sp->second.is<picojson::array>() &&
                                     sp->second.get<picojson::array>().size() == SPARED_FRAMES)
   {
@@ -4363,7 +4401,7 @@ struct RelayRoom::Impl
         if (resume_expired)
         {
           peer.resume_requested = false;
-          End("Your friend did not return to the room (hold-expired)", "peer_left");
+          End("The host stepped away and didn't come back before the hold ran out (hold-expired)", "peer_left");
           return;
         }
         const bool retry_resume = peer.resume_requested && now >= peer.resume_retry_at;
@@ -5631,6 +5669,9 @@ struct RelayRoom::Impl
         End("The service couldn't pass your friend's game to you", "network");
       else if (reason == "room_full")
         End("Your friend's game already has another friend in it", "room_full");
+      else if (reason == "hour_limit")
+        End("The host's game has been open for over an hour, so joining is no longer possible. "
+            "To join, the host must close the game window and restart.", "network");
       else if (reason == "replay_limit")
         End("Your friend's game couldn't send the match to you (too long to catch up). "
             "Try again at the next character select.", "network");
@@ -6704,7 +6745,7 @@ DirectSummary RelayRoom::Direct() const
 
 void RelayRoom::TestDirect(const std::string& command)
 {
-  if (m_impl->direct)
+  if (m_impl->direct && !Orca::UX::TestSwitchesBlocked())
     m_impl->direct->Test(command);
 }
 

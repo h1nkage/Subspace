@@ -38,6 +38,7 @@ public:
   bool Load(int frame) override;
   void SetPads(int frame, const Orca::Net::Pads& pads) override;
   void SetResimulating(bool resimulating) override;
+  void SetFinalResimFrame(bool final_frame) override;
   std::optional<u64> SnapshotChecksum(int frame) override;
   void ResetPacing() override;
   void SetSpeedScale(double scale) override;

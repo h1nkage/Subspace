@@ -34,6 +34,11 @@ public:
     return LoggedInNewest(page) ? m_recorded_data[page] : nullptr;
   }
   bool Record(std::size_t page, const u8* contents);
+  u8* PrepareRecord(std::size_t page);
+  bool RecordUnchanged(std::size_t page);
+  void Hold(const u8* data);
+  bool Adopt(std::size_t page, const u8* data);
+  void Let(const u8* data);
   std::vector<u32> NewestPages() const;
 
   template <typename F>
@@ -79,6 +84,7 @@ private:
   u32 NextMark() const;
   u8* TakeBuffer();
   void FreeEntries(Log* log);
+  void Release(u8* data);
 
   std::size_t m_page_size;
   std::size_t m_page_count;

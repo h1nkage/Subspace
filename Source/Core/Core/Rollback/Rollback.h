@@ -3,14 +3,20 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "Common/Buffer.h"
 #include "Common/CommonTypes.h"
 #include "InputCommon/GCPadStatus.h"
+#include "VideoCommon/TextureDecoder.h"
+
+struct RollbackVideoCapture;
 
 namespace Core
 {
@@ -24,6 +30,8 @@ bool InSnapshotDoState();
 
 bool IsResimulating();
 void SetResimulating(bool resimulating);
+void SetFinalResimFrame(bool final_frame);
+void NoteStateSection(const char* name);
 
 class SnapshotScope
 {
@@ -74,6 +82,9 @@ private:
     std::size_t state_size = 0;
     u64 nand_journal_mark = 0;
     u64 cow_id = 0;
+    RollbackTmemSnapshot tmem;
+    bool tmem_in_state = false;
+    std::shared_ptr<RollbackVideoCapture> video_capture;
   };
 
   Slot* Find(s64 frame);
@@ -94,6 +105,8 @@ std::optional<GCPadStatus> RawInputOverride(int port);
 
 void OnFrameBoundary(const Core::CPUThreadGuard& guard);
 void OnScreenRefresh();
+void EarlyReadCheck();
+void SlowFrameShare(u64* frames, u64* over_budget);
 bool ViBoundaryActive();
 bool ViBoundaryRunning();
 void SignalViBoundary();
@@ -107,4 +120,9 @@ void NoteViTailSteps(u64 steps);
 u64 HostFloatControlForTests();
 double LastFrameHeldMs();
 int LastFrameHeldFrames();
+void NoteBoundaryWait(std::chrono::nanoseconds waited);
+std::string DescribeFrameWork();
+void ResetFrameWork();
+bool BoundaryInFight();
+bool DrawingSkipped();
 }

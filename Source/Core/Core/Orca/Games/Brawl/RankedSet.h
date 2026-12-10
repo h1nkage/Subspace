@@ -51,7 +51,7 @@ std::optional<SetBlock::GameRecord> Judge(SetBlock::Ruleset ruleset, const SetBl
                                           const ResultBlock& block, u8 decision);
 
 SetBlock::SetState Step(SetBlock::SetState set, SetBlock::Ruleset ruleset, const Facts& facts,
-                        u32 frame);
+                        u32 frame, bool best_of_5 = false);
 
 int WriteSetRules(GuestMemory& memory, const SetBlock::SetState& set, const Ranked::Ruleset& rules,
                   std::optional<std::pair<u8, u8>> stocks_minutes = std::nullopt);

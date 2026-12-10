@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <deque>
@@ -48,6 +49,7 @@ public:
   virtual bool Load(int frame) = 0;
   virtual void SetPads(int frame, const Pads& pads) = 0;
   virtual void SetResimulating(bool resimulating) = 0;
+  virtual void SetFinalResimFrame(bool) {}
   virtual std::optional<u64> SnapshotChecksum(int frame) = 0;
   virtual void ResetPacing() = 0;
   virtual void SetSpeedScale(double) {}
@@ -84,8 +86,11 @@ struct Packet
   int stalls = -1;
   int hitches = -1;
   std::optional<std::array<int, SPARED_FRAMES>> spared;
+  std::optional<std::array<int, MAX_SEATS>> stalls_by_seat;
+  std::optional<std::array<int, MAX_SEATS>> spared_by_seat;
   std::optional<int> advantage;
   std::optional<int> rtt;
+  std::optional<int> player_ping;
   std::optional<int> checksum_frame;
   u64 checksum = 0;
 
@@ -168,6 +173,7 @@ struct Stats
   int confirmed_frame = -1;
   int delay = 0;
   bool delay_fixed = false;
+  bool delay_automatic = false;
   int delay_raises = 0;
   int delay_lowers = 0;
   int delay_reverts = 0;
@@ -184,6 +190,11 @@ struct Stats
   int late_samples = 0;
   int boundary_samples = 0;
   double late_sample_ms = 0;
+  int early_samples = 0;
+  double early_sample_ms = 0;
+  int checksums_made = 0;
+  double checksum_ms = 0;
+  double checksum_max_ms = 0;
 };
 
 class Session
@@ -194,7 +205,7 @@ public:
   Step OnBoundary(int completed_frame, const Pad& local_pad);
   Step OnBoundary(int completed_frame, const Pad& local_pad, const Pads* co_pads);
   void OnRoundTrip(int rtt_ms);
-  void SetFixedDelay(std::optional<int> frames);
+  void SetFixedDelay(std::optional<int> frames, bool automatic = false);
   void SetPredictionWindow(int frames);
   std::optional<int> FixedDelay() const { return m_fixed_delay; }
   void OnLocalHitch();
@@ -210,6 +221,28 @@ public:
   int LocalSeat() const { return m_config.local_seat; }
   int LeadOf(int seat) const;
   std::optional<int> PeerRoundTrip(int seat) const { return m_peer_rtt[LeadOf(seat)]; }
+  void SetPlayerPing(std::optional<int> ping) { m_player_ping = ping; }
+  void SetEarlyRead(bool on) { m_early_read = on; }
+  bool EarlyRead() const { return m_early_read; }
+  bool EarlySampleDue() const;
+  bool SampleEarly(const Pads& pads, double ms_after_boundary);
+  int PeerCountedStalls(int seat) const { return m_peer_stalls[LeadOf(seat)]; }
+  int PeerStallsSparedByOneFrame(int seat) const { return m_peer_spared[LeadOf(seat)][0]; }
+  std::optional<int> PeerStallsCausedBy(int seat, int culprit) const
+  {
+    const auto& counts = m_peer_stalls_by_seat[LeadOf(seat)];
+    return counts ? std::optional<int>((*counts)[LeadOf(culprit)]) : std::nullopt;
+  }
+  std::optional<int> PeerStallsSparedFor(int seat, int culprit) const
+  {
+    const auto& counts = m_peer_spared_by_seat[LeadOf(seat)];
+    return counts ? std::optional<int>((*counts)[LeadOf(culprit)]) : std::nullopt;
+  }
+  int StallsCausedBy(int seat) const { return m_stalls_by_seat[LeadOf(seat)]; }
+  std::optional<int> PeerPlayerPing(int seat) const
+  {
+    return m_peer_player_ping[LeadOf(seat)];
+  }
   bool SameMachine(int a, int b) const;
   int PeersInPlay() const;
   void DropSeat(int seat);
@@ -242,6 +275,7 @@ public:
   const Stats& GetStats() const { return m_stats; }
   int CurrentFrame() const { return m_frame; }
   bool Resimulating() const { return m_resim_until >= 0; }
+  std::optional<std::chrono::steady_clock::time_point> TakeAppliedSample();
   bool InputStalled() const { return m_stalling && m_stall_ended_ms < 0; }
   std::vector<int> MissingInputSeats() const;
   int Delay() const { return m_delay; }
@@ -317,6 +351,8 @@ private:
   int m_dirty;
 
   std::map<int, Pad> m_local;
+  std::map<int, std::chrono::steady_clock::time_point> m_sample_times;
+  std::optional<std::chrono::steady_clock::time_point> m_applied_sample;
   std::array<std::map<int, Pad>, MAX_SEATS> m_co_local;
   std::array<int, MAX_SEATS> m_lead{0, 1, 2, 3};
   std::array<bool, MAX_SEATS> m_group_known{};
@@ -343,6 +379,7 @@ private:
 
   int m_delay;
   std::optional<int> m_fixed_delay;
+  bool m_fixed_delay_automatic = false;
   int m_window_start = 0;
   int m_guessed_frames = 0;
   int m_window_resimulated = 0;
@@ -354,6 +391,11 @@ private:
   std::array<int, MAX_SEATS> m_peer_stalls{0, 0, 0, 0};
   std::array<int, MAX_SEATS> m_peer_stalls_seen{0, 0, 0, 0};
   std::array<std::array<int, SPARED_FRAMES>, MAX_SEATS> m_peer_spared{};
+  std::array<int, MAX_SEATS> m_stalls_by_seat{};
+  std::array<int, MAX_SEATS> m_spared_by_seat{};
+  std::vector<int> m_stall_seats;
+  std::array<std::optional<std::array<int, MAX_SEATS>>, MAX_SEATS> m_peer_stalls_by_seat;
+  std::array<std::optional<std::array<int, MAX_SEATS>>, MAX_SEATS> m_peer_spared_by_seat;
   std::array<std::array<int, SPARED_FRAMES>, MAX_SEATS> m_peer_spared_seen{};
   std::array<bool, MAX_SEATS> m_peer_reports_spared{};
   std::array<int, MAX_SEATS> m_peer_stall_delay{INT_MAX, INT_MAX, INT_MAX, INT_MAX};
@@ -377,6 +419,9 @@ private:
   std::deque<int> m_rtts;
   std::optional<int> m_typical_rtt;
   std::array<std::optional<int>, MAX_SEATS> m_peer_rtt;
+  std::optional<int> m_player_ping;
+  std::array<std::optional<int>, MAX_SEATS> m_peer_player_ping;
+  bool m_early_read = false;
 
   std::array<std::optional<double>, MAX_SEATS> m_advantage;
   std::array<int, MAX_SEATS> m_late_sum{};

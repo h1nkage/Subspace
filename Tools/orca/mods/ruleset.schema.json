@@ -161,10 +161,10 @@
       "required": ["wins", "stocks", "minutes", "timeOut", "voidAfterTies"],
       "properties": {
         "wins": {
-          "description": "Games to win the set (the overlay's dots show a best of 3 at most).",
+          "description": "Games to win the set.",
           "type": "integer",
           "minimum": 1,
-          "maximum": 2
+          "maximum": 3
         },
         "stocks": { "$ref": "#/$defs/stocks" },
         "minutes": { "$ref": "#/$defs/minutes" },

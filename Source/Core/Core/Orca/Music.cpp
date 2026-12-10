@@ -4,6 +4,7 @@
 #include "Core/Orca/Music.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 
@@ -42,9 +43,69 @@ bool Supported()
   return brawl_disc || Orca::UX::Game().Describe().music;
 }
 
+std::atomic<bool>& StartUpHold()
+{
+  static std::atomic<bool> hold{Orca::SessionActive()};
+  return hold;
+}
+
 bool On()
 {
-  return OnFlag().load(std::memory_order_relaxed);
+  return OnFlag().load(std::memory_order_relaxed) &&
+         !StartUpHold().load(std::memory_order_relaxed);
+}
+
+std::atomic<bool>& MenuSongWait()
+{
+  static std::atomic<bool> wait{false};
+  return wait;
+}
+
+void NoteScene(std::string_view scene)
+{
+  static constexpr std::array<std::string_view, 6> START_UP_SCENES = {
+      "", "scStrap", "scMemoryChange", "scBoot", "scTitle", "muMenuMain"};
+  if (std::ranges::find(START_UP_SCENES, scene) != START_UP_SCENES.end())
+    return;
+  if (!StartUpHold().load(std::memory_order_relaxed))
+    return;
+  if (scene == "scSelctCharacter")
+  {
+    if (!MenuSongWait().exchange(true, std::memory_order_relaxed))
+      NOTICE_LOG_FMT(ROLLBACK, "Music: the start-up silence waits for the menu song at {}", scene);
+    return;
+  }
+  MenuSongWait().store(false, std::memory_order_relaxed);
+  if (StartUpHold().exchange(false, std::memory_order_relaxed))
+    NOTICE_LOG_FMT(ROLLBACK, "Music: the start-up silence ends at {}", scene);
+}
+
+bool WaitingForMenuSong()
+{
+  return MenuSongWait().load(std::memory_order_relaxed);
+}
+
+void NoteMenuSong(bool playing)
+{
+  constexpr int FRAMES_AFTER_SONG_STARTS = 30;
+  constexpr int MOST_FRAMES_WAITED = 240;
+  static int s_frames_waited = 0;
+  static int s_frames_playing = 0;
+  if (!MenuSongWait().load(std::memory_order_relaxed))
+    return;
+  ++s_frames_waited;
+  s_frames_playing = playing ? s_frames_playing + 1 : 0;
+  if (s_frames_playing < FRAMES_AFTER_SONG_STARTS && s_frames_waited < MOST_FRAMES_WAITED)
+    return;
+  MenuSongWait().store(false, std::memory_order_relaxed);
+  if (StartUpHold().exchange(false, std::memory_order_relaxed))
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Music: the start-up silence ends {} frames into the character "
+                             "select ({})",
+                   s_frames_waited,
+                   s_frames_playing >= FRAMES_AFTER_SONG_STARTS ? "the menu song is playing" :
+                                                                  "the wait ran out");
+  }
 }
 
 void SetOn(bool on)

@@ -4,14 +4,17 @@
 #include "Core/Rollback/Rollback.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -41,6 +44,8 @@
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/JitWarm.h"
 #include "Core/Orca/Perf.h"
+#include "Core/Rollback/ChunkChecksum.h"
+#include "Core/Rollback/InputAge.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/Events.h"
 #include "Core/Orca/Session/Online.h"
@@ -60,11 +65,13 @@
 #include "Core/Rollback/InputGate.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/Rollback/SessionPort.h"
+#include "Core/Rollback/WriteMarks.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "InputCommon/ControlReference/ControlReference.h"
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/LocalInput.h"
+#include "VideoCommon/GpuWorkProbe.h"
 #include "VideoCommon/VideoState.h"
 
 namespace Rollback
@@ -73,6 +80,57 @@ namespace
 {
 std::atomic<bool> s_in_snapshot{false};
 std::atomic<bool> s_resimulating{false};
+std::atomic<bool> s_final_resim_frame{false};
+u64 s_rerun_boundaries = 0;
+u64 s_live_boundaries = 0;
+std::atomic<int> s_section_mode{0};
+thread_local bool t_section_thread = false;
+std::chrono::steady_clock::time_point s_section_last;
+std::map<std::string, double> s_save_section_ms;
+std::map<std::string, double> s_load_section_ms;
+u64 s_section_saves = 0;
+u64 s_section_loads = 0;
+double s_save_wait_ms = 0;
+double s_save_setup_ms = 0;
+double s_save_state_ms = 0;
+double s_save_memory_ms = 0;
+double s_save_cache_ms = 0;
+double s_save_finish_ms = 0;
+u64 s_timed_saves = 0;
+double s_kind_wait_ms[2] = {};
+double s_kind_state_ms[2] = {};
+double s_kind_memory_ms[2] = {};
+double s_kind_total_ms[2] = {};
+u64 s_kind_saves[2] = {};
+
+void BeginStateSections(int mode)
+{
+  s_section_last = std::chrono::steady_clock::now();
+  t_section_thread = true;
+  s_section_mode.store(mode, std::memory_order_release);
+}
+
+void EndStateSections()
+{
+  s_section_mode.store(0, std::memory_order_release);
+  t_section_thread = false;
+}
+
+std::string DescribeStateSections(const std::map<std::string, double>& sections, u64 count)
+{
+  std::vector<std::pair<double, std::string>> sorted;
+  for (const auto& [name, total] : sections)
+    sorted.emplace_back(total / static_cast<double>(std::max<u64>(count, 1)), name);
+  std::sort(sorted.rbegin(), sorted.rend());
+  std::string out;
+  for (const auto& [each, name] : sorted)
+  {
+    if (each < 0.005)
+      break;
+    out += fmt::format("{}{} {:.3f}", out.empty() ? "" : ", ", name, each);
+  }
+  return out.empty() ? "none over 0.005" : out;
+}
 bool s_frame_shown = true;
 u64 s_frame_start_ticks = 0;
 std::chrono::steady_clock::time_point s_frame_start_wall{};
@@ -115,6 +173,7 @@ void RestoreRam(Core::System& system, u8* live, const std::vector<u8>& saved, u3
       continue;
     std::memcpy(live + offset, saved.data() + offset, length);
     const u32 address = virtual_base + static_cast<u32>(offset);
+    WriteMarks::MarkRange(address & PHYSICAL_MASK, length);
     jit.InvalidateICache(address, static_cast<u32>(length), true);
     changed_pages->insert(address & PHYSICAL_MASK);
   }
@@ -142,13 +201,8 @@ IOS::HLE::FS::HostFileSystem* HostNand(Core::System& system)
 
 u64 RamChecksum(std::span<const u8> mem1, std::span<const u8> mem2)
 {
-  XXH3_state_t* const state = XXH3_createState();
-  XXH3_64bits_reset(state);
-  XXH3_64bits_update(state, mem1.data(), mem1.size());
-  XXH3_64bits_update(state, mem2.data(), mem2.size());
-  const u64 hash = XXH3_64bits_digest(state);
-  XXH3_freeState(state);
-  return hash;
+  constexpr u32 mem2_physical = 0x10000000u;
+  return ChunkSum(0, mem1.data(), mem1.size()) + ChunkSum(mem2_physical, mem2.data(), mem2.size());
 }
 
 bool InSnapshotDoState()
@@ -164,6 +218,24 @@ bool IsResimulating()
 void SetResimulating(bool resimulating)
 {
   s_resimulating.store(resimulating, std::memory_order_relaxed);
+}
+
+void NoteStateSection(const char* name)
+{
+  if (!t_section_thread)
+    return;
+  const int mode = s_section_mode.load(std::memory_order_acquire);
+  if (mode == 0)
+    return;
+  const auto now = std::chrono::steady_clock::now();
+  const double elapsed = std::chrono::duration<double, std::milli>(now - s_section_last).count();
+  s_section_last = now;
+  (mode == 1 ? s_save_section_ms : s_load_section_ms)[name] += elapsed;
+}
+
+void SetFinalResimFrame(bool final_frame)
+{
+  s_final_resim_frame.store(final_frame, std::memory_order_relaxed);
 }
 
 SnapshotScope::SnapshotScope()
@@ -193,6 +265,7 @@ void SnapshotRing::Forget(Slot* slot)
     Cow::Drop(slot->cow_id);
   slot->cow_id = 0;
   slot->frame = -1;
+  slot->video_capture.reset();
 }
 
 bool SnapshotRing::UseCow(Core::System& system, bool* armed_now)
@@ -266,6 +339,8 @@ u64 s_probe_saves = 0;
 
 bool SnapshotRing::Save(Core::System& system, s64 frame)
 {
+  const auto save_entry = std::chrono::steady_clock::now();
+  VideoCommon_SyncForSave();
   const auto probe_start = std::chrono::steady_clock::now();
   struct ProbeTimer
   {
@@ -293,9 +368,29 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
   const auto buffers_before = buffers();
 
   const auto t0 = std::chrono::steady_clock::now();
+  const bool timed = Diag::SnapTime();
   {
     SnapshotScope scope;
+    if (timed)
+      BeginStateSections(1);
+    if (VideoCommon_UsesQueuedCapture())
+    {
+      slot->video_capture = std::make_shared<RollbackVideoCapture>();
+      VideoCommon_SetSaveCapture(slot->video_capture);
+    }
+    else
+    {
+      VideoCommon_SetRollbackTmem(&slot->tmem);
+    }
     slot->state_size = State::SaveToBufferForRollback(system, slot->state);
+    VideoCommon_SetRollbackTmem(nullptr);
+    VideoCommon_SetSaveCapture(nullptr);
+    slot->tmem_in_state = false;
+    if (timed)
+    {
+      EndStateSections();
+      ++s_section_saves;
+    }
   }
   const auto t1 = std::chrono::steady_clock::now();
   const auto ms = [](auto from, auto to) {
@@ -321,7 +416,9 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
     if (Diag::SnapTime())
       Diag::AddSnapshotSave(ms(t0, t1), ms(t1, t2), ms(t2, std::chrono::steady_clock::now()));
   }
+  const auto memory_end = std::chrono::steady_clock::now();
   slot->l1_cache.assign(memory.GetL1Cache(), memory.GetL1Cache() + memory.GetL1CacheSize());
+  const auto cache_end = std::chrono::steady_clock::now();
   slot->frame = frame;
 
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system))
@@ -334,6 +431,23 @@ bool SnapshotRing::Save(Core::System& system, s64 frame)
         oldest = std::min(oldest, other.nand_journal_mark);
     }
     nand->JournalTrim(oldest);
+  }
+  if (timed)
+  {
+    s_save_wait_ms += ms(save_entry, probe_start);
+    s_save_setup_ms += ms(probe_start, t0);
+    s_save_state_ms += ms(t0, t1);
+    s_save_memory_ms += ms(t1, memory_end);
+    s_save_cache_ms += ms(memory_end, cache_end);
+    const auto save_end = std::chrono::steady_clock::now();
+    s_save_finish_ms += ms(cache_end, save_end);
+    ++s_timed_saves;
+    const int kind = IsResimulating() ? 1 : 0;
+    s_kind_wait_ms[kind] += ms(save_entry, probe_start);
+    s_kind_state_ms[kind] += ms(t0, t1);
+    s_kind_memory_ms[kind] += ms(t1, memory_end);
+    s_kind_total_ms[kind] += ms(save_entry, save_end);
+    ++s_kind_saves[kind];
   }
   return armed_now || buffers() != buffers_before;
 }
@@ -351,21 +465,33 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
     ERROR_LOG_FMT(CORE, "Rollback: no snapshot for frame {}", frame);
     return false;
   }
+  const auto drain_start = std::chrono::steady_clock::now();
+  VideoCommon_DrainForLoad();
 
   const auto start = std::chrono::steady_clock::now();
   auto& memory = system.GetMemory();
   std::unordered_set<u32> changed_pages;
+  auto memory_done = start;
   if (slot->cow_id != 0)
   {
     std::vector<u32> changed_blocks;
     if (!Cow::Restore(slot->cow_id, [&changed_blocks](u32 physical, u32 length) {
-          for (u32 offset = 0; offset < length; offset += static_cast<u32>(RESTORE_PAGE))
-            changed_blocks.push_back(physical + offset);
+          const u32 first = physical & ~static_cast<u32>(RESTORE_PAGE - 1);
+          const u32 step = static_cast<u32>(RESTORE_PAGE);
+          for (u32 block = first; block < physical + length; block += step)
+          {
+            if (changed_blocks.empty() || changed_blocks.back() != block)
+              changed_blocks.push_back(block);
+          }
         }))
     {
       ERROR_LOG_FMT(CORE, "Rollback: the copy-on-write snapshot for frame {} is gone", frame);
       return false;
     }
+    memory_done = std::chrono::steady_clock::now();
+    std::sort(changed_blocks.begin(), changed_blocks.end());
+    changed_blocks.erase(std::unique(changed_blocks.begin(), changed_blocks.end()),
+                         changed_blocks.end());
     auto& jit = system.GetJitInterface();
     for (const u32 physical : changed_blocks)
     {
@@ -381,20 +507,37 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   }
   std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
   ForgetLearnedJitAddresses(system, changed_pages);
+  const auto jit_done = std::chrono::steady_clock::now();
 
   bool ok;
   {
     SnapshotScope scope;
     VideoCommon_SetSnapshotRedisplays(redisplay);
+    const bool timed_load = Diag::SnapTime();
+    if (timed_load)
+      BeginStateSections(2);
+    if (slot->video_capture)
+      VideoCommon_SetLoadCapture(slot->video_capture);
+    else
+      VideoCommon_SetRollbackTmem(slot->tmem_in_state ? nullptr : &slot->tmem);
     ok = State::LoadFromBufferForRollback(
         system, std::span<u8>(slot->state.data(), slot->state_size));
+    VideoCommon_SetRollbackTmem(nullptr);
+    VideoCommon_SetLoadCapture(nullptr);
+    if (timed_load)
+    {
+      EndStateSections();
+      ++s_section_loads;
+    }
     VideoCommon_SetSnapshotRedisplays(false);
   }
+  const auto state_done = std::chrono::steady_clock::now();
   if (!ok)
   {
     ERROR_LOG_FMT(CORE, "Rollback: snapshot for frame {} did not load", frame);
     return false;
   }
+  VideoCommon_ResetSkipForLoad();
   if (IOS::HLE::FS::HostFileSystem* nand = HostNand(system); nand && nand->TakeJournalError())
   {
     ERROR_LOG_FMT(CORE, "Rollback: the NAND could not be restored to frame {}", frame);
@@ -409,9 +552,110 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   m_next = (static_cast<std::size_t>(slot - m_slots.data()) + 1) % m_slots.size();
   if (Diag::SnapTime())
   {
-    Diag::AddRingLoad(
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
-        changed_pages.size());
+    const auto load_done = std::chrono::steady_clock::now();
+    const auto elapsed_ms = [](auto from, auto to) {
+      return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    Diag::AddRingLoad(elapsed_ms(start, load_done), changed_pages.size());
+
+    static double s_drain_ms = 0, s_memory_ms = 0, s_jit_ms = 0, s_state_ms = 0, s_finish_ms = 0;
+    static u64 s_timed_loads = 0;
+    static Cow::Counters s_logged_counters;
+    s_drain_ms += elapsed_ms(drain_start, start);
+    s_memory_ms += elapsed_ms(start, memory_done);
+    s_jit_ms += elapsed_ms(memory_done, jit_done);
+    s_state_ms += elapsed_ms(jit_done, state_done);
+    s_finish_ms += elapsed_ms(state_done, load_done);
+    if (++s_timed_loads % 20 == 0)
+    {
+      const Cow::Counters now = Cow::GetCounters();
+      const Cow::Counters& before = s_logged_counters;
+      const double saves = static_cast<double>(std::max<u64>(now.saves - before.saves, 1));
+      const double loads = static_cast<double>(std::max<u64>(now.loads - before.loads, 1));
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Load parts over 20 loads, ms each: graphics drain {:.3f}, memory {:.3f} "
+                     "(restore {:.3f}, settle {:.3f}, hot page copy {:.3f}, {:.0f} hot pages "
+                     "kept instead of copied), compiled code {:.3f}, device state {:.3f}, "
+                     "finish {:.3f}",
+                     s_drain_ms / 20, s_memory_ms / 20,
+                     (now.load_restore_ns - before.load_restore_ns) / loads / 1e6,
+                     (now.load_settle_ns - before.load_settle_ns) / loads / 1e6,
+                     (now.load_copy_ns - before.load_copy_ns) / loads / 1e6,
+                     (now.pages_shared_on_load - before.pages_shared_on_load) / loads,
+                     s_jit_ms / 20, s_state_ms / 20, s_finish_ms / 20);
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Save parts over {:.0f} saves, each: compare pass {:.3f} ms, copy pass "
+                     "{:.3f} ms, {:.0f} hot pages, {:.0f} compared, {:.0f} changed, {:.0f} "
+                     "skipped by write marks, {:.0f} spot-checked; {} changes without a mark "
+                     "in total",
+                     saves, (now.save_settle_ns - before.save_settle_ns) / saves / 1e6,
+                     (now.save_copy_ns - before.save_copy_ns) / saves / 1e6,
+                     (now.hot_pages_at_save - before.hot_pages_at_save) / saves,
+                     (now.hot_pages_compared - before.hot_pages_compared) / saves,
+                     (now.hot_pages_changed - before.hot_pages_changed) / saves,
+                     (now.hot_pages_skipped - before.hot_pages_skipped) / saves,
+                     (now.hot_pages_spot_checked - before.hot_pages_spot_checked) / saves,
+                     now.changes_without_mark);
+      static u64 s_logged_rerun_boundaries = 0, s_logged_live_boundaries = 0;
+      u64 skipping_ns = 0, drawing_ns = 0;
+      VideoCommon_TakeMainThreadCommandTime(&skipping_ns, &drawing_ns);
+      const u64 rerun_frames = s_rerun_boundaries - s_logged_rerun_boundaries;
+      const u64 live_frames = s_live_boundaries - s_logged_live_boundaries;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Command reading on the main thread: {:.3f} ms per frame while not drawing "
+                     "({} frames), {:.3f} ms per frame while drawing ({} frames)",
+                     skipping_ns / 1e6 / static_cast<double>(std::max<u64>(rerun_frames, 1)),
+                     rerun_frames,
+                     drawing_ns / 1e6 / static_cast<double>(std::max<u64>(live_frames, 1)),
+                     live_frames);
+      const RollbackTmemCounts tmem = TexDecoder_TakeTmemCounts();
+      const double frames = static_cast<double>(std::max<u64>(rerun_frames + live_frames, 1));
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Texture memory: {:.2f} palette loads and {:.2f} preloads per frame, {:.2f} "
+                     "pages copied per save, {:.2f} pages put back per load",
+                     tmem.palette_loads / frames, tmem.preloads / frames,
+                     tmem.pages_copied_on_save / saves, tmem.pages_put_back_on_load / 20.0);
+      const double saves_timed = static_cast<double>(std::max<u64>(s_timed_saves, 1));
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Save whole over {} saves, ms each: graphics wait {:.3f}, setup {:.3f}, "
+                     "device state {:.3f}, memory {:.3f}, cache copy {:.3f}, finish {:.3f}, "
+                     "{:.0f} pages shared instead of copied",
+                     s_timed_saves, s_save_wait_ms / saves_timed, s_save_setup_ms / saves_timed,
+                     s_save_state_ms / saves_timed, s_save_memory_ms / saves_timed,
+                     s_save_cache_ms / saves_timed, s_save_finish_ms / saves_timed,
+                     (now.pages_shared - before.pages_shared) / saves);
+      const auto kind_each = [](const double* totals, int kind) {
+        return totals[kind] / static_cast<double>(std::max<u64>(s_kind_saves[kind], 1));
+      };
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Saves by kind, ms each: normal frames ({}) total {:.3f}, graphics wait "
+                     "{:.3f}, device state {:.3f}, memory {:.3f}; re-run frames ({}) total {:.3f}, "
+                     "graphics wait {:.3f}, device state {:.3f}, memory {:.3f}",
+                     s_kind_saves[0], kind_each(s_kind_total_ms, 0), kind_each(s_kind_wait_ms, 0),
+                     kind_each(s_kind_state_ms, 0), kind_each(s_kind_memory_ms, 0),
+                     s_kind_saves[1], kind_each(s_kind_total_ms, 1), kind_each(s_kind_wait_ms, 1),
+                     kind_each(s_kind_state_ms, 1), kind_each(s_kind_memory_ms, 1));
+      for (int kind = 0; kind < 2; ++kind)
+      {
+        s_kind_wait_ms[kind] = s_kind_state_ms[kind] = s_kind_memory_ms[kind] =
+            s_kind_total_ms[kind] = 0;
+        s_kind_saves[kind] = 0;
+      }
+      NOTICE_LOG_FMT(ROLLBACK, "Save device-state sections, ms each: {}",
+                     DescribeStateSections(s_save_section_ms, s_section_saves));
+      NOTICE_LOG_FMT(ROLLBACK, "Load device-state sections, ms each: {}",
+                     DescribeStateSections(s_load_section_ms, s_section_loads));
+      s_save_wait_ms = s_save_setup_ms = s_save_state_ms = s_save_memory_ms = s_save_cache_ms =
+          s_save_finish_ms = 0;
+      s_timed_saves = 0;
+      s_save_section_ms.clear();
+      s_load_section_ms.clear();
+      s_section_saves = s_section_loads = 0;
+      s_logged_rerun_boundaries = s_rerun_boundaries;
+      s_logged_live_boundaries = s_live_boundaries;
+      s_logged_counters = now;
+      s_drain_ms = s_memory_ms = s_jit_ms = s_state_ms = s_finish_ms = 0;
+    }
   }
   return true;
 }
@@ -420,6 +664,7 @@ bool SnapshotRing::Capture(Core::System& system, MachineImage* image, bool stop_
 {
   Common::UniqueBuffer<u8> state;
   std::size_t state_size;
+  VideoCommon_SyncGpu();
   {
     SnapshotScope scope;
     state_size = State::SaveToBufferForRollback(system, state);
@@ -467,6 +712,7 @@ bool SnapshotRing::LoadMachineImage(Core::System& system, MachineImage image, s6
   slot->l1_cache = std::move(image.l1_cache);
   slot->frame = frame;
   slot->nand_journal_mark = 0;
+  slot->tmem_in_state = true;
   return LoadSlot(system, frame, true);
 }
 
@@ -477,7 +723,9 @@ std::optional<u64> SnapshotRing::RamChecksum(s64 frame) const
     return std::nullopt;
   if (slot->cow_id != 0)
     return Cow::Checksum(slot->cow_id);
-  return Rollback::RamChecksum(slot->mem1, slot->mem2);
+  constexpr u32 mem2_physical = 0x10000000u;
+  return ChunkSum(0, slot->mem1.data(), slot->mem1.size()) +
+         ChunkSum(mem2_physical, slot->mem2.data(), slot->mem2.size());
 }
 
 std::span<const u8> SnapshotRing::LastState() const
@@ -616,9 +864,6 @@ std::atomic<bool> s_vi_pending{false};
 std::atomic<bool> s_vi_tail{false};
 std::atomic<bool> s_vi_guard_requested{false};
 bool s_hook_seen = false;
-bool s_hook_since_boundary = false;
-bool s_skip_render_on = false;
-bool s_skip_off_at_hook = false;
 u64 s_hook_hits = 0;
 u64 s_tail_steps = 0;
 
@@ -635,6 +880,77 @@ struct ViWindow
 };
 ViWindow s_vi_window;
 
+constexpr double FRAME_BUDGET_MS = 1000.0 / 59.94;
+constexpr std::size_t FRAME_WORK_DEPTHS = 5;
+
+struct FrameWorkByDepth
+{
+  u64 frames = 0;
+  u64 over_budget = 0;
+  double total_ms = 0;
+  double max_ms = 0;
+};
+
+struct FrameWork
+{
+  std::array<FrameWorkByDepth, FRAME_WORK_DEPTHS> in_fights{};
+  FrameWorkByDepth outside_fights{};
+};
+
+FrameWork s_frame_work;
+std::chrono::steady_clock::time_point s_work_start{};
+u64 s_work_rerun_stops_at_start = 0;
+std::chrono::nanoseconds s_boundary_waited{};
+std::chrono::nanoseconds s_work_waited_at_start{};
+double s_work_slept_at_start = 0.0;
+bool s_boundary_in_fight = false;
+bool s_drawing_skipped = false;
+bool s_work_in_fight = false;
+
+void AddFrameWork(FrameWorkByDepth& bucket, double work_ms)
+{
+  ++bucket.frames;
+  if (work_ms > FRAME_BUDGET_MS)
+    ++bucket.over_budget;
+  bucket.total_ms += work_ms;
+  bucket.max_ms = std::max(bucket.max_ms, work_ms);
+}
+
+void NoteFrameWork(std::chrono::steady_clock::time_point work_end, u64 rerun_stops,
+                   double slept_ms)
+{
+  if (s_work_start != std::chrono::steady_clock::time_point{} && Orca::Online::Enabled())
+  {
+    const double waited_ms =
+        std::chrono::duration<double, std::milli>(s_boundary_waited - s_work_waited_at_start)
+            .count();
+    const double throttled_ms = std::max(0.0, slept_ms - s_work_slept_at_start);
+    const double work_ms =
+        std::chrono::duration<double, std::milli>(work_end - s_work_start).count() - waited_ms -
+        throttled_ms;
+    const u64 depth = rerun_stops - s_work_rerun_stops_at_start;
+    if (s_work_in_fight)
+    {
+      AddFrameWork(s_frame_work.in_fights[std::min<u64>(depth, FRAME_WORK_DEPTHS - 1)],
+                   work_ms);
+    }
+    else
+    {
+      AddFrameWork(s_frame_work.outside_fights, work_ms);
+    }
+  }
+}
+
+std::string DescribeFrameWorkBucket(const FrameWorkByDepth& bucket)
+{
+  if (bucket.frames == 0)
+    return "none";
+  return fmt::format("{} frames, {:.2f} ms avg, {:.2f} max, {} over {:.1f} ms ({:.2f}%)",
+                     bucket.frames, bucket.total_ms / bucket.frames, bucket.max_ms,
+                     bucket.over_budget, FRAME_BUDGET_MS,
+                     100.0 * bucket.over_budget / bucket.frames);
+}
+
 bool EnvOff(const char* name)
 {
   const char* env = std::getenv(name);
@@ -647,9 +963,55 @@ bool ViBoundaryEnabled()
     const char* env = std::getenv("ORCA_VI_BOUNDARY");
     return !(env && *env == '0');
   }();
-  return on && Orca::Online::Enabled();
+  static const bool test_offline = [] {
+    const char* env = std::getenv("ORCA_TEST_VI_BOUNDARY");
+    return env && *env == '1' && Orca::SessionActive();
+  }();
+  return on && (Orca::Online::Enabled() || test_offline);
 }
 void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi);
+}
+
+void NoteBoundaryWait(std::chrono::nanoseconds waited)
+{
+  s_boundary_waited += waited;
+}
+
+void SlowFrameShare(u64* frames, u64* over_budget)
+{
+  *frames = s_frame_work.in_fights[1].frames + s_frame_work.in_fights[2].frames;
+  *over_budget = s_frame_work.in_fights[1].over_budget + s_frame_work.in_fights[2].over_budget;
+}
+
+std::string DescribeFrameWork()
+{
+  static constexpr std::array<const char*, FRAME_WORK_DEPTHS> names = {
+      "no rollback", "1-frame rollbacks", "2-frame rollbacks", "3-frame rollbacks",
+      "4 or more frames"};
+  std::string text = "frame work in fights:";
+  for (std::size_t depth = 0; depth < FRAME_WORK_DEPTHS; ++depth)
+  {
+    text += fmt::format(" {}: {};", names[depth],
+                        DescribeFrameWorkBucket(s_frame_work.in_fights[depth]));
+  }
+  text += fmt::format(" outside fights: {}", DescribeFrameWorkBucket(s_frame_work.outside_fights));
+  return text;
+}
+
+bool BoundaryInFight()
+{
+  return s_boundary_in_fight;
+}
+
+bool DrawingSkipped()
+{
+  return s_drawing_skipped;
+}
+
+void ResetFrameWork()
+{
+  s_frame_work = FrameWork{};
+  s_work_start = std::chrono::steady_clock::time_point{};
 }
 
 bool ViBoundaryActive()
@@ -723,6 +1085,7 @@ struct LoadProbe
   std::chrono::steady_clock::time_point last_end{};
   u64 resim_stops = 0;
   Cow::Counters cow{};
+  GpuWorkProbe::Totals gpu{};
   int lines = 0;
 };
 LoadProbe s_load_probe;
@@ -735,6 +1098,7 @@ void ProbeField(Core::System& system, std::chrono::steady_clock::time_point thro
 {
   LoadProbe& p = s_load_probe;
   const Cow::Counters cow = Cow::GetCounters();
+  const GpuWorkProbe::Totals gpu = GpuWorkProbe::Read();
   const double save_ms = std::exchange(s_probe_save_ms, 0.0);
   const u64 saves = std::exchange(s_probe_saves, 0);
   if (p.last_end != std::chrono::steady_clock::time_point{} && p.lines < LOAD_PROBE_MAX_LINES)
@@ -756,17 +1120,78 @@ void ProbeField(Core::System& system, std::chrono::steady_clock::time_point thro
       NOTICE_LOG_FMT(ROLLBACK,
                      "Load probe: field {} in {}: {:.1f} ms total, emulation {:.1f} ms, boundary "
                      "{:.1f} ms, snapshot saves {:.1f} ms ({} saves), {} frames resimulated, "
-                     "{} write faults, {} pages copied{}",
+                     "{} write faults, {} pages copied{}; {}",
                      field, scene.empty() ? "?" : scene, emulate_ms + boundary_ms, emulate_ms,
                      boundary_ms, save_ms, saves, resim_stops - p.resim_stops,
                      cow.faults - p.cow.faults, cow.pages_copied - p.cow.pages_copied,
-                     StageDiscReal() ? ", real disc speed" : "");
+                     StageDiscReal() ? ", real disc speed" : "",
+                     GpuWorkProbe::Describe(p.gpu, gpu));
     }
   }
   p.last_end = step_end;
   p.resim_stops = resim_stops;
   p.cow = cow;
+  p.gpu = gpu;
 }
+}
+
+namespace
+{
+bool s_early_armed = false;
+std::chrono::steady_clock::time_point s_early_frame_start{};
+std::chrono::steady_clock::time_point s_early_due{};
+
+std::chrono::microseconds EarlyReadOffset()
+{
+  static const std::chrono::microseconds offset = [] {
+    const char* env = std::getenv("ORCA_EARLY_READ_MS");
+    const double ms = env && *env ? std::clamp(std::atof(env), 0.0, 15.0) : 5.0;
+    return std::chrono::microseconds(static_cast<s64>(ms * 1000));
+  }();
+  return offset;
+}
+
+void ArmEarlyRead()
+{
+  s_early_armed = OnlineMatch::EarlyReadWanted();
+  if (!s_early_armed)
+    return;
+  s_early_frame_start = std::chrono::steady_clock::now();
+  s_early_due = s_early_frame_start + EarlyReadOffset();
+}
+
+void FireEarlyRead(std::chrono::steady_clock::time_point now)
+{
+  s_early_armed = false;
+  if (IsResimulating())
+    return;
+  HostFloatScope host_float(Core::System::GetInstance().GetPPCState());
+  OnlineMatch::OnEarlyRead(ReadLocalPad,
+                           std::chrono::duration<double, std::milli>(now - s_early_frame_start)
+                               .count());
+}
+
+void EarlyReadBeforeBoundary(bool wait_until_due)
+{
+  if (!s_early_armed)
+    return;
+  if (wait_until_due)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < s_early_due)
+      std::this_thread::sleep_until(s_early_due);
+  }
+  FireEarlyRead(std::chrono::steady_clock::now());
+}
+}
+
+void EarlyReadCheck()
+{
+  if (!s_early_armed)
+    return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= s_early_due)
+    FireEarlyRead(now);
 }
 
 void RunPendingViBoundary(Core::System& system)
@@ -801,6 +1226,9 @@ void RunPendingViBoundary(Core::System& system)
   }
   static const bool throttle_off = EnvOff("ORCA_VI_THROTTLE");
   const auto throttle_start = std::chrono::steady_clock::now();
+  const double slept_before_throttle = system.GetCoreTiming().ThrottleSleptMs();
+  if (!resimulating)
+    EarlyReadBeforeBoundary(!throttle_off);
   if (!resimulating && !throttle_off)
     system.GetCoreTiming().ThrottleForBoundary(static_cast<s64>(ticks));
   const auto step_start = std::chrono::steady_clock::now();
@@ -808,9 +1236,20 @@ void RunPendingViBoundary(Core::System& system)
     const Core::CPUThreadGuard guard(system);
     ProcessBoundary(guard, true);
   }
+  InputAge::Resumed();
+  if (IsResimulating())
+    s_early_armed = false;
+  else
+    ArmEarlyRead();
   if (resimulating)
     return;
   const auto step_end = std::chrono::steady_clock::now();
+  NoteFrameWork(throttle_start, s_resim_stops, slept_before_throttle);
+  s_work_start = step_start;
+  s_work_slept_at_start = system.GetCoreTiming().ThrottleSleptMs();
+  s_work_rerun_stops_at_start = s_resim_stops;
+  s_work_waited_at_start = s_boundary_waited;
+  s_work_in_fight = s_boundary_in_fight;
   ProbeField(system, throttle_start, step_start, step_end, s_resim_stops, field);
   ViWindow& w = s_vi_window;
   if (w.fields == 0)
@@ -864,18 +1303,17 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     if (!s_hook_seen)
       NOTICE_LOG_FMT(ROLLBACK, "Frame boundary: at the screen refresh from the next field");
     s_hook_seen = true;
-    s_hook_since_boundary = true;
-    if (s_skip_off_at_hook)
-    {
-      VideoCommon_SetSkipRender(false);
-      s_skip_render_on = false;
-      s_skip_off_at_hook = false;
-    }
     if (!IsResimulating())
       ++s_hook_hits;
     return;
   }
+  EarlyReadBeforeBoundary(false);
   ProcessBoundary(guard, false);
+  InputAge::Resumed();
+  if (IsResimulating())
+    s_early_armed = false;
+  else
+    ArmEarlyRead();
 }
 
 namespace
@@ -967,20 +1405,22 @@ void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi)
       Orca::Perf::NoteScene(Orca::JitWarm::SceneIsMatch(guard));
   }
 
-  const bool skip_render = IsResimulating() || Orca::TestSkipRender();
-  if (at_vi && !skip_render && s_skip_render_on && !s_hook_since_boundary)
-  {
-    s_skip_off_at_hook = true;
-  }
-  else
-  {
-    VideoCommon_SetSkipRender(skip_render);
-    s_skip_render_on = skip_render;
-    s_skip_off_at_hook = false;
-  }
-  if (at_vi)
-    s_hook_since_boundary = false;
+  const bool rerunning = IsResimulating();
+  static const u64 skip_draw_to = [] {
+    const char* env = std::getenv("ORCA_TEST_SKIP_DRAW_TO");
+    return env && *env ? static_cast<u64>(std::strtoull(env, nullptr, 10)) : u64{0};
+  }();
+  const bool test_skip = Orca::TestSkipRender() || s_live_boundaries < skip_draw_to;
+  s_drawing_skipped = rerunning || test_skip;
+  const bool final_rerun = rerunning && s_final_resim_frame.load(std::memory_order_relaxed);
+  ++(rerunning && !final_rerun ? s_rerun_boundaries : s_live_boundaries);
+  VideoCommon_RequestSkipRender(rerunning || test_skip);
+  if (final_rerun && !test_skip)
+    VideoCommon_ResumeAtNextFrame();
+  VideoCommon_SetPresentSuppressed(rerunning || test_skip);
   s_frame_shown = !IsResimulating();
+  if (Orca::Online::Enabled() && !IsResimulating())
+    s_boundary_in_fight = Orca::JitWarm::SceneIsMatch(guard).value_or(false);
   if (Orca::SessionActive())
     Orca::Activity::OnBoundary(!IsResimulating());
   s_frame_start_ticks = guard.GetSystem().GetCoreTiming().GetTicks();

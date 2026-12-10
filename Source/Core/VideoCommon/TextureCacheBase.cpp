@@ -42,6 +42,7 @@
 #include "VideoCommon/Assets/TextureAssetUtils.h"
 #include "VideoCommon/BPMemory.h"
 #include "VideoCommon/FramebufferManager.h"
+#include "VideoCommon/GpuWorkProbe.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/FBInfo.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModActionData.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModManager.h"
@@ -1637,6 +1638,7 @@ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
     const int safety_color_sample_size, VideoCommon::CustomTextureData* custom_texture_data,
     const bool custom_arbitrary_mipmaps, bool skip_texture_dump)
 {
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::TextureLoads);
 #ifdef __APPLE__
   const bool no_mips = g_ActiveConfig.bNoMipmapping;
 #else
@@ -1845,7 +1847,7 @@ RcTcacheEntry TextureCacheBase::GetXFBTexture(u32 address, u32 width, u32 height
 
   auto& system = Core::System::GetInstance();
   auto& memory = system.GetMemory();
-  const u8* src_data = memory.GetPointerForRange(address, total_size);
+  const u8* src_data = memory.GetPointerForRangeReadOnly(address, total_size);
   if (!src_data)
   {
     ERROR_LOG_FMT(VIDEO, "Trying to load XFB texture from invalid address {:#010x}", address);
@@ -2153,6 +2155,7 @@ void TextureCacheBase::CopyRenderTargetToTexture(
     float gamma, bool clamp_top, bool clamp_bottom,
     const CopyFilterCoefficients::Values& filter_coefficients)
 {
+  const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::EfbCopies);
   // Emulation methods:
   //
   // - EFB to RAM:
@@ -2219,6 +2222,8 @@ void TextureCacheBase::CopyRenderTargetToTexture(
   static const bool s_orca_session = Orca::SessionActive();
   if (s_orca_session)
     copy_to_ram = false;
+  const bool allow_guest_ram_write =
+      !(s_orca_session && Core::System::GetInstance().IsDualCoreMode());
 
   // tex_w and tex_h are the native size of the texture in the GC memory.
   // The size scaled_* represents the emulated texture. Those differ
@@ -2277,7 +2282,7 @@ void TextureCacheBase::CopyRenderTargetToTexture(
 
   if (VideoCommon_IsSkippingRender())
   {
-    if (!copy_to_ram)
+    if (!copy_to_ram && allow_guest_ram_write)
     {
       if (is_xfb_copy)
         UninitializeXFBMemory(dst, dstStride, bytes_per_row, num_blocks_y);
@@ -2455,7 +2460,7 @@ void TextureCacheBase::CopyRenderTargetToTexture(
       }
     }
   }
-  else
+  else if (allow_guest_ram_write)
   {
     if (is_xfb_copy)
     {
@@ -3283,7 +3288,7 @@ u64 TCacheEntry::CalculateHash() const
   // FIXME: textures from tmem won't get the correct hash.
   auto& system = Core::System::GetInstance();
   auto& memory = system.GetMemory();
-  u8* ptr = memory.GetPointerForRange(addr, size_in_bytes);
+  const u8* ptr = memory.GetPointerForRangeReadOnly(addr, size_in_bytes);
   if (memory_stride == bytes_per_row)
   {
     return Common::GetHash64(ptr, size_in_bytes, hash_sample_size);

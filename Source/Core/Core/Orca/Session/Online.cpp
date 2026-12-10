@@ -119,8 +119,9 @@ std::string ModKeyParts(const Profile& profile)
 {
   const Mod::ModInfo& mod = *profile.mod;
   const std::string disc = Env("ORCA_DISC_SHA1");
-  std::string parts = fmt::format("orca2|{}|api={}|tree={}|sd={}|disc={}|sys=",
-                                  Common::GetScmRevGitStr(), Mod::ENGINE_API, mod.tree.hash,
+  std::string parts = fmt::format("orca2|{}|{}|api={}|tree={}|sd={}|disc={}|sys=",
+                                  Common::GetScmRevGitStr(), Common::GetScmDescStr(),
+                                  Mod::ENGINE_API, mod.tree.hash,
                                   mod.sd_image_hash.empty() ? "-" : mod.sd_image_hash,
                                   disc.empty() ? "-" : disc);
   std::vector<std::pair<std::string, u16>> ini_games{{profile.game_id, profile.revision}};
@@ -169,7 +170,8 @@ std::string CompatibilityKeyParts()
 {
   if (const Profile* profile = ActiveProfile(); profile && profile->mod)
     return ModKeyParts(*profile);
-  std::string parts = fmt::format("orca|{}|", Common::GetScmRevGitStr());
+  std::string parts =
+      fmt::format("orca|{}|{}|", Common::GetScmRevGitStr(), Common::GetScmDescStr());
   if (const Profile* profile = ActiveProfile())
   {
     parts += fmt::format("{}|{}|", profile->game_id, profile->revision);
@@ -328,6 +330,7 @@ std::optional<std::string> s_join_request;
 std::optional<std::string> s_host_request;
 bool s_leave_request = false;
 std::optional<int> s_chosen_delay;
+bool s_chosen_delay_automatic = false;
 std::atomic<bool> s_direct_wanted{true};
 std::atomic<RecordChoice> s_record_choice{RecordChoice::Auto};
 }
@@ -481,6 +484,8 @@ void SetRecordChoice(RecordChoice choice)
 
 bool RecordWanted()
 {
+  if (LocalRoom())
+    return Seat() == 0;
   const RecordChoice choice = s_record_choice;
   if (choice == RecordChoice::Off || !Status::Cap(Status::RECORD_CAP))
     return false;
@@ -490,16 +495,23 @@ bool RecordWanted()
   return choice == RecordChoice::On || room->Queue() == "ranked";
 }
 
-void SetChosenDelay(std::optional<int> frames)
+void SetChosenDelay(std::optional<int> frames, bool automatic)
 {
   std::lock_guard lock(s_request_mutex);
   s_chosen_delay = frames;
+  s_chosen_delay_automatic = frames && automatic;
 }
 
 std::optional<int> ChosenDelay()
 {
   std::lock_guard lock(s_request_mutex);
   return s_chosen_delay;
+}
+
+bool ChosenDelayIsAutomatic()
+{
+  std::lock_guard lock(s_request_mutex);
+  return s_chosen_delay_automatic;
 }
 
 namespace
@@ -515,6 +527,8 @@ std::atomic<int> s_hud_names{-1};
 std::atomic<bool> s_corner_sprite{true};
 std::atomic<bool> s_corner_fps{true};
 std::atomic<bool> s_corner_ping{true};
+std::atomic<bool> s_stall_raise{true};
+std::atomic<int> s_start_ping{-1};
 std::atomic<bool> s_frame_ms{false};
 
 void TakeLobbyLine(const std::string& line)
@@ -528,15 +542,24 @@ void TakeLobbyLine(const std::string& line)
       s_show_ping.store(on == 1, std::memory_order_relaxed);
     return;
   }
-  if (cmd == "cornersprite" || cmd == "cornerfps" || cmd == "framems" || cmd == "cornerping")
+  if (cmd == "cornersprite" || cmd == "cornerfps" || cmd == "framems" || cmd == "cornerping" ||
+      cmd == "stallraise")
   {
     std::atomic<bool>& flag = cmd == "cornersprite" ? s_corner_sprite :
                               cmd == "cornerfps"    ? s_corner_fps :
                               cmd == "framems"      ? s_frame_ms :
+                              cmd == "stallraise"   ? s_stall_raise :
                                                       s_corner_ping;
     int on = -1;
     if (in >> on && (on == 0 || on == 1))
       flag.store(on == 1, std::memory_order_relaxed);
+    return;
+  }
+  if (cmd == "startping")
+  {
+    int ms = -1;
+    if (in >> ms && ms > 0 && ms < 5000)
+      s_start_ping.store(ms, std::memory_order_relaxed);
     return;
   }
   if (cmd == "names")
@@ -660,6 +683,34 @@ std::optional<AutoDelayRequest> TakeAutoDelayRequest()
   return std::exchange(s_auto_delay_request, std::nullopt);
 }
 
+std::optional<int> TakeStartPing()
+{
+  EnsureLobbyReader();
+  static bool s_env_read = false;
+  if (!s_env_read)
+  {
+    s_env_read = true;
+    if (const char* env = std::getenv("ORCA_START_PING"); env && *env)
+    {
+      const int ms = std::atoi(env);
+      if (ms > 0 && ms < 5000)
+        s_start_ping.store(ms, std::memory_order_relaxed);
+    }
+  }
+  const int ms = s_start_ping.exchange(-1, std::memory_order_relaxed);
+  return ms > 0 ? std::optional<int>(ms) : std::nullopt;
+}
+
+int TournamentBestOf()
+{
+  static const int best_of = [] {
+    const char* env = std::getenv("ORCA_TOURNAMENT");
+    const std::string value = env ? env : "";
+    return value == "3" ? 3 : value == "5" ? 5 : 0;
+  }();
+  return best_of;
+}
+
 std::optional<int> TakeRollbackRequest()
 {
   EnsureLobbyReader();
@@ -702,6 +753,12 @@ bool ShowCornerPing()
 {
   EnsureLobbyReader();
   return s_corner_ping.load(std::memory_order_relaxed);
+}
+
+bool StallRaise()
+{
+  EnsureLobbyReader();
+  return s_stall_raise.load(std::memory_order_relaxed);
 }
 
 bool ShowFrameMs()

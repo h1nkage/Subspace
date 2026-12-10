@@ -91,7 +91,9 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     }
   }
 
-  FlushPipeline();
+  const bool skip_render = VideoCommon_IsSkippingRender();
+  if (!skip_render)
+    FlushPipeline();
 
   ((u32*)&bpmem)[bp.address] = bp.newvalue;
 
@@ -108,7 +110,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
       pixel_shader_manager.SetGenModeChanged();
 
     // Only call SetGenerationMode when cull mode changes.
-    if (bp.changes & 0xC000)
+    if (!skip_render && (bp.changes & 0xC000))
       SetGenerationMode();
     return;
   case BPMEM_IND_MTXA:  // Index Matrix Changed
@@ -146,7 +148,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   case BPMEM_ZMODE:  // Depth Control
     PRIM_LOG("zmode: test={}, func={}, upd={}", bpmem.zmode.test_enable, bpmem.zmode.func,
              bpmem.zmode.update_enable);
-    SetDepthMode();
+    if (!skip_render)
+      SetDepthMode();
     pixel_shader_manager.SetZModeControl();
     return;
   case BPMEM_BLENDMODE:  // Blending Control
@@ -158,7 +161,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
                bpmem.blendmode.dst_factor, bpmem.blendmode.src_factor, bpmem.blendmode.subtract,
                bpmem.blendmode.logic_mode);
 
-      SetBlendMode();
+      if (!skip_render)
+        SetBlendMode();
 
       pixel_shader_manager.SetBlendModeChanged();
     }
@@ -170,7 +174,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
       pixel_shader_manager.SetAlpha();
       pixel_shader_manager.SetDestAlphaChanged();
     }
-    if (bp.changes & 0x100)
+    if (!skip_render && (bp.changes & 0x100))
       SetBlendMode();
     return;
 
@@ -184,10 +188,13 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     case 0x02:
     {
       INCSTAT(g_stats.this_frame.num_draw_done);
-      g_texture_cache->FlushEFBCopies();
-      g_texture_cache->FlushStaleBinds();
-      g_framebuffer_manager->InvalidatePeekCache(false);
-      g_framebuffer_manager->RefreshPeekCache();
+      if (!skip_render)
+      {
+        g_texture_cache->FlushEFBCopies();
+        g_texture_cache->FlushStaleBinds();
+        g_framebuffer_manager->InvalidatePeekCache(false);
+        g_framebuffer_manager->RefreshPeekCache();
+      }
       auto& system = Core::System::GetInstance();
       if (!system.GetFifo().UseDeterministicGPUThread())
         system.GetPixelEngine().SetFinish(cycles_into_future);  // may generate interrupt
@@ -203,10 +210,13 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   case BPMEM_PE_TOKEN_ID:  // Pixel Engine Token ID
   {
     INCSTAT(g_stats.this_frame.num_token);
-    g_texture_cache->FlushEFBCopies();
-    g_texture_cache->FlushStaleBinds();
-    g_framebuffer_manager->InvalidatePeekCache(false);
-    g_framebuffer_manager->RefreshPeekCache();
+    if (!skip_render)
+    {
+      g_texture_cache->FlushEFBCopies();
+      g_texture_cache->FlushStaleBinds();
+      g_framebuffer_manager->InvalidatePeekCache(false);
+      g_framebuffer_manager->RefreshPeekCache();
+    }
     auto& system = Core::System::GetInstance();
     if (!system.GetFifo().UseDeterministicGPUThread())
     {
@@ -219,10 +229,13 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   case BPMEM_PE_TOKEN_INT_ID:  // Pixel Engine Interrupt Token ID
   {
     INCSTAT(g_stats.this_frame.num_token_int);
-    g_texture_cache->FlushEFBCopies();
-    g_texture_cache->FlushStaleBinds();
-    g_framebuffer_manager->InvalidatePeekCache(false);
-    g_framebuffer_manager->RefreshPeekCache();
+    if (!skip_render)
+    {
+      g_texture_cache->FlushEFBCopies();
+      g_texture_cache->FlushStaleBinds();
+      g_framebuffer_manager->InvalidatePeekCache(false);
+      g_framebuffer_manager->RefreshPeekCache();
+    }
     auto& system = Core::System::GetInstance();
     if (!system.GetFifo().UseDeterministicGPUThread())
     {
@@ -359,7 +372,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         //       Might also clean up some issues with games doing XFB copies they don't intend to
         //       display.
 
-        if (g_ActiveConfig.bImmediateXFB && !VideoCommon_IsSkippingRender())
+        if (g_ActiveConfig.bImmediateXFB && !VideoCommon_IsSkippingRender() &&
+            !VideoCommon_IsPresentSuppressed())
         {
           // below div two to convert from bytes to pixels - it expects width, not stride
           g_presenter->ImmediateSwap(destAddr, destStride / 2, destStride, height);
@@ -374,6 +388,9 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         }
       }
     }
+
+    if (PE_copy.copy_to_xfb == 1)
+      VideoCommon_OnXfbCopy();
 
     // Clear the rectangular region after copying it.
     if (PE_copy.clear && !VideoCommon_IsSkippingRender())
@@ -418,6 +435,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
 
     auto& memory = system.GetMemory();
     memory.CopyFromEmu(s_tex_mem.data() + tmem_addr, addr, tmem_transfer_count);
+    TexDecoder_MarkTmemDirty(tmem_addr, tmem_transfer_count);
+    TexDecoder_NoteTmemLoad(true);
 
     if (OpcodeDecoder::g_record_fifo_data)
       system.GetFifoRecorder().UseMemory(addr, tmem_transfer_count, MemoryUpdate::Type::TMEM);
@@ -455,7 +474,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     if (bp.changes)
     {
       pixel_shader_manager.SetAlphaTestChanged();
-      SetBlendMode();
+      if (!skip_render)
+        SetBlendMode();
     }
     return;
   case BPMEM_BIAS:  // BIAS
@@ -532,10 +552,13 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     return;
 
   case BPMEM_ZCOMPARE:  // Set the Z-Compare and EFB pixel format
-    OnPixelFormatChange(g_framebuffer_manager.get(), bpmem.zcontrol.pixel_format,
-                        bpmem.zcontrol.zformat);
-    if (bp.changes & 7)
-      SetBlendMode();  // dual source could be activated by changing to PIXELFMT_RGBA6_Z24
+    if (!skip_render)
+    {
+      OnPixelFormatChange(g_framebuffer_manager.get(), bpmem.zcontrol.pixel_format,
+                          bpmem.zcontrol.zformat);
+      if (bp.changes & 7)
+        SetBlendMode();  // dual source could be activated by changing to PIXELFMT_RGBA6_Z24
+    }
     pixel_shader_manager.SetZModeControl();
     return;
 
@@ -616,6 +639,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
           auto& system = Core::System::GetInstance();
           auto& memory = system.GetMemory();
           memory.CopyFromEmu(s_tex_mem.data() + tmem_addr_even, src_addr, bytes_read);
+          TexDecoder_MarkTmemDirty(tmem_addr_even, bytes_read);
+          TexDecoder_NoteTmemLoad(false);
         }
       }
       else  // RGBA8 tiles (and CI14, but that might just be stupid libogc!)
@@ -626,6 +651,8 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         // AR and GB tiles are stored in separate TMEM banks => can't use a single memcpy for
         // everything
         u32 tmem_addr_odd = tmem_cfg.preload_tmem_odd * TMEM_LINE_SIZE;
+        const u32 first_even = tmem_addr_even;
+        const u32 first_odd = tmem_addr_odd;
 
         for (u32 i = 0; i < tmem_cfg.preload_tile_info.count; ++i)
         {
@@ -643,6 +670,9 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
           tmem_addr_odd += TMEM_LINE_SIZE;
           bytes_read += TMEM_LINE_SIZE * 2;
         }
+        TexDecoder_MarkTmemDirty(first_even, tmem_addr_even - first_even);
+        TexDecoder_MarkTmemDirty(first_odd, tmem_addr_odd - first_odd);
+        TexDecoder_NoteTmemLoad(false);
       }
 
       if (OpcodeDecoder::g_record_fifo_data)

@@ -31,6 +31,7 @@ constexpr u32 RULESET = BASE + 0x06;
 constexpr u32 COIN = BASE + 0x07;
 constexpr u32 ROOM = BASE + 0x08;
 constexpr u32 FLAGS = BASE + 0x0C;
+using Orca::Engine::FLAG_BEST_OF_5;
 using Orca::Engine::FLAG_QUEUE2;
 using Orca::Engine::FLAG_SOLO;
 constexpr u32 HEADER_SIZE = 0x10;

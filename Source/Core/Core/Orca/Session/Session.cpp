@@ -573,6 +573,10 @@ void Session::AdmitSeat(int seat, int live_from, int history_from)
   m_peer_stalls[seat] = m_peer_stalls_seen[seat] = m_peer_hitches[seat] = 0;
   m_peer_spared[seat].fill(0);
   m_peer_spared_seen[seat].fill(0);
+  m_peer_stalls_by_seat[seat].reset();
+  m_peer_spared_by_seat[seat].reset();
+  m_stalls_by_seat[seat] = 0;
+  m_spared_by_seat[seat] = 0;
   m_peer_reports_spared[seat] = false;
   m_peer_stall_delay[seat] = INT_MAX;
   m_edge_frame[seat] = INT_MIN / 2;
@@ -580,6 +584,7 @@ void Session::AdmitSeat(int seat, int live_from, int history_from)
   m_smoothed_advantage[seat].reset();
   m_remote_advantage[seat].reset();
   m_peer_rtt[seat].reset();
+  m_peer_player_ping[seat].reset();
   m_peer_sequence[seat] = 0;
   m_peer_checksum_frame[seat] = -1;
   ResetLateness(seat);
@@ -1068,6 +1073,7 @@ Step Session::Fail(std::string error)
   {
     m_resim_until = -1;
     m_game.SetResimulating(false);
+    m_game.SetFinalResimFrame(false);
   }
   return {StepKind::Ended, m_frame};
 }
@@ -1094,10 +1100,12 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
       const Pads pads = PadsFor(next);
       m_used[next] = pads;
       m_game.SetPads(next, pads);
+      m_game.SetFinalResimFrame(next == m_resim_until);
       return {StepKind::Run, next};
     }
     m_resim_until = -1;
     m_game.SetResimulating(false);
+    m_game.SetFinalResimFrame(false);
   }
   else
   {
@@ -1117,7 +1125,10 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
       return {StepKind::Wait, m_frame};
     }
     if (!m_config.late_local_sample)
-      SampleLocal(local_pad, co_pads, m_frame + m_delay);
+    {
+      if (SampleLocal(local_pad, co_pads, m_frame + m_delay) && m_early_read)
+        ++m_stats.boundary_samples;
+    }
     else if (SampleLocal(local_pad, co_pads, LateTarget()))
       ++m_stats.boundary_samples;
   }
@@ -1155,6 +1166,7 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
     m_guessed_frames += m_frame - dirty;
     m_resim_until = m_frame - 1;
     m_game.SetResimulating(true);
+    m_game.SetFinalResimFrame(from == m_resim_until);
     const Pads pads = PadsFor(from);
     m_used[from] = pads;
     m_game.SetPads(from, pads);
@@ -1170,6 +1182,16 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
       m_stall_began_ms = m_game.NowMs();
       m_stall_after_input = ConfirmedFrame() >= 0 && Plugged(m_config.local_seat, m_frame) &&
                             m_frame >= SettleFrom();
+      m_stall_seats.clear();
+      for (const int seat : MissingInputSeats())
+      {
+        const int lead = LeadOf(seat);
+        if (!IsLocal(seat) && lead >= 0 && lead < MAX_SEATS &&
+            std::find(m_stall_seats.begin(), m_stall_seats.end(), lead) == m_stall_seats.end())
+        {
+          m_stall_seats.push_back(lead);
+        }
+      }
     }
     m_stalling = true;
     m_stall_ended_ms = -1;
@@ -1188,6 +1210,13 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
         ++m_spared[k];
     }
     m_stats.spared_stalls = m_spared[0];
+    const bool spared_by_one = !(held_ms > frame_ms + SPARED_SLACK_MS);
+    for (const int lead : m_stall_seats)
+    {
+      ++m_stalls_by_seat[lead];
+      if (spared_by_one)
+        ++m_spared_by_seat[lead];
+    }
   }
   if (m_stalling || m_waiting)
     m_game.ResetPacing();
@@ -1208,6 +1237,10 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
   const Pads pads = PadsFor(run);
   m_used[run] = pads;
   m_game.SetPads(run, pads);
+  m_applied_sample.reset();
+  if (const auto sampled = m_sample_times.find(run); sampled != m_sample_times.end())
+    m_applied_sample = sampled->second;
+  m_sample_times.erase(m_sample_times.begin(), m_sample_times.upper_bound(run));
   ++m_frame;
   if (m_frame - m_window_start >= m_config.frame_rate)
   {
@@ -1260,6 +1293,11 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
 
   m_stats.confirmed_frame = ConfirmedFrame();
   return {StepKind::Run, run};
+}
+
+std::optional<std::chrono::steady_clock::time_point> Session::TakeAppliedSample()
+{
+  return std::exchange(m_applied_sample, std::nullopt);
 }
 
 bool Session::SaveOnce(int frame)
@@ -1335,6 +1373,24 @@ bool Session::LateSampleDue() const
          !LocalSampled(LateTarget());
 }
 
+bool Session::EarlySampleDue() const
+{
+  return m_early_read && !m_config.late_local_sample && m_error.empty() && m_resim_until < 0 &&
+         !CatchingUp() && !LocalSampled(m_frame + m_delay);
+}
+
+bool Session::SampleEarly(const Pads& pads, double ms_after_boundary)
+{
+  if (!EarlySampleDue())
+    return false;
+  if (!SampleLocal(pads[m_config.local_seat], &pads, m_frame + m_delay))
+    return false;
+  ++m_stats.early_samples;
+  m_stats.early_sample_ms += ms_after_boundary;
+  SendPacket();
+  return true;
+}
+
 bool Session::SampleLate(const Pads& pads, double ms_after_boundary)
 {
   if (!LateSampleDue())
@@ -1367,6 +1423,8 @@ bool Session::SampleLocal(const Pad& local_pad, const Pads* co_pads, int target)
     inputs[target] = seat == m_config.local_seat ? local_pad :
                         (co_pads ? (*co_pads)[seat] : Pad{});
     sampled = true;
+    if (seat == m_config.local_seat)
+      m_sample_times[target] = std::chrono::steady_clock::now();
     if (seat == m_config.local_seat &&
         (m_delay_marks.empty() || m_delay_marks.back().second != m_delay))
     {
@@ -1445,10 +1503,12 @@ void Session::OnLoadHitch()
   m_last_hitch_frame = m_frame;
 }
 
-void Session::SetFixedDelay(std::optional<int> frames)
+void Session::SetFixedDelay(std::optional<int> frames, bool automatic)
 {
   if (frames)
     frames = std::clamp(*frames, std::min(1, m_config.max_delay), m_config.max_delay);
+  m_fixed_delay_automatic = frames && automatic;
+  m_stats.delay_automatic = m_fixed_delay_automatic;
   if (frames == m_fixed_delay)
     return;
   const int from = m_delay;
@@ -1475,7 +1535,12 @@ void Session::SetFixedDelay(std::optional<int> frames)
   m_stats.delay = m_delay;
   m_stats.delay_fixed = m_fixed_delay.has_value();
   if (m_delay != from)
-    NoteDelay(from, m_fixed_delay ? "chosen by the player" : "adaptive again, from the link's");
+  {
+    const char* why = "adaptive again, from the link's";
+    if (m_fixed_delay)
+      why = m_fixed_delay_automatic ? "automatic, from the player ping" : "chosen by the player";
+    NoteDelay(from, why);
+  }
 }
 
 double Session::FramesFromMs(double ms) const
@@ -2061,11 +2126,28 @@ void Session::ReceiveOne(const Packet& packet, bool input_only)
     }
     RaiseToLink();
   }
+  if (packet.player_ping)
+    m_peer_player_ping[s] = std::clamp(*packet.player_ping, 0, MAX_RTT_MS);
   if (packet.stalls > m_peer_stalls[s])
   {
     m_peer_stalls[s] = packet.stalls;
     m_last_peer_stall_frame = m_frame;
     m_peer_stall_delay[s] = std::min(m_peer_stall_delay[s], DelayOfInput(acked_before + 1));
+  }
+  if (packet.stalls_by_seat && packet.spared_by_seat)
+  {
+    auto& stalls = m_peer_stalls_by_seat[s];
+    auto& spared = m_peer_spared_by_seat[s];
+    if (!stalls)
+      stalls = std::array<int, MAX_SEATS>{};
+    if (!spared)
+      spared = std::array<int, MAX_SEATS>{};
+    for (int seat = 0; seat < MAX_SEATS; ++seat)
+    {
+      (*stalls)[seat] = std::max((*stalls)[seat], std::max((*packet.stalls_by_seat)[seat], 0));
+      (*spared)[seat] = std::max((*spared)[seat],
+                                 std::clamp((*packet.spared_by_seat)[seat], 0, (*stalls)[seat]));
+    }
   }
   if (packet.spared)
   {
@@ -2099,9 +2181,16 @@ void Session::CheckChecksums()
   int f = m_last_checksum_frame + m_config.checksum_every;
   while (f <= final_up_to)
   {
+    const auto hash_start = std::chrono::steady_clock::now();
     const std::optional<u64> hash = m_game.SnapshotChecksum(f);
     if (!hash)
       break;
+    const double hash_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - hash_start)
+                               .count();
+    ++m_stats.checksums_made;
+    m_stats.checksum_ms += hash_ms;
+    m_stats.checksum_max_ms = std::max(m_stats.checksum_max_ms, hash_ms);
     m_local_checksums[f] = *hash;
     m_pending_checksum = f;
     m_last_checksum_frame = f;
@@ -2375,6 +2464,11 @@ void Session::SendPacket()
   packet.resimulated = m_last_resimulated;
   packet.stalls = m_link_stalls;
   packet.spared = m_spared;
+  if (std::any_of(m_stalls_by_seat.begin(), m_stalls_by_seat.end(), [](int n) { return n > 0; }))
+  {
+    packet.stalls_by_seat = m_stalls_by_seat;
+    packet.spared_by_seat = m_spared_by_seat;
+  }
   packet.hitches = m_hitches;
   std::optional<double> lead;
   for (int s = 0; s < m_config.seats; ++s)
@@ -2388,6 +2482,7 @@ void Session::SendPacket()
     packet.advantage = static_cast<int>(std::lround(std::clamp(*lead, -bound, bound) * 10));
   }
   packet.rtt = m_typical_rtt;
+  packet.player_ping = m_player_ping;
   if (m_pending_checksum)
   {
     packet.checksum_frame = m_pending_checksum;

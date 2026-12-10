@@ -284,6 +284,8 @@ bool ChargeMetadata(const ReplayFrame& frame, const ReplayFrame* previous, size_
   return true;
 }
 
+constexpr size_t MAX_TAG_ASSIGNMENTS = 120;
+
 bool WriteReplayFrame(Writer& w, const ReplayFrame& frame)
 {
   if (!frame.ports || frame.ports->size() > MAX_SEATS)
@@ -297,7 +299,7 @@ bool WriteReplayFrame(Writer& w, const ReplayFrame& frame)
     seen |= 1u << port.port;
   }
   if (frame.header && (frame.header->mode > 2 || frame.header->ruleset > 1 ||
-                       frame.header->coin > 1 || (frame.header->flags & ~3u)))
+                       frame.header->coin > 1 || (frame.header->flags & ~7u)))
     return false;
   if (frame.menu_exit != 0 && !ValidMenuExit(frame.menu_exit))
     return false;
@@ -331,15 +333,12 @@ bool WriteReplayFrame(Writer& w, const ReplayFrame& frame)
   w.U32(frame.tag_assignments ? static_cast<u32>(frame.tag_assignments->size()) + 1 : 0);
   if (frame.tag_assignments)
   {
-    if (frame.tag_assignments->size() > MAX_SEATS)
+    if (frame.tag_assignments->size() > MAX_TAG_ASSIGNMENTS)
       return false;
-    u32 assigned = 0;
     for (const auto& tag : *frame.tag_assignments)
     {
-      if (tag.port < 0 || tag.port >= MAX_SEATS || tag.slot < 0 || tag.slot >= 120 ||
-          (assigned & (1u << tag.port)))
+      if (tag.port < 0 || tag.port >= MAX_SEATS || tag.slot < 0 || tag.slot >= 120)
         return false;
-      assigned |= 1u << tag.port;
       w.U32(static_cast<u32>(tag.port | tag.slot << 2 | int{tag.created} << 9 |
                              int{tag.controls} << 10));
     }
@@ -380,7 +379,7 @@ bool ReadReplayFrame(Reader& r, ReplayFrame* frame)
   {
     u32 mode, ruleset, coin, flags, room;
     if (!r.U32(&mode) || mode > 2 || !r.U32(&ruleset) || ruleset > 1 ||
-        !r.U32(&coin) || coin > 1 || !r.U32(&flags) || (flags & ~3u) || !r.U32(&room))
+        !r.U32(&coin) || coin > 1 || !r.U32(&flags) || (flags & ~7u) || !r.U32(&room))
       return false;
     frame->header = ReplayHeader{static_cast<u8>(mode), static_cast<u8>(ruleset),
                                 static_cast<u8>(coin), static_cast<u8>(flags), room};
@@ -396,19 +395,16 @@ bool ReadReplayFrame(Reader& r, ReplayFrame* frame)
     return false;
   frame->clear_ready = clear != 0;
   u32 assignments;
-  if (!r.U32(&assignments) || assignments > MAX_SEATS + 1)
+  if (!r.U32(&assignments) || assignments > MAX_TAG_ASSIGNMENTS + 1)
     return false;
   if (assignments)
   {
     frame->tag_assignments.emplace();
-    u32 assigned = 0;
     for (u32 i = 1; i < assignments; ++i)
     {
       u32 tag;
-      if (!r.U32(&tag) || (tag & ~0x7ffu) || ((tag >> 2) & 127) >= 120 ||
-          (assigned & (1u << (tag & 3))))
+      if (!r.U32(&tag) || (tag & ~0x7ffu) || ((tag >> 2) & 127) >= 120)
         return false;
-      assigned |= 1u << (tag & 3);
       frame->tag_assignments->push_back({static_cast<int>(tag & 3),
                                        static_cast<int>((tag >> 2) & 127),
                                        bool(tag & 0x200), bool(tag & 0x400)});
@@ -581,6 +577,53 @@ u64 GetU64(const u8* p)
   std::memcpy(&v, p, sizeof(v));
   return v;
 }
+}
+
+std::string ReplayFrameRefusal(const ReplayFrame& frame)
+{
+  if (!frame.ports)
+    return "no port list";
+  if (frame.ports->size() > MAX_SEATS)
+    return fmt::format("{} ports listed", frame.ports->size());
+  u32 ports_seen = 0;
+  for (const auto& port : *frame.ports)
+  {
+    if (port.port < 0 || port.port >= MAX_SEATS)
+      return fmt::format("port number {}", port.port);
+    if (ports_seen & (1u << port.port))
+      return fmt::format("port {} listed twice", port.port + 1);
+    if (port.name.size() > 128 || port.controls.size() > MAX_CONTROLS ||
+        port.queue.size() > MAX_QUEUE)
+    {
+      return fmt::format("port {} has a name of {} bytes, controls of {} bytes, queue of {} bytes",
+                         port.port + 1, port.name.size(), port.controls.size(), port.queue.size());
+    }
+    ports_seen |= 1u << port.port;
+  }
+  if (frame.header && (frame.header->mode > 2 || frame.header->ruleset > 1 ||
+                       frame.header->coin > 1 || (frame.header->flags & ~7u)))
+  {
+    return fmt::format("header mode {} ruleset {} coin {} flags {:#04x}", frame.header->mode,
+                       frame.header->ruleset, frame.header->coin, frame.header->flags);
+  }
+  if (frame.menu_exit != 0 && !ValidMenuExit(frame.menu_exit))
+    return fmt::format("menu exit {}", frame.menu_exit);
+  if (frame.room_teams && !ValidRoomTeams(*frame.room_teams))
+    return fmt::format("room teams {:#04x}", *frame.room_teams);
+  if (frame.tag_assignments)
+  {
+    std::string listed;
+    for (const auto& tag : *frame.tag_assignments)
+      listed += fmt::format(" port {} slot {}", tag.port + 1, tag.slot);
+    if (frame.tag_assignments->size() > 120)
+      return fmt::format("{} name tags in one frame", frame.tag_assignments->size());
+    for (const auto& tag : *frame.tag_assignments)
+    {
+      if (tag.port < 0 || tag.port >= MAX_SEATS || tag.slot < 0 || tag.slot >= 120)
+        return fmt::format("name tag out of range:{}", listed);
+    }
+  }
+  return {};
 }
 
 std::vector<u8> PackReplayStreamHeader(const ReplayStreamInfo& info)

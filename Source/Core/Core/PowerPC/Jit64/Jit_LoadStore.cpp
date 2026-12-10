@@ -460,6 +460,8 @@ void Jit64::dcbz(UGeckoInstruction inst)
     POP(RSCRATCH);
     FixupBranch slow = J_CC(CC_Z, Jump::Near);
 
+    EmitWriteMark(RSCRATCH, 0, 8, CallerSavedRegistersInUse(), R(RSCRATCH));
+
     // Fast path: compute full address, then zero out 32 bytes of memory.
     if (cpu_info.bAVX)
     {
