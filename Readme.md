@@ -100,7 +100,8 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 ## Credits/Licenses
 - **[Dolphin](https://github.com/dolphin-emu/dolphin)**: the emulator Subspace is built on.
 - **YouGame's Orca**: the rollback netcode Subspace is a fork of.
-- **[Brawlback](https://github.com/Brawlback-Team)**: Orca's first prototype was a fork of Brawlback's Dolphin rollback branch. Orca uses its Brawl memory addresses and findings, and one block in `Source/Core/Core/HW/Memmap.cpp` follows its code (credited there). Additional code built upon from Brawlback: Dual-core graphics FIFO, skipping-render register loads, texture memory (TMEM) rollback, EFB copying into game RAM, VI timing guard, snapshot memory skipping.
+- **[Brawlback](https://github.com/Brawlback-Team)**: Orca's first prototype was a fork of Brawlback's Dolphin rollback branch. Orca uses its Brawl memory addresses and findings, and one block in `Source/Core/Core/HW/Memmap.cpp` follows its code (credited there). Additional code built upon: Dual-core graphics FIFO, skipping-render register loads, texture memory (TMEM) rollback, EFB copying into game RAM, VI timing guard, snapshot memory skipping.
+- **[Brawlonline.net](https://github.com/sarahkittyy/brawlonline.net)**: Parts of the frame-end present code adapted, test code for TextureCacheBase::CopyEFBForPresent (unused for gameplay), ping ranges for auto buffer.
 - **Fonts:** [Liberation Serif](https://github.com/liberationfonts/liberation-fonts) (SIL Open Font License 1.1) and Roboto (Apache License 2.0); license files are in `Sys/Subspace/Fonts`.
 - **License:** like Dolphin, GPL-2.0-or-later, with per-file SPDX tags; in aggregate the repository is GPLv3-compatible ([COPYING](COPYING), [LICENSES/](LICENSES)).
 
