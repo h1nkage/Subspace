@@ -16,7 +16,9 @@
 #include "Core/HW/SI/SI.h"
 #include "Core/HW/SI/SI_Device.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/MMU.h"
+#include "Core/PowerPC/PowerPC.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/ControllerSource.h"
@@ -109,11 +111,26 @@ std::string PlayerRumbleBytes(const Core::CPUThreadGuard& guard)
 void LogCheck(const Core::CPUThreadGuard& guard, bool online, int own_port, bool live,
               bool any_motor)
 {
+  if (Orca::TestRumbleEveryFrame())
+  {
+    static u64 s_untranslated = 0;
+    if (!guard.GetSystem().GetPPCState().msr.DR &&
+        (++s_untranslated <= 20 || s_untranslated % 100 == 0))
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Rumble test: game memory read with address translation off ({} so far)",
+                     s_untranslated);
+    }
+    PlayerRumbleBytes(guard);
+    PowerPC::MMU::HostRead<u32>(guard, PAD_SYSTEM_POINTER);
+  }
   static u64 s_checks = 0;
   static bool s_motor_seen = false;
   const bool first_motor = any_motor && !s_motor_seen;
   s_motor_seen |= any_motor;
   if (++s_checks % CHECK_EVERY != 1 && !first_motor)
+    return;
+  if (!guard.GetSystem().GetPPCState().msr.DR)
     return;
   auto& serial_interface = guard.GetSystem().GetSerialInterface();
   std::string outs;

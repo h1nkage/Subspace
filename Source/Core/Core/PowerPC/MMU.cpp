@@ -306,6 +306,12 @@ T MMU::ReadFromHardware(u32 em_address)
     return bswap(value);
   }
 
+  if constexpr (IsNoExceptionFlag(flag))
+  {
+    if (!Orca::TestOldHostFaults())
+      return 0;
+  }
+
   // Memory access error. Game Boy Interface relies on this to confirm that MEM2 isn't present.
   // TODO: This interrupt is supposed to have associated cause and address registers.
   m_system.GetProcessorInterface().SetInterrupt(ProcessorInterface::INT_CAUSE_PI);
@@ -505,6 +511,12 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
     std::memcpy(&m_memory.GetFakeVMEM()[em_address & m_memory.GetFakeVMemMask()], &swapped_data,
                 size);
     return;
+  }
+
+  if constexpr (IsNoExceptionFlag(flag))
+  {
+    if (!Orca::TestOldHostFaults())
+      return;
   }
 
   // Memory access error.

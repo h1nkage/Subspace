@@ -91,6 +91,8 @@ std::optional<int> TestPadSampleAfterPoll();
 int PadSampleAfterPollUs();
 bool TestNoPadAnchor();
 bool PadAnchorOn();
+bool TestRumbleEveryFrame();
+bool TestOldHostFaults();
 std::optional<int> TestNetDelayMs();
 int TestNetJitterMs();
 struct TestBlackout

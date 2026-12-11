@@ -324,6 +324,16 @@ bool TestNoPadAnchor()
   return SessionActive() && EnvIs("ORCA_TEST_NO_PAD_ANCHOR", "1");
 }
 
+bool TestRumbleEveryFrame()
+{
+  return SessionActive() && !GetEnv("ORCA_TEST_RUMBLE_EVERY_FRAME").empty();
+}
+
+bool TestOldHostFaults()
+{
+  return SessionActive() && EnvIs("ORCA_TEST_RUMBLE_EVERY_FRAME", "old");
+}
+
 bool PadAnchorOn()
 {
   return SessionActive() && !EnvIs("ORCA_TEST_NO_PAD_ANCHOR", "1");
@@ -501,6 +511,7 @@ bool TestOverridesActive()
 {
   return TestPads() != 0 || TestSkipRender() || TestSingleCore() || TestNoAccurateNans() ||
          TestResimHide() || TestPadSampleAfterPoll().has_value() || TestNoPadAnchor() ||
+         TestRumbleEveryFrame() ||
          TestNetDelayMs().has_value() ||
          TestBlackoutConfig().has_value() ||
          TestSnapshotEvery() != 0 || TestFullSnapshots() || TestNoAfp() ||
