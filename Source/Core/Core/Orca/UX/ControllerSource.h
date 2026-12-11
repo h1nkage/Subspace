@@ -18,6 +18,7 @@ std::optional<GCPadStatus> LocalPad(bool for_frame = false);
 std::optional<GCPadStatus> LocalPad(int ordinal, bool for_frame);
 u32 OwnAdapterPorts();
 std::optional<GCPadStatus> OwnAdapterPad();
+std::optional<int> OwnAdapterChannel();
 
 void SetLocalPadCount(int n);
 

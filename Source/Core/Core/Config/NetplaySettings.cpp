@@ -46,11 +46,11 @@ const Info<int> NETPLAY_SUBSPACE_BUFFER{{System::Main, "NetPlay", "SubspaceBuffe
 const Info<int> NETPLAY_SUBSPACE_ROLLBACK{{System::Main, "NetPlay", "SubspaceRollback"}, 5};
 const Info<bool> NETPLAY_SUBSPACE_OVERRIDES{{System::Main, "NetPlay", "SubspaceOverrides"},
                                             false};
-const Info<int> NETPLAY_SUBSPACE_AUTO_MODE{{System::Main, "NetPlay", "SubspaceAutoMode"}, 0};
+const Info<int> NETPLAY_SUBSPACE_AUTO_MODE{{System::Main, "NetPlay", "SubspaceAutoMode"}, 1};
 const Info<bool> NETPLAY_SUBSPACE_MATCH_OVERRIDES{
     {System::Main, "NetPlay", "SubspaceMatchOverrides"}, false};
 const Info<int> NETPLAY_SUBSPACE_MATCH_AUTO_MODE{{System::Main, "NetPlay", "SubspaceMatchAutoMode"},
-                                                 0};
+                                                 1};
 const Info<int> NETPLAY_SUBSPACE_MATCH_ROLLBACK{{System::Main, "NetPlay", "SubspaceMatchRollback"},
                                                 5};
 const Info<int> NETPLAY_SUBSPACE_MATCH_BUFFER{{System::Main, "NetPlay", "SubspaceMatchBuffer"}, 2};

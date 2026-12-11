@@ -42,6 +42,12 @@ void VideoCommon_DrainForLoad();
 void VideoCommon_SyncForSave();
 void VideoCommon_NoteDecodedBytes(u32 bytes);
 void VideoCommon_OnXfbCopy();
+bool VideoCommon_FrameEndPresentActive();
+bool VideoCommon_PresentAtXfbCopy();
+void VideoCommon_NoteXfbCopyDone();
+bool VideoCommon_IsFrameEndToken(u16 token);
+bool VideoCommon_TakeFrameEndPresent();
+void VideoCommon_OnGuestDraw();
 
 void VideoCommon_SetPresentSuppressed(bool suppressed);
 bool VideoCommon_IsPresentSuppressed();

@@ -15,6 +15,7 @@
 #include "Common/ChunkFile.h"
 #include "Common/Logging/Log.h"
 #include "Core/HW/GPFifo.h"
+#include "Core/Orca/Profile.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 #include "VideoCommon/AbstractGfx.h"
@@ -33,6 +34,7 @@
 #include "VideoCommon/PixelShaderManager.h"
 #include "VideoCommon/Present.h"
 #include "VideoCommon/TMEM.h"
+#include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/TextureCacheBase.h"
 #include "VideoCommon/TextureDecoder.h"
 #include "VideoCommon/VertexLoaderManager.h"
@@ -96,6 +98,17 @@ bool s_resume_queued = false;
 u32 s_resume_seen = 0;
 u64 s_boundary_marks_queued = 0;
 std::atomic<u64> s_boundary_marks_reached{0};
+constexpr u16 END_OF_RENDER_TOKEN = 0xFFE0;
+constexpr u32 FRAME_END_OVERLAY_COPIES = 120;
+constexpr u64 FRAME_END_LOG_EVERY = 3600;
+bool s_frame_end_awaits = false;
+bool s_frame_end_ready = false;
+bool s_after_frame_end_token = false;
+u32 s_frame_end_overlay_copies_left = 0;
+u32 s_frame_end_overlay_logs = 0;
+u64 s_frame_end_presents = 0;
+u64 s_frame_end_fallbacks = 0;
+u64 s_frame_end_not_ready = 0;
 constexpr auto BOUNDARY_WAIT_LIMIT = std::chrono::milliseconds(100);
 
 bool OldSkipTiming()
@@ -110,7 +123,10 @@ bool OldSkipTiming()
 void ApplySkip(bool skip)
 {
   if (skip)
+  {
     g_vertex_manager->Flush();
+    s_frame_end_ready = false;
+  }
   s_skip_render.store(skip, std::memory_order_relaxed);
   if (!skip)
   {
@@ -140,14 +156,23 @@ void QueueSkip(bool skip)
   });
 }
 
-void WaitForPreviousBoundary()
+bool TwoFramesBehindAllowed()
+{
+  static const bool allowed = Orca::GetEnv("ORCA_TEST_GPU_TWO_FRAMES_BEHIND") == "1";
+  return allowed;
+}
+
+void WaitForBoundaryMark(u64 boundaries_behind)
 {
   auto& fifo = Core::System::GetInstance().GetFifo();
-  const u64 target = s_boundary_marks_queued;
+  const u64 marks_before = s_boundary_marks_queued;
   ++s_boundary_marks_queued;
   fifo.QueueAtPreprocessed(
       [](bool) { s_boundary_marks_reached.fetch_add(1, std::memory_order_release); });
-  if (target == 0 || s_boundary_marks_reached.load(std::memory_order_acquire) >= target)
+  if (marks_before + 1 <= boundaries_behind)
+    return;
+  const u64 target = marks_before + 1 - boundaries_behind;
+  if (s_boundary_marks_reached.load(std::memory_order_acquire) >= target)
     return;
   const auto start = std::chrono::steady_clock::now();
   const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::BoundaryWait);
@@ -167,7 +192,8 @@ void WaitForPreviousBoundary()
 
 void RequestSkipQueued(bool skip)
 {
-  WaitForPreviousBoundary();
+  const bool change_pending = s_resume_queued || s_skip_queued != skip;
+  WaitForBoundaryMark(TwoFramesBehindAllowed() && !change_pending ? 2 : 1);
   if (s_resume_queued)
   {
     if (s_frame_start_resumes.load(std::memory_order_acquire) != s_resume_seen)
@@ -464,6 +490,83 @@ void VideoCommon_OnXfbCopy()
   }
   if (changed)
     StoreSkip(skip);
+}
+
+bool VideoCommon_FrameEndPresentActive()
+{
+  static const bool wanted = Orca::GetEnv("ORCA_TEST_FRAME_END_PRESENT") == "1";
+  return wanted && Orca::SessionActive() && g_ActiveConfig.bImmediateXFB &&
+         g_backend_info.bSupportsCopyToVram && !g_ActiveConfig.bDisableCopyToVRAM &&
+         s_frame_end_overlay_copies_left == 0;
+}
+
+bool VideoCommon_PresentAtXfbCopy()
+{
+  if (!VideoCommon_FrameEndPresentActive())
+    return true;
+  if (!s_frame_end_awaits)
+    return false;
+  ++s_frame_end_fallbacks;
+  return true;
+}
+
+void VideoCommon_NoteXfbCopyDone()
+{
+  s_after_frame_end_token = false;
+  if (s_frame_end_overlay_copies_left != 0)
+    --s_frame_end_overlay_copies_left;
+  s_frame_end_awaits = VideoCommon_FrameEndPresentActive();
+  s_frame_end_ready = !VideoCommon_IsSkippingRender();
+}
+
+bool VideoCommon_IsFrameEndToken(u16 token)
+{
+  return token == END_OF_RENDER_TOKEN;
+}
+
+bool VideoCommon_TakeFrameEndPresent()
+{
+  s_after_frame_end_token = true;
+  if (!s_frame_end_awaits)
+    return false;
+  if (!VideoCommon_FrameEndPresentActive() || VideoCommon_IsSkippingRender())
+  {
+    s_frame_end_awaits = false;
+    return false;
+  }
+  if (!s_frame_end_ready || VideoCommon_IsPresentSuppressed())
+  {
+    ++s_frame_end_not_ready;
+    return false;
+  }
+  s_frame_end_awaits = false;
+  if (++s_frame_end_presents % FRAME_END_LOG_EVERY == 0 || s_frame_end_presents == 60)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Frame-end present: {} pictures shown at the end of drawing, {} at the XFB "
+                   "copy instead ({} of them because the frame was not fully drawn when its "
+                   "drawing ended)",
+                   s_frame_end_presents, s_frame_end_fallbacks, s_frame_end_not_ready);
+  }
+  return true;
+}
+
+void VideoCommon_OnGuestDraw()
+{
+  if (!s_after_frame_end_token || VideoCommon_IsSkippingRender())
+    return;
+  s_after_frame_end_token = false;
+  if (!VideoCommon_FrameEndPresentActive() && s_frame_end_overlay_copies_left == 0)
+    return;
+  s_frame_end_overlay_copies_left = FRAME_END_OVERLAY_COPIES;
+  if (s_frame_end_overlay_logs < 5)
+  {
+    ++s_frame_end_overlay_logs;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Frame-end present: the game drew after its end-of-drawing token, so pictures "
+                   "are shown at the XFB copy until {} copies come without such a draw",
+                   FRAME_END_OVERLAY_COPIES);
+  }
 }
 
 void VideoCommon_SetPresentSuppressed(bool suppressed)

@@ -187,6 +187,8 @@ File::IOFile OpenEnvFile(const char* name)
 }
 File::IOFile s_hashlog_file = OpenEnvFile("ORCA_HASHLOG");
 FILE* const s_hashlog = s_hashlog_file.GetHandle();
+File::IOFile s_heaphash_file = OpenEnvFile("ORCA_HEAPHASH");
+FILE* const s_heaphash = s_heaphash_file.GetHandle();
 
 bool SnapshotModesAllowed();
 
@@ -351,6 +353,10 @@ struct FrameRecord
 std::map<int, FrameRecord> s_records;
 std::vector<std::string> s_frame_events;
 u64 s_checked = 0, s_mismatches = 0, s_ram_mismatches = 0, s_loads = 0;
+std::array<u64, 2> s_compared_frames{};
+std::array<u64, 2> s_differing_frames{};
+std::array<u64, 2> s_differing_regions{};
+std::map<std::size_t, std::array<u64, 2>> s_region_diffs;
 std::map<std::string, u64> s_section_frames;
 
 void LogSectionDiff(int frame, const std::string& name, const FrameRecord& want,
@@ -633,6 +639,318 @@ void LogByteDiffs(const FrameRecord& want, const FrameRecord& got)
   }
 }
 
+constexpr u32 HEAP_TABLE = 0x80494958;
+constexpr u32 HEAP_TABLE_ENTRIES = 0x47;
+constexpr u32 HEAP_ENTRY_BYTES = 16;
+constexpr u32 HEAP_ENTRY_POOL = 4;
+constexpr u32 POOL_START = 4;
+constexpr u32 POOL_END = 8;
+constexpr u32 GAME_RANDOM_STATE = 0x805A00BC;
+constexpr u32 MEM1_VIRTUAL_BASE = 0x80000000u;
+constexpr u32 MEM2_VIRTUAL_BASE = 0x90000000u;
+
+struct GuestHeap
+{
+  u32 start = 0;
+  u32 end = 0;
+  std::string name;
+};
+
+struct GuestView
+{
+  const u8* mem1 = nullptr;
+  std::size_t mem1_size = 0;
+  const u8* mem2 = nullptr;
+  std::size_t mem2_size = 0;
+};
+
+GuestView ViewOf(Core::System& system)
+{
+  auto& memory = system.GetMemory();
+  return GuestView{memory.GetRAM(), memory.GetRamSize(), memory.GetEXRAM(),
+                   memory.GetEXRAM() ? memory.GetExRamSize() : 0};
+}
+
+const u8* GuestBytes(const GuestView& view, u32 address, u32 size)
+{
+  if (address >= MEM1_VIRTUAL_BASE && address - MEM1_VIRTUAL_BASE + u64{size} <= view.mem1_size)
+    return view.mem1 + (address - MEM1_VIRTUAL_BASE);
+  if (address >= MEM2_VIRTUAL_BASE && address - MEM2_VIRTUAL_BASE + u64{size} <= view.mem2_size)
+    return view.mem2 + (address - MEM2_VIRTUAL_BASE);
+  return nullptr;
+}
+
+std::optional<u32> GuestWord(const GuestView& view, u32 address)
+{
+  const u8* bytes = GuestBytes(view, address, 4);
+  if (!bytes)
+    return std::nullopt;
+  return (u32{bytes[0]} << 24) | (u32{bytes[1]} << 16) | (u32{bytes[2]} << 8) | u32{bytes[3]};
+}
+
+std::string GuestText(const GuestView& view, u32 address)
+{
+  std::string text;
+  for (u32 i = 0; i < 32; ++i)
+  {
+    const u8* byte = GuestBytes(view, address + i, 1);
+    if (!byte || *byte < 0x20 || *byte > 0x7E)
+      break;
+    text += static_cast<char>(*byte);
+  }
+  return text;
+}
+
+std::vector<GuestHeap> ReadGuestHeaps(const GuestView& view)
+{
+  std::vector<GuestHeap> heaps;
+  for (u32 i = 0; i < HEAP_TABLE_ENTRIES; ++i)
+  {
+    const u32 entry = HEAP_TABLE + i * HEAP_ENTRY_BYTES;
+    const auto name_address = GuestWord(view, entry);
+    const auto pool = GuestWord(view, entry + HEAP_ENTRY_POOL);
+    if (!name_address || !pool || !GuestBytes(view, *pool, 12))
+      continue;
+    const auto start = GuestWord(view, *pool + POOL_START);
+    const auto end = GuestWord(view, *pool + POOL_END);
+    if (!start || !end || *start >= *end || !GuestBytes(view, *start, 1) ||
+        !GuestBytes(view, *end - 1, 1))
+    {
+      continue;
+    }
+    std::string name = GuestText(view, *name_address);
+    if (name.empty())
+      name = fmt::format("heap {}", i);
+    heaps.push_back(GuestHeap{*start, *end, std::move(name)});
+  }
+  return heaps;
+}
+
+constexpr u32 GAME_GLOBAL_POINTER = 0x805A00E0;
+constexpr u32 GAME_GLOBAL_MELEE = 0x08;
+constexpr u32 MELEE_PLAYERS = 0x98;
+constexpr u32 MELEE_PLAYER_BYTES = 0x5C;
+constexpr int MELEE_PORTS = 4;
+
+std::optional<u32> MeleePlayers(const Core::CPUThreadGuard& guard)
+{
+  const auto pointer = [&guard](u32 address) -> std::optional<u32> {
+    if (!PowerPC::MMU::HostIsRAMAddress(guard, address))
+      return std::nullopt;
+    const u32 value = PowerPC::MMU::HostRead<u32>(guard, address);
+    if (!PowerPC::MMU::HostIsRAMAddress(guard, value))
+      return std::nullopt;
+    return value;
+  };
+  const auto global = pointer(GAME_GLOBAL_POINTER);
+  if (!global)
+    return std::nullopt;
+  const auto melee = pointer(*global + GAME_GLOBAL_MELEE);
+  if (!melee)
+    return std::nullopt;
+  const u32 players = *melee + MELEE_PLAYERS;
+  if (!PowerPC::MMU::HostIsRAMAddress(guard, players + MELEE_PORTS * MELEE_PLAYER_BYTES - 1))
+    return std::nullopt;
+  return players;
+}
+
+void LogMatchFighters(const Core::CPUThreadGuard& guard, int frame)
+{
+  static std::string s_seen_scene;
+  const bool scene_changed = s_scene != s_seen_scene;
+  s_seen_scene = s_scene;
+  if (!scene_changed || s_scene != "scMelee")
+    return;
+  const auto players = MeleePlayers(guard);
+  if (!players)
+    return;
+  std::string kinds;
+  for (int port = 0; port < MELEE_PORTS; ++port)
+  {
+    const u32 address = *players + static_cast<u32>(port) * MELEE_PLAYER_BYTES;
+    kinds += fmt::format(" P{} {:#04x}", port + 1, PowerPC::MMU::HostRead<u8>(guard, address));
+  }
+  NOTICE_LOG_FMT(ROLLBACK, "Harness: fighters at match start, frame {}:{}", frame, kinds);
+}
+
+constexpr std::array<u32, 3> GAME_RANDOM_SEEDS{0x805A00BC, 0x805A0424, 0x8059FF58};
+constexpr u32 FIGHTER_ENTRIES_POINTER = 0x80624780;
+constexpr u32 FIGHTER_ENTRY_COUNT = 0x80624784;
+constexpr u32 FIGHTER_ENTRY_BYTES = 0x244;
+constexpr u32 FIGHTER_ENTRIES_MAX = 9;
+constexpr u32 ENTRY_ID = 0x04;
+constexpr u32 ENTRY_INSTANCE = 0x0A;
+constexpr u32 ENTRY_OWNER = 0x28;
+constexpr u32 ENTRY_FIGHTERS = 0x34;
+constexpr u32 ENTRY_FIGHTER_BYTES = 8;
+constexpr u32 ENTRY_PLAYER = 0x58;
+constexpr u32 NO_ENTRY = 0xFFFFFFFFu;
+constexpr u32 OWNER_DAMAGE = 0x24;
+constexpr u32 OWNER_STOCKS = 0x34;
+constexpr u32 FIGHTER_ACCESSER = 0x60;
+constexpr u32 ACCESSER_MODULES = 0xD8;
+constexpr u32 MODULES_POSTURE = 0x0C;
+constexpr u32 POSTURE_X = 0x0C;
+constexpr u32 POSTURE_Y = 0x10;
+constexpr u32 MODULES_STATUS = 0x70;
+constexpr u32 STATUS_KIND = 0x34;
+constexpr u32 PLAYER_STATE = 0x01;
+constexpr u8 PLAYER_HUMAN = 0;
+constexpr u8 PLAYER_CPU = 1;
+
+std::string GameplayFields(const GuestView& view)
+{
+  std::string fields = " seeds=";
+  for (std::size_t seed = 0; seed < GAME_RANDOM_SEEDS.size(); ++seed)
+  {
+    fields += fmt::format("{}{:08x}", seed == 0 ? "" : ",",
+                          GuestWord(view, GAME_RANDOM_SEEDS[seed]).value_or(0));
+  }
+  u32 ports = 0;
+  u32 player_count = 0;
+  if (const auto global = GuestWord(view, GAME_GLOBAL_POINTER))
+  {
+    if (const auto melee = GuestWord(view, *global + GAME_GLOBAL_MELEE))
+    {
+      for (int port = 0; port < MELEE_PORTS; ++port)
+      {
+        const u8* state = GuestBytes(
+            view, *melee + MELEE_PLAYERS + static_cast<u32>(port) * MELEE_PLAYER_BYTES + PLAYER_STATE,
+            1);
+        if (state && (*state == PLAYER_HUMAN || *state == PLAYER_CPU))
+        {
+          ports |= 1u << port;
+          ++player_count;
+        }
+      }
+    }
+  }
+  std::array<std::string, MELEE_PORTS> per_port;
+  per_port.fill("-");
+  const auto entries = GuestWord(view, FIGHTER_ENTRIES_POINTER);
+  const u32 count = std::min({GuestWord(view, FIGHTER_ENTRY_COUNT).value_or(0),
+                              FIGHTER_ENTRIES_MAX, player_count});
+  u32 seen = 0;
+  for (u32 index = 0; entries && index < count; ++index)
+  {
+    const u32 entry = *entries + index * FIGHTER_ENTRY_BYTES;
+    const auto entry_id = GuestWord(view, entry + ENTRY_ID);
+    const auto player = GuestWord(view, entry + ENTRY_PLAYER);
+    if (!entry_id || *entry_id == NO_ENTRY || !player || *player >= static_cast<u32>(MELEE_PORTS) ||
+        (ports & (1u << *player)) == 0 || (seen & (1u << *player)) != 0)
+    {
+      continue;
+    }
+    seen |= 1u << *player;
+    const u8* instance_byte = GuestBytes(view, entry + ENTRY_INSTANCE, 1);
+    const u32 instance = instance_byte ? *instance_byte : 0xFF;
+    u32 damage = 0, stocks = 0, x = 0, y = 0, status = 0;
+    if (const auto owner = GuestWord(view, entry + ENTRY_OWNER))
+    {
+      if (const auto owner_data = GuestWord(view, *owner))
+      {
+        damage = GuestWord(view, *owner_data + OWNER_DAMAGE).value_or(0);
+        stocks = GuestWord(view, *owner_data + OWNER_STOCKS).value_or(0);
+      }
+    }
+    if (instance < static_cast<u32>(MELEE_PORTS))
+    {
+      if (const auto fighter = GuestWord(view, entry + ENTRY_FIGHTERS + ENTRY_FIGHTER_BYTES * instance))
+      {
+        if (const auto accesser = GuestWord(view, *fighter + FIGHTER_ACCESSER))
+        {
+          if (const auto modules = GuestWord(view, *accesser + ACCESSER_MODULES))
+          {
+            if (const auto posture = GuestWord(view, *modules + MODULES_POSTURE))
+            {
+              x = GuestWord(view, *posture + POSTURE_X).value_or(0);
+              y = GuestWord(view, *posture + POSTURE_Y).value_or(0);
+            }
+            if (const auto status_module = GuestWord(view, *modules + MODULES_STATUS))
+              status = GuestWord(view, *status_module + STATUS_KIND).value_or(0);
+          }
+        }
+      }
+    }
+    per_port[*player] = fmt::format("{},{:08x},{},{:08x},{:08x},{}", instance, damage, stocks, x, y,
+                                    status);
+  }
+  fields += " fighters=";
+  for (std::size_t port = 0; port < per_port.size(); ++port)
+    fields += fmt::format("{}{}", port == 0 ? "" : ";", per_port[port]);
+  return fields;
+}
+
+void LogHeapHashes(Core::System& system, int frame)
+{
+  const GuestView view = ViewOf(system);
+  std::string line = fmt::format("{} {}", frame, s_scene);
+  if (const auto random_state = GuestWord(view, GAME_RANDOM_STATE))
+    line += fmt::format(" rng={:08x}", *random_state);
+  line += GameplayFields(view);
+  line += fmt::format(" ram={:016x}", RamChecksum(std::span<const u8>(view.mem1, view.mem1_size),
+                                                 std::span<const u8>(view.mem2, view.mem2_size)));
+  for (const GuestHeap& heap : ReadGuestHeaps(view))
+  {
+    const u8* bytes = GuestBytes(view, heap.start, heap.end - heap.start);
+    if (!bytes)
+      continue;
+    line += fmt::format(" {}@{:08x}={:016x}", heap.name, heap.start,
+                        XXH3_64bits(bytes, heap.end - heap.start));
+  }
+  line += '\n';
+  std::fputs(line.c_str(), s_heaphash);
+  if (frame % 60 == 0)
+    std::fflush(s_heaphash);
+}
+
+void LogRegionDiffs(Core::System& system)
+{
+  if (s_synctest_k <= 0)
+    return;
+  static constexpr std::array<const char*, 2> RERUN_KINDS{"re-run frames before the last",
+                                                          "last re-run frames"};
+  for (std::size_t rerun_kind = 0; rerun_kind < RERUN_KINDS.size(); ++rerun_kind)
+  {
+    const u64 differing = s_differing_frames[rerun_kind];
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Synctest {}: {} of {} differ from their first run, {:.1f} regions of 64 KB "
+                   "each when they do",
+                   RERUN_KINDS[rerun_kind], differing, s_compared_frames[rerun_kind],
+                   differing == 0 ? 0.0 :
+                                    static_cast<double>(s_differing_regions[rerun_kind]) /
+                                        static_cast<double>(differing));
+  }
+  if (s_region_diffs.empty())
+    return;
+  const std::vector<GuestHeap> heaps = ReadGuestHeaps(ViewOf(system));
+  const std::size_t mem1_regions =
+      (system.GetMemory().GetRamSize() + REGION_SIZE - 1) / REGION_SIZE;
+  std::vector<std::pair<u64, std::size_t>> order;
+  for (const auto& [index, counts] : s_region_diffs)
+    order.emplace_back(counts[0] + counts[1], index);
+  std::ranges::sort(order, [](const auto& a, const auto& b) { return a.first > b.first; });
+  NOTICE_LOG_FMT(ROLLBACK, "Synctest regions that differed: {} in all, most often first",
+                 s_region_diffs.size());
+  for (std::size_t shown = 0; shown < order.size() && shown < 40; ++shown)
+  {
+    const std::size_t index = order[shown].second;
+    const u32 address = RegionPhysical(index, mem1_regions) | 0x80000000u;
+    std::string where = "outside the heaps";
+    for (const GuestHeap& heap : heaps)
+    {
+      if (address < heap.end && address + REGION_SIZE > heap.start)
+      {
+        where = heap.name;
+        break;
+      }
+    }
+    const std::array<u64, 2>& counts = s_region_diffs[index];
+    NOTICE_LOG_FMT(ROLLBACK, "Synctest region {:08x} ({}): {} earlier, {} last re-run frames",
+                   address, where, counts[0], counts[1]);
+  }
+}
+
 void SyncTest(Core::System& system)
 {
   const int f = s_frame;
@@ -695,6 +1013,20 @@ void SyncTest(Core::System& system)
   {
     ++s_checked;
     const FrameRecord& want = it->second;
+    const std::size_t rerun_kind = f == s_max_frame ? 1 : 0;
+    ++s_compared_frames[rerun_kind];
+    if (want.ram != rec.ram)
+    {
+      ++s_differing_frames[rerun_kind];
+      for (std::size_t region = 0; region < rec.regions.size() && region < want.regions.size();
+           ++region)
+      {
+        if (rec.regions[region] == want.regions[region])
+          continue;
+        ++s_region_diffs[region][rerun_kind];
+        ++s_differing_regions[rerun_kind];
+      }
+    }
     if (s_sections && want.dev != rec.dev)
       CountSectionDiffs(f, want, rec);
     if (want.ram != rec.ram || want.dev != rec.dev)
@@ -1011,6 +1343,7 @@ bool Active()
 {
   return s_scenes || s_synctest_k > 0 || s_exit_after > 0 || !Input().empty() ||
          s_shot_every > 0 || !s_shot_at.empty() || s_hashlog != nullptr || s_bench_k > 0 ||
+         s_heaphash != nullptr ||
          s_padrec != nullptr || s_loopback != nullptr || s_save_only_from >= 0 ||
          s_dump_ram_at >= 0 || s_dump_frames_from >= 0 || !s_nand_hashes_at.empty() ||
          !s_clear_jit_at.empty() ||
@@ -1423,6 +1756,10 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   }
   if (first_pass_here)
     Diag::OnFirstPassBoundary(system, frame_here);
+  if (s_heaphash && first_pass_here)
+    LogHeapHashes(system, frame_here);
+  if (first_pass_here)
+    LogMatchFighters(guard, frame_here);
   if (s_hashlog && first_pass_here && s_synctest_k <= 0)
   {
     const auto regions = HashRegions(system);
@@ -1617,6 +1954,8 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
       NOTICE_LOG_FMT(ROLLBACK, "Synctest device-state sections differing (re-run frames): {}",
                      DescribeSectionDiffs());
     }
+    LogRegionDiffs(system);
+    Diag::LogResimHide();
     if (Orca::SessionActive())
     {
       NOTICE_LOG_FMT(ROLLBACK, "Session save hash at exit: {:016x}",

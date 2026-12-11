@@ -478,11 +478,12 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
     for (int port = 0; port < Rollback::InputGate::PORTS; ++port)
     {
       masks[port].buttons = buttons;
-      if (!h.Solo() && !CssBMayUnpick(m, port))
-        masks[port].buttons |= PAD_BUTTON_B;
       const CssHand hand = ReadCssHand(m, port);
       const bool own_select = h.Solo() && port == 0;
       const bool list = ReadCssNameList(m, port);
+      const bool editing_name = list || (hand.valid && hand.state == CSS_HAND_STATE_KEYPAD);
+      if (!h.Solo() && !editing_name && !CssBMayUnpick(m, port))
+        masks[port].buttons |= PAD_BUTTON_B;
       if (own_select && m.Valid(Queue::RAW + 1) &&
           CssBackTakesA(hand, RawHeld(m, port, PAD_BUTTON_A)))
       {

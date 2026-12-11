@@ -60,6 +60,7 @@ private:
 std::string FormatLine(const State& state);
 
 void Frame(const Core::CPUThreadGuard& guard, int local_port);
+void Boundary(const Core::CPUThreadGuard& guard);
 void Stall(int stalled_ms);
 void Halt();
 }

@@ -651,6 +651,11 @@ void SetLocalPadCount(int n)
     }
 }
 
+namespace
+{
+std::atomic<int> s_own_adapter_channel{-1};
+}
+
 u32 OwnAdapterPorts()
 {
   if (Orca::Bridge::Enabled() || !Env("SUBSPACE_BRIDGE").empty())
@@ -683,6 +688,7 @@ std::optional<GCPadStatus> OwnAdapterPad()
     if ((ports & (1u << i)) && GCAdapter::DeviceConnected(i))
       chan = i;
   }
+  s_own_adapter_channel.store(chan, std::memory_order_relaxed);
   if (chan < 0)
     return NeutralPad();
   GCPadStatus raw = GCAdapter::Input(chan);
@@ -749,6 +755,14 @@ std::optional<GCPadStatus> LocalPad(int ordinal, bool for_frame)
   if (!ControlReference::GetInputGate() && !InputCommon::VirtualPadOnly())
     return NeutralPad();
   return choice->pad;
+}
+
+std::optional<int> OwnAdapterChannel()
+{
+  const int channel = s_own_adapter_channel.load(std::memory_order_relaxed);
+  if (channel < 0)
+    return std::nullopt;
+  return channel;
 }
 
 std::optional<LocalDevice> LastLocalDevice()

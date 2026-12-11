@@ -8,8 +8,10 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QPushButton>
+#include <QTimer>
 #include <QVBoxLayout>
 
+#include <chrono>
 #include <optional>
 #include <utility>
 
@@ -24,6 +26,7 @@
 #include "DolphinQt/QtUtils/NonDefaultQPushButton.h"
 #include "DolphinQt/QtUtils/SignalBlocking.h"
 #include "DolphinQt/Settings.h"
+#include "InputCommon/GCAdapter.h"
 
 using SIDeviceName = std::pair<SerialInterface::SIDevices, const char*>;
 static constexpr std::array s_gc_types = {
@@ -92,6 +95,14 @@ void GamecubeControllersWidget::CreateLayout()
     m_gc_layout->addWidget(gc_box, controller_row, 1);
     m_gc_layout->addWidget(gc_button, controller_row, 2);
   }
+  m_adapter_poll_rate = new QLabel();
+  m_adapter_poll_rate->setWordWrap(true);
+  m_gc_layout->addWidget(m_adapter_poll_rate, m_gc_layout->rowCount(), 0, 1, 3);
+  UpdateAdapterPollRate();
+  auto* const poll_rate_timer = new QTimer(this);
+  connect(poll_rate_timer, &QTimer::timeout, this,
+          &GamecubeControllersWidget::UpdateAdapterPollRate);
+  poll_rate_timer->start(std::chrono::milliseconds{500});
   m_gc_box->setLayout(m_gc_layout);
 
   auto* layout = new QVBoxLayout;
@@ -165,6 +176,26 @@ void GamecubeControllersWidget::OnGCPadConfigure(size_t index)
   window->setAttribute(Qt::WA_DeleteOnClose, true);
   window->setWindowModality(Qt::WindowModality::WindowModal);
   window->show();
+}
+
+void GamecubeControllersWidget::UpdateAdapterPollRate()
+{
+  constexpr double OVERCLOCKED_POLL_RATE = 900.0;
+  const double poll_rate = GCAdapter::IsDetected(nullptr) ? GCAdapter::GetCurrentPollRate() : 0.0;
+  if (poll_rate <= 0.0)
+  {
+    m_adapter_poll_rate->hide();
+    return;
+  }
+  QString text = tr("GameCube adapter poll rate: %1 Hz").arg(poll_rate, 0, 'f', 0);
+  if (poll_rate < OVERCLOCKED_POLL_RATE)
+  {
+    text += QStringLiteral("\n") +
+            tr("Overclocking the adapter to 1000 Hz makes each input up to %1 ms fresher.")
+                .arg(1000.0 / poll_rate - 1.0, 0, 'f', 0);
+  }
+  m_adapter_poll_rate->setText(text);
+  m_adapter_poll_rate->show();
 }
 
 void GamecubeControllersWidget::LoadSettings(Core::State state)

@@ -317,7 +317,7 @@ void PutCursor(GuestMemory& m, const View& v, float x, float y)
 
 constexpr u8 TURN_ON = 0x80;
 constexpr u8 TURN_FRAMES = 90;
-constexpr u8 TURN_REST = 30;
+constexpr u8 TURN_REST = 35;
 constexpr int TURN_RETRY = 40;
 
 void CursorPresses(const RS::Plan& plan, State* s, StageCursors::State* c, u32 page)

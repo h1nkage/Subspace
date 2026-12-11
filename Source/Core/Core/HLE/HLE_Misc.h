@@ -18,4 +18,13 @@ void OrcaFrameBoundary(const Core::CPUThreadGuard& guard);
 void OrcaFrameMark(const Core::CPUThreadGuard& guard);
 void OrcaOneOffCopy(const Core::CPUThreadGuard& guard);
 void OrcaPendingCopy(const Core::CPUThreadGuard& guard);
+void OrcaLogicPhase(const Core::CPUThreadGuard& guard);
+void OrcaShadowMark(const Core::CPUThreadGuard& guard);
+void OrcaPadQueue(const Core::CPUThreadGuard& guard);
+void OrcaDrawMark(const Core::CPUThreadGuard& guard);
+void OrcaResimHide(const Core::CPUThreadGuard& guard);
+void OrcaTraceMark(const Core::CPUThreadGuard& guard);
+void OrcaLoopTop(const Core::CPUThreadGuard& guard);
+void OrcaPadPass(const Core::CPUThreadGuard& guard);
+void OrcaLogicStep(const Core::CPUThreadGuard& guard);
 }  // namespace HLE_Misc

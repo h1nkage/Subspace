@@ -146,6 +146,8 @@ public:
                                                             vertex_data);
 
     ASSERT(bytes == size);
+    if constexpr (!is_preprocess)
+      VideoCommon_OnGuestDraw();
 
     // 4 GPU ticks per vertex, 3 CPU ticks per GPU tick
     m_cycles += num_vertices * 4 * 3 + 6;

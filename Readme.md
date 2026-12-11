@@ -29,6 +29,7 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - Default rules set to 3 stock, 8 min, Team Attack on
 - Moves stale in Training Mode [offline only]
 - Spectate rooms
+- With Friends Tournament Mode for 2/3 and 3/5 matches with built-in striking/bans/MK clause
 
 ### Replays
 - All games are automatically recorded and saved as .sse files and use an organized file system so you can easily find any game provided you have some idea of the month/day/year you played it, or even just who you played with
@@ -42,7 +43,7 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
   - Speed up: Tab
 
 ### QoL 
-- Custom controls on CSS [NetPlay only]
+- Custom controls on CSS (press Y), edit existing tags (Z), and toggle rumble (X) [NetPlay only]
 - Tags save between NetPlay sessions/each player gets his own tag list [NetPlay only]
 - Sfx/music slider locked [NetPlay only]
 - Boots to main menu (skips safety info/etc.) [offline]; boots directly to CSS [NetPlay]
@@ -79,7 +80,6 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 
 ## NetPlay/Rollback Limitations
 - Wiimote + Nunchuk not supported
-- Rumble not supported
 - Ports may not be reassigned while the game window is open
 
 

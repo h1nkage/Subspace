@@ -1019,12 +1019,26 @@ ShaderCache::InsertGXUberPipeline(const GXUberPipelineUid& config,
   return entry.first.get();
 }
 
+namespace
+{
+void SeedShaderList(const std::string& user_path, const std::string& file_name)
+{
+  if (File::Exists(user_path))
+    return;
+  const std::string shipped = File::GetSysDirectory() + "Subspace/" + file_name;
+  if (!File::Exists(shipped) || !File::CreateFullPath(user_path) || !File::Copy(shipped, user_path))
+    return;
+  NOTICE_LOG_FMT(ROLLBACK, "Shader list: started from the shipped {}", shipped);
+}
+}  // namespace
+
 void ShaderCache::LoadPipelineUIDCache()
 {
   constexpr u32 CACHE_FILE_MAGIC = 0x44495550;  // PUID
   constexpr size_t CACHE_HEADER_SIZE = sizeof(u32) + sizeof(u32);
   std::string filename =
       File::GetUserPath(D_CACHE_IDX) + SConfig::GetInstance().GetGameID() + ".uidcache";
+  SeedShaderList(filename, SConfig::GetInstance().GetGameID() + ".uidcache");
   if (m_gx_pipeline_uid_cache_file.Open(filename, "rb+"))
   {
     // If an existing case exists, validate the version before reading entries.
@@ -1105,6 +1119,7 @@ void ShaderCache::LoadEFBCopyUIDCache()
   using TextureConversionShaderGen::UidData;
   const std::string filename =
       File::GetUserPath(D_CACHE_IDX) + SConfig::GetInstance().GetGameID() + ".efbcopy.uidcache";
+  SeedShaderList(filename, SConfig::GetInstance().GetGameID() + ".efbcopy.uidcache");
   std::vector<TCShaderUid> uids;
   {
     File::IOFile in(filename, "rb");

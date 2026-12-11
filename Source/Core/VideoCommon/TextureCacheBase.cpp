@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #if defined(_M_X86_64)
@@ -1314,6 +1315,26 @@ TCacheEntry* TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
   return entry.get();
 }
 
+namespace
+{
+constexpr std::size_t EFB_COPY_DESTINATIONS_KEPT = 4096;
+std::unordered_set<u32> s_efb_copy_destinations;
+u64 s_efb_copy_drops = 0;
+u64 s_efb_copy_misses = 0;
+
+bool EfbCopyNoteDue(u64 count)
+{
+  return count <= 20 || count % 100 == 0;
+}
+
+void RememberEfbCopyDestination(u32 address)
+{
+  if (s_efb_copy_destinations.size() >= EFB_COPY_DESTINATIONS_KEPT)
+    s_efb_copy_destinations.clear();
+  s_efb_copy_destinations.insert(address);
+}
+}  // namespace
+
 RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSampleSize,
                                            const TextureInfo& texture_info)
 {
@@ -1467,6 +1488,14 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
         // never be useful again.  It's theoretically possible for a game to do
         // something weird where the copy could become useful in the future, but in
         // practice it doesn't happen.
+        if (Orca::SessionActive() && EfbCopyNoteDue(++s_efb_copy_drops))
+        {
+          NOTICE_LOG_FMT(ROLLBACK,
+                         "EFB copy at {:08x} ({}x{}) dropped: the memory it was copied to no "
+                         "longer matches (hash {:016x}, now {:016x}; {} so far)",
+                         entry->addr, entry->native_width, entry->native_height, entry->hash,
+                         base_hash, s_efb_copy_drops);
+        }
         iter = InvalidateTexture(iter);
         continue;
       }
@@ -1620,6 +1649,15 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
     }
   }
 
+  if (Orca::SessionActive() && s_efb_copy_destinations.contains(texture_info.GetRawAddress()) &&
+      EfbCopyNoteDue(++s_efb_copy_misses))
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Texture at {:08x} ({}x{}) read from memory where an EFB copy was made "
+                   "earlier: no usable copy was found ({} so far)",
+                   texture_info.GetRawAddress(), texture_info.GetRawWidth(),
+                   texture_info.GetRawHeight(), s_efb_copy_misses);
+  }
   auto entry =
       CreateTextureEntry(TextureCreationInfo{base_hash, full_hash, bytes_per_block, palette_size},
                          texture_info, textureCacheSafetyColorSampleSize, custom_texture_data.get(),
@@ -2149,6 +2187,39 @@ bool TextureCacheBase::CopyFilterCanOverflow(const std::array<u32, 3>& coefficie
   return coefficients[0] + coefficients[1] + coefficients[2] >= 128;
 }
 
+RcTcacheEntry TextureCacheBase::CopyEFBForPresent(
+    u32 copy_width, u32 copy_height, u32 fb_width, u32 fb_height,
+    const MathUtil::Rectangle<int>& src_rect, float y_scale, float gamma, bool clamp_top,
+    bool clamp_bottom, const CopyFilterCoefficients::Values& filter_coefficients,
+    MathUtil::Rectangle<int>* display_rect)
+{
+  if (!g_backend_info.bSupportsCopyToVram || g_ActiveConfig.bDisableCopyToVRAM ||
+      copy_width == 0 || copy_height == 0)
+  {
+    return {};
+  }
+  const u32 scaled_width = g_framebuffer_manager->EFBToScaledX(copy_width);
+  const u32 scaled_height = g_framebuffer_manager->EFBToScaledY(copy_height);
+  const bool linear_filter = g_framebuffer_manager->GetEFBScale() != 1 || y_scale > 1.0f;
+  const TextureConfig config(scaled_width, scaled_height, 1, g_framebuffer_manager->GetEFBLayers(),
+                             1, AbstractTextureFormat::RGBA8, AbstractTextureFlag_RenderTarget,
+                             AbstractTextureType::Texture_2DArray);
+  RcTcacheEntry entry = AllocateCacheEntry(config);
+  if (!entry)
+    return {};
+  entry->SetGeneralParameters(0, 0, TexDecoder_GetEFBCopyBaseFormat(EFBCopyFormat::XFB), true);
+  entry->SetDimensions(copy_width, copy_height, 1);
+  entry->frameCount = FRAMECOUNT_INVALID;
+  entry->may_have_overlapping_textures = false;
+  entry->is_custom_tex = false;
+  CopyEFBToCacheEntry(entry, false, src_rect, false, linear_filter, EFBCopyFormat::XFB, false,
+                      gamma, clamp_top, clamp_bottom,
+                      GetVRAMCopyFilterCoefficients(filter_coefficients));
+  entry->texture->FinishedRendering();
+  GetDisplayRectForXFBEntry(entry.get(), fb_width, fb_height, display_rect);
+  return entry;
+}
+
 void TextureCacheBase::CopyRenderTargetToTexture(
     u32 dstAddr, EFBCopyFormat dstFormat, u32 width, u32 height, u32 dstStride, bool is_depth_copy,
     const MathUtil::Rectangle<int>& srcRect, bool isIntensity, bool scaleByHalf, float y_scale,
@@ -2224,6 +2295,8 @@ void TextureCacheBase::CopyRenderTargetToTexture(
     copy_to_ram = false;
   const bool allow_guest_ram_write =
       !(s_orca_session && Core::System::GetInstance().IsDualCoreMode());
+  if (s_orca_session && !is_xfb_copy)
+    RememberEfbCopyDestination(dstAddr);
 
   // tex_w and tex_h are the native size of the texture in the GC memory.
   // The size scaled_* represents the emulated texture. Those differ

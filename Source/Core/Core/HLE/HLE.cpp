@@ -7,6 +7,7 @@
 #include <array>
 #include <map>
 #include <string_view>
+#include <utility>
 
 #include "Common/CommonTypes.h"
 #include "Common/Logging/Log.h"
@@ -31,7 +32,7 @@ static std::map<u32, u32> s_hooked_addresses;
 static u32 s_current_hook_address = 0;
 
 // clang-format off
-constexpr std::array<Hook, 27> os_patches{{
+constexpr std::array<Hook, 36> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -69,6 +70,15 @@ constexpr std::array<Hook, 27> os_patches{{
     {"OrcaFrameMark",                HLE_Misc::OrcaFrameMark,               HookType::Start,   HookFlag::Fixed},
     {"OrcaOneOffCopy",               HLE_Misc::OrcaOneOffCopy,              HookType::Start,   HookFlag::Fixed},
     {"OrcaPendingCopy",              HLE_Misc::OrcaPendingCopy,             HookType::Start,   HookFlag::Fixed},
+    {"OrcaLogicPhase",               HLE_Misc::OrcaLogicPhase,              HookType::Start,   HookFlag::Fixed},
+    {"OrcaShadowMark",               HLE_Misc::OrcaShadowMark,              HookType::Start,   HookFlag::Fixed},
+    {"OrcaPadQueue",                 HLE_Misc::OrcaPadQueue,                HookType::Start,   HookFlag::Fixed},
+    {"OrcaDrawMark",                 HLE_Misc::OrcaDrawMark,                HookType::Start,   HookFlag::Fixed},
+    {"OrcaResimHide",                HLE_Misc::OrcaResimHide,               HookType::Start,   HookFlag::Fixed},
+    {"OrcaTraceMark",                HLE_Misc::OrcaTraceMark,               HookType::Start,   HookFlag::Fixed},
+    {"OrcaLoopTop",                  HLE_Misc::OrcaLoopTop,                 HookType::Start,   HookFlag::Fixed},
+    {"OrcaPadPass",                  HLE_Misc::OrcaPadPass,                 HookType::Start,   HookFlag::Fixed},
+    {"OrcaLogicStep",                HLE_Misc::OrcaLogicStep,               HookType::Start,   HookFlag::Fixed},
 }};
 // clang-format on
 
@@ -162,6 +172,101 @@ void PatchFixedFunctions(Core::System& system)
       }
       NOTICE_LOG_FMT(ROLLBACK, "{}: {} of {} texture copy hooks installed", profile->game_id,
                      installed, copy_hooks.size());
+      if (Rollback::Diag::FrameTraceOn())
+      {
+        int trace_hooks = 0;
+        for (const Rollback::Diag::TraceSite& trace_site : Rollback::Diag::TraceSites())
+        {
+          if (system.GetMemory().Read_U32(trace_site.address & 0x1FFFFFFF) != trace_site.word)
+            continue;
+          Patch(system, trace_site.address, "OrcaTraceMark");
+          ++trace_hooks;
+        }
+        NOTICE_LOG_FMT(ROLLBACK, "{}: frame trace: {} of {} hooks installed", profile->game_id,
+                       trace_hooks, Rollback::Diag::TraceSites().size());
+      }
+      static constexpr std::array<CopyHook, 3> pad_hooks{{
+          {0x800171B4, 0x3B200001, "OrcaLoopTop"},
+          {0x8002BA84, 0x881F0340, "OrcaPadPass"},
+          {0x80017618, 0x9421FFE0, "OrcaLogicStep"},
+      }};
+      int pad_hooks_installed = 0;
+      for (const CopyHook& pad_hook : pad_hooks)
+      {
+        if (system.GetMemory().Read_U32(pad_hook.address & 0x1FFFFFFF) != pad_hook.word)
+          continue;
+        Patch(system, pad_hook.address, pad_hook.hook);
+        ++pad_hooks_installed;
+      }
+      NOTICE_LOG_FMT(ROLLBACK, "{}: {} of {} controller and logic step hooks installed",
+                     profile->game_id, pad_hooks_installed, pad_hooks.size());
+      if (Orca::TestResimHide())
+      {
+        static constexpr std::array<std::pair<u32, u32>, 3> hide_sites{{
+            {Rollback::Diag::HIDE_SHADOW_TEST, Rollback::Diag::HIDE_SHADOW_TEST_WORD},
+            {Rollback::Diag::HIDE_LAYER_TEST, Rollback::Diag::HIDE_LAYER_TEST_WORD},
+            {Rollback::Diag::HIDE_COPY_SLOT, Rollback::Diag::HIDE_COPY_SLOT_WORD},
+        }};
+        int hide_hooks = 0;
+        for (const auto& [site_address, site_word] : hide_sites)
+        {
+          if (system.GetMemory().Read_U32(site_address & 0x1FFFFFFF) != site_word)
+            continue;
+          Patch(system, site_address, "OrcaResimHide");
+          ++hide_hooks;
+        }
+        NOTICE_LOG_FMT(ROLLBACK, "{}: scene hiding in re-run frames: {} of {} hooks installed",
+                       profile->game_id, hide_hooks, hide_sites.size());
+      }
+      if (Rollback::Diag::PhaseTimes() || Orca::TestNoAccurateNans())
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "{}: accurate NaNs {}", profile->game_id,
+                       Config::Get(Config::MAIN_ACCURATE_NANS) ? "on" : "off");
+      }
+      if (Rollback::Diag::PhaseTimes())
+      {
+        const bool found =
+            system.GetMemory().Read_U32(Rollback::Diag::LOGIC_PHASE_START & 0x1FFFFFFF) ==
+                Rollback::Diag::LOGIC_PHASE_START_WORD &&
+            system.GetMemory().Read_U32(Rollback::Diag::LOGIC_PHASES_DONE & 0x1FFFFFFF) ==
+                Rollback::Diag::LOGIC_PHASES_DONE_WORD;
+        if (found)
+        {
+          Patch(system, Rollback::Diag::LOGIC_PHASE_START, "OrcaLogicPhase");
+          Patch(system, Rollback::Diag::LOGIC_PHASES_DONE, "OrcaLogicPhase");
+        }
+        NOTICE_LOG_FMT(ROLLBACK, "{}: logic phase timers {}", profile->game_id,
+                       found ? "installed" : "not installed (unexpected code)");
+        const bool shadow_found =
+            system.GetMemory().Read_U32(Rollback::Diag::SHADOW_PASS_START & 0x1FFFFFFF) ==
+                Rollback::Diag::SHADOW_PASS_START_WORD &&
+            system.GetMemory().Read_U32(Rollback::Diag::SHADOW_PASS_DONE & 0x1FFFFFFF) ==
+                Rollback::Diag::SHADOW_PASS_DONE_WORD;
+        if (shadow_found)
+        {
+          Patch(system, Rollback::Diag::SHADOW_PASS_START, "OrcaShadowMark");
+          Patch(system, Rollback::Diag::SHADOW_PASS_DONE, "OrcaShadowMark");
+        }
+        NOTICE_LOG_FMT(ROLLBACK, "{}: shadow pass timer {}", profile->game_id,
+                       shadow_found ? "installed" : "not installed (unexpected code)");
+        const bool pad_queue_found =
+            system.GetMemory().Read_U32(Rollback::Diag::PAD_QUEUE_READ & 0x1FFFFFFF) ==
+            Rollback::Diag::PAD_QUEUE_READ_WORD;
+        if (pad_queue_found)
+          Patch(system, Rollback::Diag::PAD_QUEUE_READ, "OrcaPadQueue");
+        NOTICE_LOG_FMT(ROLLBACK, "{}: pad queue counter {}", profile->game_id,
+                       pad_queue_found ? "installed" : "not installed (unexpected code)");
+        int draw_hooks = 0;
+        for (const Rollback::Diag::DrawHookSite& site : Rollback::Diag::DrawHookSites())
+        {
+          if (system.GetMemory().Read_U32(site.address & 0x1FFFFFFF) != site.word)
+            continue;
+          Patch(system, site.address, "OrcaDrawMark");
+          ++draw_hooks;
+        }
+        NOTICE_LOG_FMT(ROLLBACK, "{}: draw timers: {} of {} installed", profile->game_id,
+                       draw_hooks, Rollback::Diag::DrawHookSites().size());
+      }
     }
   }
 }

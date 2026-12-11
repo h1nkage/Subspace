@@ -296,6 +296,11 @@ public:
                            const TextureInfo& texture_info);
   RcTcacheEntry GetXFBTexture(u32 address, u32 width, u32 height, u32 stride,
                               MathUtil::Rectangle<int>* display_rect);
+  RcTcacheEntry CopyEFBForPresent(u32 copy_width, u32 copy_height, u32 fb_width, u32 fb_height,
+                                  const MathUtil::Rectangle<int>& src_rect, float y_scale,
+                                  float gamma, bool clamp_top, bool clamp_bottom,
+                                  const CopyFilterCoefficients::Values& filter_coefficients,
+                                  MathUtil::Rectangle<int>* display_rect);
 
   virtual void BindTextures(BitSet32 used_textures, const std::array<SamplerState, 8>& samplers);
   void CopyRenderTargetToTexture(u32 dstAddr, EFBCopyFormat dstFormat, u32 width, u32 height,

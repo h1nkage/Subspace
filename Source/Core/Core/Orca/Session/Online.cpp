@@ -156,6 +156,8 @@ std::string ModKeyParts(const Profile& profile)
   parts += RunningUxKeyPart();
   parts += fmt::format("|hostport={}", HostPort());
   parts += Env("ORCA_VI_BOUNDARY") == "0" ? "|boundary=loop" : "|boundary=refresh";
+  parts += fmt::format("|padsample={}", PadSampleAfterPollUs());
+  parts += Env("ORCA_TEST_NO_PAD_ANCHOR") == "1" ? "|pads=pass" : "|pads=anchor";
   parts += Env("ORCA_STAGE_DISC") == "fast" ? "|stagedisc=fast" : "|stagedisc=real";
   return parts;
 }
@@ -216,6 +218,8 @@ std::string CompatibilityKeyParts()
   parts += RunningUxKeyPart();
   parts += fmt::format("|hostport={}", HostPort());
   parts += Env("ORCA_VI_BOUNDARY") == "0" ? "|boundary=loop" : "|boundary=refresh";
+  parts += fmt::format("|padsample={}", PadSampleAfterPollUs());
+  parts += Env("ORCA_TEST_NO_PAD_ANCHOR") == "1" ? "|pads=pass" : "|pads=anchor";
   parts += Env("ORCA_STAGE_DISC") == "fast" ? "|stagedisc=fast" : "|stagedisc=real";
   return parts;
 }
@@ -596,9 +600,9 @@ void TakeLobbyLine(const std::string& line)
     int floor = 0;
     if (in >> floor && floor >= 1 && floor <= Net::Config{}.max_delay)
     {
-      int reduction = 2;
+      int reduction = 3;
       if (!(in >> reduction) || reduction < 2 || reduction > 4)
-        reduction = 2;
+        reduction = 3;
       std::lock_guard lock(s_delay_request_mutex);
       s_auto_delay_request = AutoDelayRequest{floor, reduction};
     }

@@ -355,9 +355,11 @@ void MatchDialog::CreateLayout()
   m_auto_mode_box->setCurrentIndex(
       std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_AUTO_MODE), 0, 2));
   m_auto_mode_box->setToolTip(
-      tr("Buffer at 100 / 150 / 200 ms ping:\nHigh: 1 / 3 / 4 frames. The fewest rollbacks; best "
-         "for weaker PCs.\nAverage: 1 / 2 / 3 frames.\nLow: 1 / 1 / 2 frames. The least "
-         "delay and the most rollbacks."));
+      tr("Buffer frames by ping (round trip):\nHigh: <34ms, 2 / 34-73ms, 3 / 74-123ms, 4 / "
+         "124-173ms, 5 / 174-233ms, 6. The fewest rollbacks; best for weaker PCs.\nAverage: "
+         "<74ms, 2 / 74-123ms, 3 / 124-173ms, 4 / 174-233ms, 5.\nLow: <134ms, 2 / 134-166ms, "
+         "3 / 167-200ms, 4 / 201-233ms, 5. The least delay and the most rollbacks; strong PC "
+         "recommended.\n234ms+: Add 1 frame per 33ms."));
   m_auto_mode_label->setToolTip(m_auto_mode_box->toolTip());
   m_rollback_label = new QLabel(tr("Rollback Frames:"));
   m_rollback_box = new QSpinBox;

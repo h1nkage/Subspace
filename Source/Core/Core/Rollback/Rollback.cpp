@@ -56,8 +56,10 @@
 #include "Core/Orca/UX/Controllers.h"
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/UX/OverlayKey.h"
+#include "Core/Orca/UX/Rumble.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/JitInterface.h"
+#include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/Rollback/Cow.h"
 #include "Core/Rollback/Diag.h"
@@ -81,6 +83,7 @@ namespace
 std::atomic<bool> s_in_snapshot{false};
 std::atomic<bool> s_resimulating{false};
 std::atomic<bool> s_final_resim_frame{false};
+std::atomic<bool> s_scene_hidden{false};
 u64 s_rerun_boundaries = 0;
 u64 s_live_boundaries = 0;
 std::atomic<int> s_section_mode{0};
@@ -236,6 +239,11 @@ void NoteStateSection(const char* name)
 void SetFinalResimFrame(bool final_frame)
 {
   s_final_resim_frame.store(final_frame, std::memory_order_relaxed);
+}
+
+bool SceneHidden()
+{
+  return s_scene_hidden.load(std::memory_order_relaxed);
 }
 
 SnapshotScope::SnapshotScope()
@@ -457,6 +465,17 @@ bool SnapshotRing::Load(Core::System& system, s64 frame)
   return LoadSlot(system, frame, false);
 }
 
+namespace
+{
+struct LoadDrainStats
+{
+  u64 loads = 0;
+  double total_ms = 0.0;
+  double max_ms = 0.0;
+};
+LoadDrainStats s_load_drain;
+}  // namespace
+
 bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
 {
   Slot* slot = Find(frame);
@@ -469,6 +488,13 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
   VideoCommon_DrainForLoad();
 
   const auto start = std::chrono::steady_clock::now();
+  if (Orca::Online::Enabled())
+  {
+    const double drain_ms = std::chrono::duration<double, std::milli>(start - drain_start).count();
+    ++s_load_drain.loads;
+    s_load_drain.total_ms += drain_ms;
+    s_load_drain.max_ms = std::max(s_load_drain.max_ms, drain_ms);
+  }
   auto& memory = system.GetMemory();
   std::unordered_set<u32> changed_pages;
   auto memory_done = start;
@@ -904,6 +930,44 @@ std::chrono::nanoseconds s_boundary_waited{};
 std::chrono::nanoseconds s_work_waited_at_start{};
 double s_work_slept_at_start = 0.0;
 bool s_boundary_in_fight = false;
+struct LogicStepCounts
+{
+  u64 one = 0;
+  u64 none = 0;
+  u64 several = 0;
+};
+LogicStepCounts s_logic_steps_in_fights;
+u32 s_logic_steps_this_field = 0;
+bool s_logic_field_counted = false;
+bool s_logic_field_in_match = false;
+u64 s_fight_frames = 0;
+
+void TallyLogicSteps()
+{
+  if (!s_logic_field_in_match)
+  {
+    s_fight_frames = 0;
+    return;
+  }
+  if (!s_logic_field_counted)
+    return;
+  ++s_fight_frames;
+  if (s_logic_steps_this_field == 1)
+  {
+    ++s_logic_steps_in_fights.one;
+    return;
+  }
+  ++(s_logic_steps_this_field == 0 ? s_logic_steps_in_fights.none :
+                                     s_logic_steps_in_fights.several);
+  static u64 s_uneven_fields = 0;
+  if (++s_uneven_fields <= 20 || s_uneven_fields % 100 == 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Logic steps: a fight frame ran {} logic steps ({} frames into the "
+                             "fight; so far {} with none, {} with two or more)",
+                   s_logic_steps_this_field, s_fight_frames, s_logic_steps_in_fights.none,
+                   s_logic_steps_in_fights.several);
+  }
+}
 bool s_drawing_skipped = false;
 bool s_work_in_fight = false;
 
@@ -995,6 +1059,20 @@ std::string DescribeFrameWork()
                         DescribeFrameWorkBucket(s_frame_work.in_fights[depth]));
   }
   text += fmt::format(" outside fights: {}", DescribeFrameWorkBucket(s_frame_work.outside_fights));
+  if (s_load_drain.loads == 0)
+  {
+    text += "; rollback loads: none";
+  }
+  else
+  {
+    text += fmt::format("; rollback loads: {}, waited for the graphics thread {:.2f} ms avg, "
+                        "{:.2f} max",
+                        s_load_drain.loads, s_load_drain.total_ms / s_load_drain.loads,
+                        s_load_drain.max_ms);
+  }
+  text += fmt::format("; fight frames by logic steps: one {}, none {}, two or more {}",
+                      s_logic_steps_in_fights.one, s_logic_steps_in_fights.none,
+                      s_logic_steps_in_fights.several);
   return text;
 }
 
@@ -1008,10 +1086,17 @@ bool DrawingSkipped()
   return s_drawing_skipped;
 }
 
+void NoteLogicStep()
+{
+  ++s_logic_steps_this_field;
+}
+
 void ResetFrameWork()
 {
   s_frame_work = FrameWork{};
   s_work_start = std::chrono::steady_clock::time_point{};
+  s_load_drain = LoadDrainStats{};
+  s_logic_steps_in_fights = LogicStepCounts{};
 }
 
 bool ViBoundaryActive()
@@ -1227,15 +1312,22 @@ void RunPendingViBoundary(Core::System& system)
   static const bool throttle_off = EnvOff("ORCA_VI_THROTTLE");
   const auto throttle_start = std::chrono::steady_clock::now();
   const double slept_before_throttle = system.GetCoreTiming().ThrottleSleptMs();
+  const bool trace = !resimulating && Diag::FrameTraceOn();
+  if (trace)
+    Diag::TraceEvent('S', ticks, static_cast<u32>(field));
   if (!resimulating)
     EarlyReadBeforeBoundary(!throttle_off);
   if (!resimulating && !throttle_off)
     system.GetCoreTiming().ThrottleForBoundary(static_cast<s64>(ticks));
+  if (trace)
+    Diag::TraceEvent('W', ticks, static_cast<u32>(field));
   const auto step_start = std::chrono::steady_clock::now();
   {
     const Core::CPUThreadGuard guard(system);
     ProcessBoundary(guard, true);
   }
+  if (trace)
+    Diag::TraceEvent('B', ticks, static_cast<u32>(field));
   InputAge::Resumed();
   if (IsResimulating())
     s_early_armed = false;
@@ -1308,6 +1400,8 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     return;
   }
   EarlyReadBeforeBoundary(false);
+  if (Diag::FrameTraceOn() && !IsResimulating())
+    Diag::TraceEvent('H', guard.GetSystem().GetCoreTiming().GetTicks(), 0);
   ProcessBoundary(guard, false);
   InputAge::Resumed();
   if (IsResimulating())
@@ -1318,9 +1412,193 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
 
 namespace
 {
+constexpr u32 PAD_SYSTEM_POINTER = 0x805A0040;
+constexpr u32 PAD_ALARM_HANDLER = 0x80028B20;
+constexpr u32 ALARM_FIRE = 0x08;
+constexpr u32 ALARM_PERIOD = 0x18;
+constexpr u32 ALARM_START = 0x20;
+constexpr u32 OS_SYSTEM_TIME_ADJUST = 0x800030D8;
+constexpr u64 MICROSECONDS_PER_SECOND = 1000000;
+constexpr u64 PAD_SAMPLE_TOLERANCE_US = 50;
+
+u64 GuestU64(const Core::CPUThreadGuard& guard, u32 address)
+{
+  return (u64{PowerPC::MMU::HostRead<u32>(guard, address)} << 32) |
+         PowerPC::MMU::HostRead<u32>(guard, address + 4);
+}
+
+void AlignPadSample(const Core::CPUThreadGuard& guard)
+{
+  static u64 s_alignments = 0;
+  if (!Orca::SessionActive())
+    return;
+  const int after_poll_us = Orca::PadSampleAfterPollUs();
+  if (after_poll_us <= 0)
+    return;
+  const u32 pad_system = PowerPC::MMU::HostRead<u32>(guard, PAD_SYSTEM_POINTER);
+  if (!PowerPC::MMU::HostIsRAMAddress(guard, pad_system) ||
+      PowerPC::MMU::HostRead<u32>(guard, pad_system) != PAD_ALARM_HANDLER ||
+      GuestU64(guard, pad_system + ALARM_PERIOD) == 0)
+  {
+    return;
+  }
+  auto& timers = guard.GetSystem().GetSystemTimers();
+  const u64 time_base_per_second = timers.GetTicksPerSecond() / SystemTimers::TIMER_RATIO;
+  const u64 start = timers.GetFakeTimeBase() + GuestU64(guard, OS_SYSTEM_TIME_ADJUST) +
+                    time_base_per_second * static_cast<u64>(after_poll_us) / MICROSECONDS_PER_SECOND;
+  const u64 tolerance = time_base_per_second * PAD_SAMPLE_TOLERANCE_US / MICROSECONDS_PER_SECOND;
+  const u64 queued_fire = GuestU64(guard, pad_system + ALARM_FIRE);
+  if (queued_fire + tolerance >= start && queued_fire <= start + tolerance)
+    return;
+  PowerPC::MMU::HostWrite<u32>(guard, static_cast<u32>(start >> 32), pad_system + ALARM_START);
+  PowerPC::MMU::HostWrite<u32>(guard, static_cast<u32>(start), pad_system + ALARM_START + 4);
+  if (s_alignments++ == 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Pad sample: the pad thread's alarm moved to {} us after each field's first "
+                   "controller poll ({})",
+                   after_poll_us,
+                   Orca::TestPadSampleAfterPoll() ? "set by a test switch" : "the default");
+  }
+  else if (!IsResimulating())
+  {
+    static u64 s_moved_again = 0;
+    if (++s_moved_again <= 20 || s_moved_again % 100 == 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Pad sample: the pad thread's alarm moved again ({} times so far): this "
+                     "field may get two controller samples or none",
+                     s_moved_again);
+    }
+  }
+}
+
+constexpr u32 PAD_SLOTS = 0x40;
+constexpr u32 PAD_SLOT_SIZE = 0x40;
+constexpr u32 PAD_SLOT_ERROR = 0x38;
+constexpr u32 PAD_SLOT_KIND = 0x3C;
+constexpr u32 PAD_FLAGS = 0x34;
+constexpr u8 PAD_USE_QUEUE = 0x08;
+constexpr u32 PAD_ORIGINS = 0x804F6760;
+constexpr u32 PAD_ORIGIN_SIZE = 0xC;
+constexpr u32 PAD_ANALOG_MODE = 0x8059ECEC;
+constexpr u32 PAD_ANALOG_MODE_MASK = 0x700;
+constexpr u32 PAD_ANALOG_MODE_3 = 0x300;
+constexpr u32 PAD_MAKE_STATUS = 0x8059ECF4;
+constexpr u32 PAD_MAKE_STATUS_STANDARD = 0x8021658C;
+constexpr int GAMECUBE_PORTS = 4;
+constexpr u32 SI_ERROR_STATUS = 0x80000000;
+constexpr u16 PAD_STATUS_BITS = 0x3FFF;
+constexpr u16 PAD_USE_ORIGIN = 0x0080;
+constexpr u16 PAD_GET_ORIGIN = 0x2000;
+using PadSlot = std::array<u8, PAD_SLOT_SIZE>;
+
+u8 ClampStick(u8 raw, u8 origin_byte)
+{
+  s8 value = static_cast<s8>(raw - 0x80);
+  const s8 origin = static_cast<s8>(origin_byte);
+  if (origin > 0)
+  {
+    const s8 lowest = static_cast<s8>(origin - 0x80);
+    if (value < lowest)
+      value = lowest;
+  }
+  else if (origin < 0)
+  {
+    const s8 highest = static_cast<s8>(origin + 0x7F);
+    if (value > highest)
+      value = highest;
+  }
+  return static_cast<u8>(value - origin);
+}
+
+u8 ClampTrigger(u8 value, u8 origin)
+{
+  return static_cast<u8>(std::max(value, origin) - origin);
+}
+
+std::optional<u32> PadSystemForAnchor(const Core::CPUThreadGuard& guard)
+{
+  const u32 pad_system = PowerPC::MMU::HostRead<u32>(guard, PAD_SYSTEM_POINTER);
+  if (!PowerPC::MMU::HostIsRAMAddress(guard, pad_system) ||
+      PowerPC::MMU::HostRead<u32>(guard, pad_system) != PAD_ALARM_HANDLER)
+  {
+    return std::nullopt;
+  }
+  const bool standard_reads =
+      PowerPC::MMU::HostRead<u32>(guard, PAD_MAKE_STATUS) == PAD_MAKE_STATUS_STANDARD &&
+      (PowerPC::MMU::HostRead<u32>(guard, PAD_ANALOG_MODE) & PAD_ANALOG_MODE_MASK) ==
+          PAD_ANALOG_MODE_3;
+  if (!standard_reads)
+  {
+    static bool s_reported = false;
+    if (!s_reported)
+    {
+      s_reported = true;
+      NOTICE_LOG_FMT(ROLLBACK, "Pads: the game reads its controllers in an unexpected mode; "
+                               "inputs are not written at the top of the frame");
+    }
+    return std::nullopt;
+  }
+  return pad_system;
+}
+
+std::optional<PadSlot> DecodeGameCubePad(const Core::CPUThreadGuard& guard, int port)
+{
+  auto& serial_interface = guard.GetSystem().GetSerialInterface();
+  const u32 high = serial_interface.GetChannelInHi(port);
+  const u32 low = serial_interface.GetChannelInLo(port);
+  if (high & SI_ERROR_STATUS)
+    return std::nullopt;
+  const u16 status_buttons = static_cast<u16>(high >> 16) & PAD_STATUS_BITS;
+  if (!(status_buttons & PAD_USE_ORIGIN) || (status_buttons & PAD_GET_ORIGIN))
+    return std::nullopt;
+  const u32 origin = PAD_ORIGINS + PAD_ORIGIN_SIZE * static_cast<u32>(port);
+  const auto origin_byte = [&](u32 offset) {
+    return PowerPC::MMU::HostRead<u8>(guard, origin + offset);
+  };
+  const u16 buttons = static_cast<u16>(status_buttons & ~PAD_USE_ORIGIN);
+  PadSlot slot{};
+  slot[2] = static_cast<u8>(buttons >> 8);
+  slot[3] = static_cast<u8>(buttons);
+  slot[6] = slot[2];
+  slot[7] = slot[3];
+  slot[0x30] = ClampStick(static_cast<u8>(high >> 8), origin_byte(2));
+  slot[0x31] = ClampStick(static_cast<u8>(high), origin_byte(3));
+  slot[0x32] = ClampStick(static_cast<u8>(low >> 24), origin_byte(4));
+  slot[0x33] = ClampStick(static_cast<u8>(low >> 16), origin_byte(5));
+  slot[0x34] = ClampTrigger(static_cast<u8>(low >> 8), origin_byte(6));
+  slot[0x35] = ClampTrigger(static_cast<u8>(low), origin_byte(7));
+  return slot;
+}
+
+u32 PadSlotAddress(u32 pad_system, int port)
+{
+  return pad_system + PAD_SLOTS + PAD_SLOT_SIZE * static_cast<u32>(port);
+}
+
+bool ResultsScreen(const Core::CPUThreadGuard& guard)
+{
+  static Orca::JitWarm::Scene s_scene{};
+  static bool s_results = false;
+  const std::optional<Orca::JitWarm::Scene> scene = Orca::JitWarm::CurrentScene(guard);
+  if (!scene)
+    return false;
+  if (*scene != s_scene)
+  {
+    s_scene = *scene;
+    s_results = Orca::JitWarm::SceneName(guard, scene->name) == "scVsResult";
+  }
+  return s_results;
+}
+
 void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi)
 {
   HostFloatScope host_float(guard.GetSystem().GetPPCState());
+  TallyLogicSteps();
+  s_logic_field_counted = false;
+  s_logic_field_in_match = false;
+  s_logic_steps_this_field = 0;
   if (const Orca::Profile* profile = Orca::ActiveProfile();
       profile && !Orca::FrameHookLive(guard, *profile))
   {
@@ -1405,17 +1683,41 @@ void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi)
       Orca::Perf::NoteScene(Orca::JitWarm::SceneIsMatch(guard));
   }
 
+  if (at_vi)
+    AlignPadSample(guard);
+
+  if (Orca::SessionActive())
+    Orca::UX::Rumble::Boundary(guard);
+
   const bool rerunning = IsResimulating();
   static const u64 skip_draw_to = [] {
     const char* env = std::getenv("ORCA_TEST_SKIP_DRAW_TO");
     return env && *env ? static_cast<u64>(std::strtoull(env, nullptr, 10)) : u64{0};
   }();
   const bool test_skip = Orca::TestSkipRender() || s_live_boundaries < skip_draw_to;
-  s_drawing_skipped = rerunning || test_skip;
+  static const bool results_redraw_off = Orca::GetEnv("ORCA_TEST_NO_RESULTS_REDRAW") == "1";
+  const bool results_drawn = rerunning && !test_skip && !results_redraw_off &&
+                             Orca::SessionActive() && ResultsScreen(guard);
+  if (results_drawn)
+  {
+    static u64 s_results_drawn = 0;
+    if (++s_results_drawn == 1 || s_results_drawn % 600 == 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Results screen: re-run frames are drawn ({} so far)",
+                     s_results_drawn);
+    }
+  }
+  const bool skip_drawing = (rerunning && !results_drawn) || test_skip;
+  s_drawing_skipped = skip_drawing;
   const bool final_rerun = rerunning && s_final_resim_frame.load(std::memory_order_relaxed);
+  const bool hide_scene = rerunning && !final_rerun && !test_skip &&
+                          !(port && port->CatchingUp()) && Orca::TestResimHide();
+  s_scene_hidden.store(hide_scene, std::memory_order_relaxed);
+  if (hide_scene)
+    Diag::NoteHiddenFrame();
   ++(rerunning && !final_rerun ? s_rerun_boundaries : s_live_boundaries);
-  VideoCommon_RequestSkipRender(rerunning || test_skip);
-  if (final_rerun && !test_skip)
+  VideoCommon_RequestSkipRender(skip_drawing);
+  if (final_rerun && !test_skip && !results_drawn)
     VideoCommon_ResumeAtNextFrame();
   VideoCommon_SetPresentSuppressed(rerunning || test_skip);
   s_frame_shown = !IsResimulating();
@@ -1423,8 +1725,95 @@ void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi)
     s_boundary_in_fight = Orca::JitWarm::SceneIsMatch(guard).value_or(false);
   if (Orca::SessionActive())
     Orca::Activity::OnBoundary(!IsResimulating());
+  s_logic_field_in_match =
+      Orca::SessionActive() && Orca::JitWarm::SceneIsMatch(guard).value_or(false);
+  s_logic_field_counted = s_logic_field_in_match && !IsResimulating();
   s_frame_start_ticks = guard.GetSystem().GetCoreTiming().GetTicks();
   s_frame_start_wall = std::chrono::steady_clock::now();
 }
+}
+
+void AnchorPads(const Core::CPUThreadGuard& guard)
+{
+  if (!Orca::PadAnchorOn())
+    return;
+  const std::optional<u32> pad_system = PadSystemForAnchor(guard);
+  if (!pad_system)
+    return;
+  int anchored = 0;
+  for (int port = 0; port < GAMECUBE_PORTS; ++port)
+  {
+    const u32 slot_address = PadSlotAddress(*pad_system, port);
+    if (PowerPC::MMU::HostRead<u8>(guard, slot_address + PAD_SLOT_ERROR) != 0)
+      continue;
+    const std::optional<PadSlot> slot = DecodeGameCubePad(guard, port);
+    if (!slot)
+      continue;
+    for (u32 offset = 0; offset < PAD_SLOT_SIZE; offset += 4)
+    {
+      const u32 word = (u32{(*slot)[offset]} << 24) | (u32{(*slot)[offset + 1]} << 16) |
+                       (u32{(*slot)[offset + 2]} << 8) | (*slot)[offset + 3];
+      PowerPC::MMU::HostWrite<u32>(guard, word, slot_address + offset);
+    }
+    ++anchored;
+  }
+  if (anchored == 0)
+    return;
+  if (Diag::FrameTraceOn() && !IsResimulating())
+    Diag::TraceEvent('A', guard.GetSystem().GetCoreTiming().GetTicks(), anchored);
+  const u8 flags = PowerPC::MMU::HostRead<u8>(guard, *pad_system + PAD_FLAGS);
+  if (flags & PAD_USE_QUEUE)
+    PowerPC::MMU::HostWrite<u8>(guard, static_cast<u8>(flags & ~PAD_USE_QUEUE),
+                                *pad_system + PAD_FLAGS);
+  static bool s_reported = false;
+  if (!s_reported)
+  {
+    s_reported = true;
+    NOTICE_LOG_FMT(ROLLBACK, "Pads: each frame's controller input is written at the top of the "
+                             "game's frame ({} ports)",
+                   anchored);
+  }
+}
+
+void CheckAnchoredPads(const Core::CPUThreadGuard& guard)
+{
+  if (!Orca::PadAnchorOn() || IsResimulating())
+    return;
+  const std::optional<u32> pad_system = PadSystemForAnchor(guard);
+  if (!pad_system)
+    return;
+  static u64 s_checks = 0;
+  static u64 s_differed = 0;
+  for (int port = 0; port < GAMECUBE_PORTS; ++port)
+  {
+    const u32 slot_address = PadSlotAddress(*pad_system, port);
+    if (PowerPC::MMU::HostRead<u8>(guard, slot_address + PAD_SLOT_ERROR) != 0)
+      continue;
+    const std::optional<PadSlot> slot = DecodeGameCubePad(guard, port);
+    if (!slot)
+      continue;
+    ++s_checks;
+    std::string differences;
+    for (u32 offset = 0; offset < PAD_SLOT_SIZE; ++offset)
+    {
+      if (offset > PAD_SLOT_ERROR && offset < PAD_SLOT_KIND)
+        continue;
+      const u8 game_byte = PowerPC::MMU::HostRead<u8>(guard, slot_address + offset);
+      if (game_byte != (*slot)[offset])
+        differences += fmt::format(" +{:02x}: {:02x}/{:02x}", offset, game_byte, (*slot)[offset]);
+    }
+    if (!differences.empty() && (++s_differed <= 20 || s_differed % 100 == 0))
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Pads: the game's own reading of port {} differs from the "
+                               "anchored one (game/anchored):{} ({} so far)",
+                     port + 1, differences, s_differed);
+    }
+    if (s_checks == 1 || s_checks % 18000 == 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Pads: the game's own reading checked against the anchored one "
+                               "{} times, {} differed",
+                     s_checks, s_differed);
+    }
+  }
 }
 }

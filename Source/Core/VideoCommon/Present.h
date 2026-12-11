@@ -42,6 +42,8 @@ public:
               TimePoint presentation_time);
   void ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
                      bool redisplay = false);
+  void ImmediateSwapEntry(RcTcacheEntry entry, const MathUtil::Rectangle<int>& display_rect,
+                          u32 fb_width, u32 fb_height);
 
   void SetNextSwapEstimatedTime(u64 ticks, TimePoint host_time);
 

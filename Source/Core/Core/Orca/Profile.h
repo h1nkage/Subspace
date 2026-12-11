@@ -85,6 +85,12 @@ std::string HarnessReport(std::string json);
 int TestPads();
 bool TestSkipRender();
 bool TestSingleCore();
+bool TestNoAccurateNans();
+bool TestResimHide();
+std::optional<int> TestPadSampleAfterPoll();
+int PadSampleAfterPollUs();
+bool TestNoPadAnchor();
+bool PadAnchorOn();
 std::optional<int> TestNetDelayMs();
 int TestNetJitterMs();
 struct TestBlackout

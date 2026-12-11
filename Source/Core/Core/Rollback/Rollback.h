@@ -31,6 +31,7 @@ bool InSnapshotDoState();
 bool IsResimulating();
 void SetResimulating(bool resimulating);
 void SetFinalResimFrame(bool final_frame);
+bool SceneHidden();
 void NoteStateSection(const char* name);
 
 class SnapshotScope
@@ -125,4 +126,7 @@ std::string DescribeFrameWork();
 void ResetFrameWork();
 bool BoundaryInFight();
 bool DrawingSkipped();
+void NoteLogicStep();
+void AnchorPads(const Core::CPUThreadGuard& guard);
+void CheckAnchoredPads(const Core::CPUThreadGuard& guard);
 }

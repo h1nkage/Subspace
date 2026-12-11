@@ -18,6 +18,7 @@
 #include "Core/FifoPlayer/FifoRecorder.h"
 #include "Core/HW/Memmap.h"
 #include "Core/HW/VideoInterface.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 #include "VideoCommon/BPFunctions.h"
@@ -51,6 +52,35 @@ void BPInit()
 {
   memset(reinterpret_cast<u8*>(&bpmem), 0, sizeof(bpmem));
   bpmem.bpMask = 0xFFFFFF;
+}
+
+struct FrameEndCopySettings
+{
+  bool valid = false;
+  MathUtil::Rectangle<int> src_rect;
+  u32 copy_width = 0;
+  u32 copy_height = 0;
+  u32 fb_width = 0;
+  u32 fb_height = 0;
+  float y_scale = 1.0f;
+  float gamma = 1.0f;
+  bool clamp_top = false;
+  bool clamp_bottom = false;
+  CopyFilterCoefficients::Values filter{};
+};
+static FrameEndCopySettings s_frame_end_copy;
+
+static void PresentAtFrameEnd()
+{
+  const FrameEndCopySettings& copy = s_frame_end_copy;
+  if (!copy.valid)
+    return;
+  MathUtil::Rectangle<int> display_rect;
+  RcTcacheEntry entry = g_texture_cache->CopyEFBForPresent(
+      copy.copy_width, copy.copy_height, copy.fb_width, copy.fb_height, copy.src_rect,
+      copy.y_scale, copy.gamma, copy.clamp_top, copy.clamp_bottom, copy.filter, &display_rect);
+  if (entry)
+    g_presenter->ImmediateSwapEntry(std::move(entry), display_rect, copy.fb_width, copy.fb_height);
 }
 
 static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& xf_state_manager,
@@ -229,6 +259,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
   case BPMEM_PE_TOKEN_INT_ID:  // Pixel Engine Interrupt Token ID
   {
     INCSTAT(g_stats.this_frame.num_token_int);
+    Rollback::Diag::TraceEvent(skip_render ? 't' : 'T', 0, bp.newvalue & 0xFFFF);
     if (!skip_render)
     {
       g_texture_cache->FlushEFBCopies();
@@ -243,6 +274,11 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
                                        cycles_into_future);
     }
     DEBUG_LOG_FMT(VIDEO, "SetPEToken + INT {:#06X}", bp.newvalue & 0xFFFF);
+    if (VideoCommon_IsFrameEndToken(static_cast<u16>(bp.newvalue & 0xFFFF)) &&
+        VideoCommon_TakeFrameEndPresent())
+    {
+      PresentAtFrameEnd();
+    }
     return;
   }
 
@@ -354,6 +390,17 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
             destAddr, EFBCopyFormat::XFB, copy_width, height, destStride, is_depth_copy, srcRect,
             false, false, yScale, s_gammaLUT[PE_copy.gamma], bpmem.triggerEFBCopy.clamp_top,
             bpmem.triggerEFBCopy.clamp_bottom, bpmem.copyfilter.GetCoefficients());
+        s_frame_end_copy = {!is_depth_copy,
+                            srcRect,
+                            copy_width,
+                            height,
+                            destStride / 2,
+                            height,
+                            yScale,
+                            s_gammaLUT[PE_copy.gamma],
+                            static_cast<bool>(bpmem.triggerEFBCopy.clamp_top),
+                            static_cast<bool>(bpmem.triggerEFBCopy.clamp_bottom),
+                            bpmem.copyfilter.GetCoefficients()};
 
         auto& system = Core::System::GetInstance();
 
@@ -373,7 +420,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
         //       display.
 
         if (g_ActiveConfig.bImmediateXFB && !VideoCommon_IsSkippingRender() &&
-            !VideoCommon_IsPresentSuppressed())
+            !VideoCommon_IsPresentSuppressed() && VideoCommon_PresentAtXfbCopy())
         {
           // below div two to convert from bytes to pixels - it expects width, not stride
           g_presenter->ImmediateSwap(destAddr, destStride / 2, destStride, height);
@@ -390,7 +437,11 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
     }
 
     if (PE_copy.copy_to_xfb == 1)
+    {
+      Rollback::Diag::TraceEvent(VideoCommon_IsSkippingRender() ? 'x' : 'X', 0, 0);
       VideoCommon_OnXfbCopy();
+      VideoCommon_NoteXfbCopyDone();
+    }
 
     // Clear the rectangular region after copying it.
     if (PE_copy.clear && !VideoCommon_IsSkippingRender())

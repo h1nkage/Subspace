@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -12,9 +13,11 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -22,6 +25,7 @@
 #include <emmintrin.h>
 #endif
 
+#include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Core/Core.h"
@@ -51,6 +55,95 @@ const bool s_snaptime = EnvInt("ORCA_SNAPTIME", 0) != 0;
 const bool s_ntcopy = EnvInt("ORCA_NTCOPY", 0) != 0;
 const int s_pagediff_from = EnvInt("ORCA_PAGEDIFF", -1);
 const bool s_framesplit = EnvInt("ORCA_FRAMESPLIT", 0) != 0;
+const int s_phasetimes_from = EnvInt("ORCA_PHASETIMES", -1);
+
+constexpr std::array<const char*, LOGIC_PHASES> PHASE_NAMES{
+    "Default",      "Begin",     "Anim",  "Update", "PreMapCorrection", "MapCorrection",
+    "FixPosition",  "PreCollision", "Collision", "Catch", "Hit",        "Camera",
+    "FixCamera",    "Effect",    "GameProc", "End"};
+
+struct PhaseTimesState
+{
+  std::array<std::array<double, LOGIC_PHASES>, 2> ms{};
+  std::array<u64, 2> runs{};
+  bool counting = false;
+  int phase = -1;
+  bool replayed = false;
+  Clock::time_point since{};
+} s_phases;
+
+struct ShadowTimesState
+{
+  std::array<double, 2> ms{};
+  std::array<u64, 2> passes{};
+  bool running = false;
+  bool replayed = false;
+  Clock::time_point since{};
+} s_shadows;
+
+std::array<std::array<u64, PAD_QUEUE_SLOTS + 1>, 2> s_pad_queue_steps{};
+
+enum class DrawSiteKind
+{
+  Frame,
+  TaskStart,
+  TaskStop,
+  Segment,
+};
+
+struct DrawSite
+{
+  u32 address;
+  u32 word;
+  DrawSiteKind kind;
+  int pass;
+  const char* label;
+};
+
+constexpr int DRAW_PASSES = 3;
+constexpr std::array<const char*, DRAW_PASSES> DRAW_PASS_NAMES{"before drawing", "solid pass",
+                                                               "see-through pass"};
+constexpr std::size_t DRAW_TASKS_LOGGED = 16;
+
+constexpr std::array<DrawSite, 19> DRAW_SITES{{
+    {0x8002E79C, 0x9421FFE0, DrawSiteKind::Frame, 0, ""},
+    {0x8002E804, 0x4E800421, DrawSiteKind::TaskStart, 0, ""},
+    {0x8002E808, 0x7FE3FB78, DrawSiteKind::TaskStop, 0, ""},
+    {0x8002E8A4, 0x4BFFF639, DrawSiteKind::TaskStart, 1, ""},
+    {0x8002E8A8, 0x7FE3FB78, DrawSiteKind::TaskStop, 1, ""},
+    {0x8002E8F4, 0x4BFFF5E9, DrawSiteKind::TaskStart, 2, ""},
+    {0x8002E8F8, 0x7FE3FB78, DrawSiteKind::TaskStop, 2, ""},
+    {0x8000E2BC, 0x48000861, DrawSiteKind::Segment, 0, "loupe texture and depth clears"},
+    {0x8000E384, 0x4819E869, DrawSiteKind::Segment, 0, "view matrices (CalcView)"},
+    {0x8000E38C, 0x4819E8D9, DrawSiteKind::Segment, 0, "gather visible (GatherDrawScnObj)"},
+    {0x8000E394, 0x4819E9BD, DrawSiteKind::Segment, 0, "depth sort (ZSort)"},
+    {0x8000E3A4, 0x4819EAF5, DrawSiteKind::Segment, 0, "draw commands (DrawOpaAndXlu)"},
+    {0x8000E3A8, 0x837F038C, DrawSiteKind::Segment, 0, "after-draw callbacks"},
+    {0x8000E408, 0x4804D431, DrawSiteKind::Segment, 0, "effects"},
+    {0x8000E430, 0x4804D409, DrawSiteKind::Segment, 0, "effects"},
+    {0x8000E458, 0x4804D3E1, DrawSiteKind::Segment, 0, "effects"},
+    {0x8000E45C, 0x881F0399, DrawSiteKind::Segment, 0, "screen copies"},
+    {0x8000E4C0, 0x4804F765, DrawSiteKind::Segment, 0, "screen effects (efScreen)"},
+    {0x8000E4C4, 0x57A00DFC, DrawSiteKind::Segment, 0, "rest of the scene draw"},
+}};
+
+struct DrawTimesState
+{
+  std::array<u64, 2> frames{};
+  std::map<std::string, std::array<double, 2 * DRAW_PASSES>> task_ms;
+  std::map<std::string, std::array<double, 2>> segment_ms;
+  bool task_open = false;
+  int task_pass = 0;
+  bool task_replayed = false;
+  std::string task_name;
+  Clock::time_point task_since{};
+  const char* segment = nullptr;
+  bool segment_replayed = false;
+  Clock::time_point segment_since{};
+  std::atomic<u64> dma_writes{0};
+  std::atomic<u64> dma_blocks{0};
+  std::atomic<u64> lock_writes{0};
+} s_draw;
 
 constexpr std::size_t PAGE = 4096;
 constexpr std::size_t BUCKET = 1024 * 1024;
@@ -59,6 +152,15 @@ constexpr std::array<int, 3> GAPS{1, 2, 4};
 double Ms(Clock::time_point from, Clock::time_point to)
 {
   return std::chrono::duration<double, std::milli>(to - from).count();
+}
+
+void CloseDrawSegment(Clock::time_point now)
+{
+  if (!s_draw.segment)
+    return;
+  if (s_phases.counting)
+    s_draw.segment_ms[s_draw.segment][s_draw.segment_replayed] += Ms(s_draw.segment_since, now);
+  s_draw.segment = nullptr;
 }
 
 template <typename T>
@@ -274,6 +376,8 @@ bool SnapTime()
 
 void OnFirstPassBoundary(Core::System& system, int frame)
 {
+  if (s_phasetimes_from >= 0 && frame >= s_phasetimes_from)
+    s_phases.counting = true;
   if (s_frametime_from >= 0 && frame >= s_frametime_from)
   {
     const auto now = Clock::now();
@@ -304,6 +408,331 @@ void OnFirstPassBoundary(Core::System& system, int frame)
 bool FrameSplit()
 {
   return s_framesplit;
+}
+
+bool PhaseTimes()
+{
+  return s_phasetimes_from >= 0;
+}
+
+void PhaseMark(int phase)
+{
+  if (s_phasetimes_from < 0)
+    return;
+  const Clock::time_point now = Clock::now();
+  if (s_phases.phase >= 0 && s_phases.counting)
+    s_phases.ms[s_phases.replayed][s_phases.phase] += Ms(s_phases.since, now);
+  if (phase < 0 || phase >= LOGIC_PHASES)
+  {
+    if (s_phases.phase >= 0 && s_phases.counting)
+      ++s_phases.runs[s_phases.replayed];
+    s_phases.phase = -1;
+    return;
+  }
+  s_phases.phase = phase;
+  s_phases.replayed = Rollback::IsResimulating();
+  s_phases.since = Clock::now();
+}
+
+void ShadowMark(bool start)
+{
+  if (s_phasetimes_from < 0)
+    return;
+  const Clock::time_point now = Clock::now();
+  if (start)
+  {
+    s_shadows.running = true;
+    s_shadows.replayed = Rollback::IsResimulating();
+    s_shadows.since = now;
+    return;
+  }
+  if (!s_shadows.running)
+    return;
+  s_shadows.running = false;
+  if (!s_phases.counting)
+    return;
+  s_shadows.ms[s_shadows.replayed] += Ms(s_shadows.since, now);
+  ++s_shadows.passes[s_shadows.replayed];
+}
+
+void PadQueueMark(int readings)
+{
+  if (s_phasetimes_from < 0 || !s_phases.counting)
+    return;
+  ++s_pad_queue_steps[Rollback::IsResimulating()][std::clamp(readings, 0, PAD_QUEUE_SLOTS)];
+}
+
+const std::vector<DrawHookSite>& DrawHookSites()
+{
+  static const std::vector<DrawHookSite> sites = [] {
+    std::vector<DrawHookSite> out;
+    for (const DrawSite& site : DRAW_SITES)
+      out.push_back({site.address, site.word, site.kind == DrawSiteKind::TaskStart});
+    return out;
+  }();
+  return sites;
+}
+
+void DrawMark(u32 address, const std::string& task_name)
+{
+  if (s_phasetimes_from < 0)
+    return;
+  const Clock::time_point now = Clock::now();
+  const auto site = std::ranges::find(DRAW_SITES, address, &DrawSite::address);
+  if (site == DRAW_SITES.end())
+    return;
+  const bool replayed = Rollback::IsResimulating();
+  switch (site->kind)
+  {
+  case DrawSiteKind::Frame:
+    if (s_phases.counting)
+      ++s_draw.frames[replayed];
+    break;
+  case DrawSiteKind::TaskStart:
+    CloseDrawSegment(now);
+    s_draw.task_open = true;
+    s_draw.task_pass = site->pass;
+    s_draw.task_replayed = replayed;
+    s_draw.task_name = task_name;
+    s_draw.task_since = Clock::now();
+    break;
+  case DrawSiteKind::TaskStop:
+    if (!s_draw.task_open || s_draw.task_pass != site->pass)
+      break;
+    CloseDrawSegment(now);
+    s_draw.task_open = false;
+    if (s_phases.counting)
+    {
+      s_draw.task_ms[s_draw.task_name][s_draw.task_replayed * DRAW_PASSES + site->pass] +=
+          Ms(s_draw.task_since, now);
+    }
+    break;
+  case DrawSiteKind::Segment:
+    CloseDrawSegment(now);
+    s_draw.segment = site->label;
+    s_draw.segment_replayed = replayed;
+    s_draw.segment_since = Clock::now();
+    break;
+  }
+}
+
+void NoteLockedCacheWrite(bool dma, u32 blocks)
+{
+  if (s_phasetimes_from < 0 || !s_phases.counting)
+    return;
+  if (dma)
+  {
+    s_draw.dma_writes.fetch_add(1, std::memory_order_relaxed);
+    s_draw.dma_blocks.fetch_add(blocks, std::memory_order_relaxed);
+  }
+  else
+  {
+    s_draw.lock_writes.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+const std::vector<TraceSite>& TraceSites()
+{
+  static const std::vector<TraceSite> sites{
+      {0x80029438, 0x9421FAD0, 'P', false},
+      {0x80017618, 0x9421FFE0, 'L', false},
+      {0x801F1D24, 0x2C040000, 'C', true},
+      {0x8000E214, 0x9421FFD0, 'R', false},
+      {0x801F08D8, 0x9421FFE0, 'Y', true},
+      {0x80023C70, 0x9421FFF0, 'E', false},
+  };
+  return sites;
+}
+
+namespace
+{
+constexpr u64 TRACE_FLUSH_EVERY = 256;
+
+struct FrameTrace
+{
+  std::mutex mutex;
+  File::IOFile file;
+  std::chrono::steady_clock::time_point start;
+  u64 lines = 0;
+};
+
+FrameTrace& TraceState()
+{
+  static FrameTrace* const trace = [] {
+    auto* created = new FrameTrace();
+    const char* path = std::getenv("ORCA_FRAME_TRACE");
+    if (path && *path)
+      created->file.Open(path, "w");
+    created->start = std::chrono::steady_clock::now();
+    return created;
+  }();
+  return *trace;
+}
+}
+
+bool FrameTraceOn()
+{
+  return TraceState().file.IsOpen();
+}
+
+void TraceEvent(char kind, u64 ticks, u32 arg)
+{
+  FrameTrace& trace = TraceState();
+  if (!trace.file.IsOpen())
+    return;
+  const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - trace.start)
+                          .count();
+  const std::string line = fmt::format("{} {} {} {:x}\n", kind, micros, ticks, arg);
+  std::lock_guard lock(trace.mutex);
+  trace.file.WriteBytes(line.data(), line.size());
+  if (++trace.lines % TRACE_FLUSH_EVERY == 0)
+    trace.file.Flush();
+}
+
+namespace
+{
+std::atomic<u64> s_hidden_frames{0};
+std::array<std::atomic<u64>, 3> s_hidden_draws{};
+}
+
+void NoteHiddenFrame()
+{
+  s_hidden_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteHiddenDraw(HiddenDraw kind)
+{
+  s_hidden_draws[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void LogResimHide()
+{
+  const u64 frames = s_hidden_frames.load(std::memory_order_relaxed);
+  if (frames == 0)
+    return;
+  const double per = static_cast<double>(frames);
+  const auto draws = [per](HiddenDraw kind) {
+    return static_cast<double>(
+               s_hidden_draws[static_cast<std::size_t>(kind)].load(std::memory_order_relaxed)) /
+           per;
+  };
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Resim hide: {} re-run frames hid the scene; per hidden frame {:.2f} layer draws, "
+                 "{:.2f} shadow passes, {:.2f} texture copies skipped",
+                 frames, draws(HiddenDraw::Layer), draws(HiddenDraw::Shadow),
+                 draws(HiddenDraw::Copy));
+}
+
+void LogDrawTimes()
+{
+  for (const int replayed : {1, 0})
+  {
+    const u64 frames = s_draw.frames[replayed];
+    if (frames == 0)
+      continue;
+    const double per = static_cast<double>(frames);
+    std::array<double, DRAW_PASSES> pass_ms{};
+    std::vector<std::pair<double, const std::string*>> order;
+    for (const auto& [name, ms] : s_draw.task_ms)
+    {
+      double total = 0;
+      for (int pass = 0; pass < DRAW_PASSES; ++pass)
+      {
+        pass_ms[pass] += ms[replayed * DRAW_PASSES + pass] / per;
+        total += ms[replayed * DRAW_PASSES + pass] / per;
+      }
+      if (total > 0)
+        order.emplace_back(total, &name);
+    }
+    std::sort(order.begin(), order.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag draw from frame {}, {} {} frames, ms per frame: {} {:.3f}, {} {:.3f}, "
+                   "{} {:.3f}",
+                   s_phasetimes_from, frames, replayed ? "re-run" : "first-run", DRAW_PASS_NAMES[0],
+                   pass_ms[0], DRAW_PASS_NAMES[1], pass_ms[1], DRAW_PASS_NAMES[2], pass_ms[2]);
+    std::string tasks;
+    for (std::size_t i = 0; i < order.size() && i < DRAW_TASKS_LOGGED; ++i)
+    {
+      const auto& ms = s_draw.task_ms[*order[i].second];
+      tasks += fmt::format("{}{} {:.3f} ({:.3f}/{:.3f}/{:.3f})", tasks.empty() ? "" : "; ",
+                           *order[i].second, order[i].first,
+                           ms[replayed * DRAW_PASSES] / per, ms[replayed * DRAW_PASSES + 1] / per,
+                           ms[replayed * DRAW_PASSES + 2] / per);
+    }
+    NOTICE_LOG_FMT(ROLLBACK, "Diag draw by task, {} frames, ms per frame (before/solid/see-through): {}",
+                   replayed ? "re-run" : "first-run", tasks);
+    std::string segments;
+    for (const auto& [label, ms] : s_draw.segment_ms)
+    {
+      if (ms[replayed] > 0)
+        segments += fmt::format("{}{} {:.3f}", segments.empty() ? "" : ", ", label, ms[replayed] / per);
+    }
+    NOTICE_LOG_FMT(ROLLBACK, "Diag draw inside the scene's see-through pass, {} frames, ms per frame: {}",
+                   replayed ? "re-run" : "first-run", segments);
+  }
+  const u64 all_frames = s_draw.frames[0] + s_draw.frames[1];
+  if (all_frames > 0)
+  {
+    const double per = static_cast<double>(all_frames);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag locked cache, per frame: {:.1f} DMA register writes ({:.1f} blocks of 32 "
+                   "bytes), {:.1f} lock register writes",
+                   s_draw.dma_writes.load() / per, s_draw.dma_blocks.load() / per,
+                   s_draw.lock_writes.load() / per);
+  }
+}
+
+void LogPhaseTimes()
+{
+  LogDrawTimes();
+  for (const int replayed : {1, 0})
+  {
+    std::string each;
+    u64 steps = 0;
+    for (int readings = 0; readings <= PAD_QUEUE_SLOTS; ++readings)
+    {
+      steps += s_pad_queue_steps[replayed][readings];
+      each += fmt::format("{}{} waiting on {} steps", each.empty() ? "" : ", ", readings,
+                          s_pad_queue_steps[replayed][readings]);
+    }
+    if (steps == 0)
+      continue;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag pad queue from frame {}, {} {} reads by the game, controller readings "
+                   "waiting before each read: {}",
+                   s_phasetimes_from, steps, replayed ? "re-run" : "first-run", each);
+  }
+  for (const int replayed : {1, 0})
+  {
+    const u64 passes = s_shadows.passes[replayed];
+    if (passes == 0)
+      continue;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag shadow pass from frame {}, {} passes on {} frames: {:.3f} ms each on the "
+                   "main thread",
+                   s_phasetimes_from, passes, replayed ? "re-run" : "first-run",
+                   s_shadows.ms[replayed] / static_cast<double>(passes));
+  }
+  for (const int replayed : {1, 0})
+  {
+    const u64 runs = s_phases.runs[replayed];
+    if (runs == 0)
+      continue;
+    double total = 0;
+    std::string each;
+    for (int phase = 0; phase < LOGIC_PHASES; ++phase)
+    {
+      const double ms = s_phases.ms[replayed][phase] / static_cast<double>(runs);
+      total += ms;
+      each += fmt::format("{}{} {:.3f}", each.empty() ? "" : ", ", PHASE_NAMES[phase], ms);
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Diag logic phases from frame {}, {} {} logic steps, ms per step: total {:.3f}; "
+                   "{}",
+                   s_phasetimes_from, runs, replayed ? "re-run" : "first-run", total, each);
+  }
 }
 
 const std::vector<u32>& FrameSplitMarks()
@@ -345,6 +774,8 @@ void LogSummary()
 {
   if (s_framesplit)
     LogFrameSplit();
+  if (s_phasetimes_from >= 0)
+    LogPhaseTimes();
   if (!s_frames.ms.empty())
   {
     const auto& v = s_frames.ms;

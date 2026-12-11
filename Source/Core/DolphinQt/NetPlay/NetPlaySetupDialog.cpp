@@ -321,8 +321,7 @@ void NetPlaySetupDialog::SaveSettings()
 void NetPlaySetupDialog::OnTabChanged(int index)
 {
   constexpr int HOST_TAB = 1;
-  constexpr bool TOURNAMENT_MODE_OFFERED = false;
-  m_tournament_button->setVisible(TOURNAMENT_MODE_OFFERED && index == HOST_TAB);
+  m_tournament_button->setVisible(index == HOST_TAB);
   m_spectate_check->setVisible(index != HOST_TAB);
 }
 

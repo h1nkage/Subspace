@@ -12,6 +12,7 @@
 #include "Core/PowerPC/Interpreter/Interpreter_FPUtils.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 /*
@@ -379,6 +380,7 @@ void Interpreter::mtspr(Interpreter& interpreter, UGeckoInstruction inst)
     // Only the lower half of the register (upper half from a little endian perspective)
     // is modifiable, except for the DMAQL field.
     ppc_state.spr[index] = (ppc_state.spr[index] & 0xF0FF0000) | (old_value & 0x0F000000);
+    Rollback::Diag::NoteLockedCacheWrite(false, 0);
     break;
 
   case SPR_HID4:
@@ -419,6 +421,7 @@ void Interpreter::mtspr(Interpreter& interpreter, UGeckoInstruction inst)
 
       if (length == 0)
         length = 128;
+      Rollback::Diag::NoteLockedCacheWrite(true, length);
       if (DMAL(ppc_state).DMA_LD)
         interpreter.m_mmu.DMA_MemoryToLC(cache_address, mem_address, length);
       else

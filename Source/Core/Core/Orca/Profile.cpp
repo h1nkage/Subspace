@@ -79,7 +79,7 @@ void ForEachUniversalSetting(F&& f)
   f(Config::MAIN_VI_OVERCLOCK_ENABLE, false);
   f(Config::MAIN_MMU, false);
   f(Config::MAIN_FASTMEM, Config::MAIN_FASTMEM.GetDefaultValue());
-  f(Config::MAIN_ACCURATE_NANS, true);
+  f(Config::MAIN_ACCURATE_NANS, !TestNoAccurateNans());
   f(Config::MAIN_ACCURATE_FMADDS, Config::MAIN_ACCURATE_FMADDS.GetDefaultValue());
   f(Config::MAIN_FPRF, false);
   f(Config::MAIN_FLOAT_EXCEPTIONS, false);
@@ -295,6 +295,40 @@ bool TestSingleCore()
   return SessionActive() && EnvIs("ORCA_TEST_SINGLE_CORE", "1");
 }
 
+bool TestNoAccurateNans()
+{
+  return SessionActive() && EnvIs("ORCA_TEST_ACCURATE_NANS", "0");
+}
+
+bool TestResimHide()
+{
+  return SessionActive() && EnvIs("ORCA_TEST_RESIM_HIDE", "1");
+}
+
+std::optional<int> TestPadSampleAfterPoll()
+{
+  const std::string value = GetEnv("ORCA_TEST_PAD_SAMPLE_AFTER_POLL");
+  if (value.empty())
+    return std::nullopt;
+  return std::clamp(std::atoi(value.c_str()), 0, 5000);
+}
+
+int PadSampleAfterPollUs()
+{
+  constexpr int DEFAULT_PAD_SAMPLE_AFTER_POLL_US = 0;
+  return TestPadSampleAfterPoll().value_or(DEFAULT_PAD_SAMPLE_AFTER_POLL_US);
+}
+
+bool TestNoPadAnchor()
+{
+  return SessionActive() && EnvIs("ORCA_TEST_NO_PAD_ANCHOR", "1");
+}
+
+bool PadAnchorOn()
+{
+  return SessionActive() && !EnvIs("ORCA_TEST_NO_PAD_ANCHOR", "1");
+}
+
 std::optional<int> TestNetDelayMs()
 {
   const std::string value = GetEnv("ORCA_TEST_NET_DELAY_MS");
@@ -465,7 +499,9 @@ std::optional<u32> TestFxcFlags()
 
 bool TestOverridesActive()
 {
-  return TestPads() != 0 || TestSkipRender() || TestSingleCore() || TestNetDelayMs().has_value() ||
+  return TestPads() != 0 || TestSkipRender() || TestSingleCore() || TestNoAccurateNans() ||
+         TestResimHide() || TestPadSampleAfterPoll().has_value() || TestNoPadAnchor() ||
+         TestNetDelayMs().has_value() ||
          TestBlackoutConfig().has_value() ||
          TestSnapshotEvery() != 0 || TestFullSnapshots() || TestNoAfp() ||
          TestCpuCore().has_value() || !TestGateSpec().empty() || !TestQueueSpec().empty() ||

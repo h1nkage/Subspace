@@ -484,12 +484,16 @@ constexpr std::chrono::milliseconds SET_OVER_HOLD{1500};
 constexpr int DEFAULT_DELAY = 3;
 constexpr std::size_t AUTO_DELAY_SAMPLES = 8;
 constexpr std::size_t AUTO_DELAY_KEEP = 32;
-constexpr int AUTO_DELAY_REDUCTION = 2;
+constexpr int AUTO_DELAY_REDUCTION = 3;
 constexpr int AUTO_WINDOW_RTT_FACTOR = 3;
 constexpr int AUTO_DELAY_MIN_FRAMES = 1;
 constexpr int AUTO_DELAY_START_FRAMES = 2;
 constexpr int AUTO_DELAY_LOW_PING_MS = 100;
 constexpr int AUTO_DELAY_ABOVE_LOW_PING_FRAMES = 2;
+constexpr double AUTO_FRAME_MS = 1000.0 * 1001.0 / 60000.0;
+constexpr double AUTO_ROUND_TRIP_FRAME_MS = 2 * AUTO_FRAME_MS;
+constexpr int AUTO_PROFILE_MAX_FRAMES = 9;
+constexpr int AUTO_PROFILE_EXTRA_FRAMES = 1;
 constexpr int AUTO_DELAY_SHARE_WAIT_FRAMES = 600;
 
 bool s_auto_delay = [] {
@@ -568,15 +572,54 @@ int s_slower_target = 0;
 int s_slower_told = 0;
 std::optional<int> s_auto_target;
 
+int AutoNormalFrames(double game_round_trip_ms)
+{
+  if (game_round_trip_ms < 90)
+    return 1;
+  if (game_round_trip_ms < 140)
+    return 2;
+  return game_round_trip_ms < 190 ? 3 : 4;
+}
+
+int AutoFramesForDepth(double game_round_trip_ms, double depth)
+{
+  const double frames = std::ceil(game_round_trip_ms / AUTO_ROUND_TRIP_FRAME_MS - 0.5 - depth);
+  return std::clamp(static_cast<int>(frames), 1, AUTO_PROFILE_MAX_FRAMES);
+}
+
+int AutoProfileFrames(int reduction, int ping)
+{
+  const double game_round_trip_ms = ping + AUTO_FRAME_MS;
+  const int aggressive = AutoFramesForDepth(game_round_trip_ms, 3);
+  const int normal = std::max(AutoNormalFrames(game_round_trip_ms), aggressive);
+  int frames = normal;
+  if (reduction >= 4)
+  {
+    frames = std::min(aggressive, normal);
+  }
+  else if (reduction <= 2)
+  {
+    frames = std::clamp(std::min(normal + 1, AutoFramesForDepth(game_round_trip_ms, 0)), normal,
+                        AUTO_PROFILE_MAX_FRAMES);
+  }
+  return frames + AUTO_PROFILE_EXTRA_FRAMES;
+}
+
 int DelayForPing(int ping)
 {
-  const int network_frames = (ping * 3 + 50) / 100;
-  const int ping_floor = SubspaceDelay() && ping > AUTO_DELAY_LOW_PING_MS ?
-                             AUTO_DELAY_ABOVE_LOW_PING_FRAMES :
-                             AUTO_DELAY_MIN_FRAMES;
-  return std::max(std::clamp(std::max(network_frames - s_auto_reduction, ping_floor), 1,
-                             Orca::Net::Config{}.max_delay),
-                  s_auto_floor);
+  int frames = 0;
+  if (SubspaceDelay())
+  {
+    const int network_frames = (ping * 3 + 50) / 100;
+    const int ping_floor =
+        ping > AUTO_DELAY_LOW_PING_MS ? AUTO_DELAY_ABOVE_LOW_PING_FRAMES : AUTO_DELAY_MIN_FRAMES;
+    frames = std::max(network_frames - s_auto_reduction, ping_floor);
+  }
+  else
+  {
+    frames = AutoProfileFrames(s_auto_reduction, ping);
+  }
+  return std::max(std::clamp(frames, 1, Orca::Net::Config{}.max_delay), s_auto_floor);
 }
 
 void DecideAutoDelay(int ping, bool shared, const char* source = nullptr)

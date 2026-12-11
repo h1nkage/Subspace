@@ -3,7 +3,10 @@
 
 #include "Core/HLE/HLE_Misc.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <string>
+#include <unordered_map>
 
 #include "Core/HLE/HLE.h"
 #include "Core/Rollback/Diag.h"
@@ -11,6 +14,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
 #include "Core/GeckoCode.h"
 #include "Core/HW/CPU.h"
 #include "Core/Host.h"
@@ -106,10 +110,13 @@ void OrcaFrameMark(const Core::CPUThreadGuard&)
 
 void OrcaOneOffCopy(const Core::CPUThreadGuard&)
 {
+  constexpr u32 RESULTS_COLUMN_DRAW = 0x800E8F1C;
   static const bool off = [] {
     const char* env = std::getenv("ORCA_TEST_NO_COPY_DRAW");
     return env && *env == '1';
   }();
+  if (HLE::CurrentHookAddress() == RESULTS_COLUMN_DRAW)
+    VideoCommon_SyncGpu();
   if (off || !Rollback::DrawingSkipped())
     return;
   static u64 s_forced = 0;
@@ -120,6 +127,16 @@ void OrcaOneOffCopy(const Core::CPUThreadGuard&)
                    HLE::CurrentHookAddress(), s_forced);
   }
   VideoCommon_DrawRestOfFrame();
+}
+
+void OrcaLoopTop(const Core::CPUThreadGuard& guard)
+{
+  Rollback::AnchorPads(guard);
+}
+
+void OrcaPadPass(const Core::CPUThreadGuard& guard)
+{
+  Rollback::CheckAnchoredPads(guard);
 }
 
 void OrcaPendingCopy(const Core::CPUThreadGuard& guard)
@@ -137,5 +154,128 @@ void OrcaPendingCopy(const Core::CPUThreadGuard& guard)
                              "picture comes from the previous frame, which was not drawn",
                    s_pending);
   }
+}
+
+void OrcaLogicPhase(const Core::CPUThreadGuard& guard)
+{
+  if (HLE::CurrentHookAddress() != Rollback::Diag::LOGIC_PHASE_START)
+  {
+    Rollback::Diag::PhaseMark(-1);
+    return;
+  }
+  Rollback::Diag::PhaseMark(static_cast<int>(
+      guard.GetSystem().GetPPCState().gpr[Rollback::Diag::LOGIC_PHASE_REGISTER]));
+}
+
+void OrcaShadowMark(const Core::CPUThreadGuard&)
+{
+  Rollback::Diag::ShadowMark(HLE::CurrentHookAddress() == Rollback::Diag::SHADOW_PASS_START);
+}
+
+void OrcaPadQueue(const Core::CPUThreadGuard& guard)
+{
+  const u32 pad_system = guard.GetSystem().GetPPCState().gpr[3];
+  const u32 queue =
+      PowerPC::MMU::HostRead<u32>(guard, pad_system + Rollback::Diag::PAD_SYSTEM_QUEUE);
+  if (queue < 0x80000000u)
+    return;
+  const int oldest =
+      PowerPC::MMU::HostRead<u16>(guard, queue + Rollback::Diag::PAD_QUEUE_OLDEST);
+  const int newest =
+      PowerPC::MMU::HostRead<u16>(guard, queue + Rollback::Diag::PAD_QUEUE_NEWEST);
+  int readings = newest - oldest;
+  if (readings < 0)
+    readings += Rollback::Diag::PAD_QUEUE_SLOTS;
+  Rollback::Diag::PadQueueMark(readings);
+}
+
+void OrcaDrawMark(const Core::CPUThreadGuard& guard)
+{
+  static constexpr u32 TASK_NAME_CHARS = 40;
+  static std::unordered_map<u32, std::string> s_task_names;
+  static const std::string s_unknown = "(unknown task)";
+  const u32 address = HLE::CurrentHookAddress();
+  const auto& sites = Rollback::Diag::DrawHookSites();
+  const auto site = std::ranges::find(sites, address, &Rollback::Diag::DrawHookSite::address);
+  if (site == sites.end() || !site->reads_task)
+  {
+    Rollback::Diag::DrawMark(address, s_unknown);
+    return;
+  }
+  const u32 task = guard.GetSystem().GetPPCState().gpr[3];
+  if (!PowerPC::MMU::HostIsRAMAddress(guard, task))
+  {
+    Rollback::Diag::DrawMark(address, s_unknown);
+    return;
+  }
+  const u32 name_address = PowerPC::MMU::HostRead<u32>(guard, task);
+  auto it = s_task_names.find(name_address);
+  if (it == s_task_names.end())
+  {
+    std::string name;
+    for (u32 i = 0; i < TASK_NAME_CHARS && PowerPC::MMU::HostIsRAMAddress(guard, name_address + i);
+         ++i)
+    {
+      const u8 c = PowerPC::MMU::HostRead<u8>(guard, name_address + i);
+      if (c < 0x20 || c > 0x7E)
+        break;
+      name += static_cast<char>(c);
+    }
+    it = s_task_names.emplace(name_address, name.empty() ? s_unknown : name).first;
+  }
+  Rollback::Diag::DrawMark(address, it->second);
+}
+
+void OrcaResimHide(const Core::CPUThreadGuard& guard)
+{
+  if (!Rollback::SceneHidden())
+    return;
+  u32& value = guard.GetSystem().GetPPCState().gpr[0];
+  switch (HLE::CurrentHookAddress())
+  {
+  case Rollback::Diag::HIDE_LAYER_TEST:
+    if ((value & Rollback::Diag::HIDE_LAYER_BIT) != 0)
+    {
+      value &= ~Rollback::Diag::HIDE_LAYER_BIT;
+      Rollback::Diag::NoteHiddenDraw(Rollback::Diag::HiddenDraw::Layer);
+    }
+    break;
+  case Rollback::Diag::HIDE_SHADOW_TEST:
+    if ((value & Rollback::Diag::HIDE_SHADOW_BIT) != 0)
+    {
+      value &= ~Rollback::Diag::HIDE_SHADOW_BIT;
+      Rollback::Diag::NoteHiddenDraw(Rollback::Diag::HiddenDraw::Shadow);
+    }
+    break;
+  case Rollback::Diag::HIDE_COPY_SLOT:
+    if ((value & Rollback::Diag::HIDE_SLOT_SIGN_BIT) == 0)
+    {
+      value = Rollback::Diag::HIDE_NO_COPY_SLOT;
+      Rollback::Diag::NoteHiddenDraw(Rollback::Diag::HiddenDraw::Copy);
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+void OrcaTraceMark(const Core::CPUThreadGuard& guard)
+{
+  Core::System& system = guard.GetSystem();
+  const auto& sites = Rollback::Diag::TraceSites();
+  const auto site =
+      std::ranges::find(sites, HLE::CurrentHookAddress(), &Rollback::Diag::TraceSite::address);
+  if (site == sites.end())
+    return;
+  const u32 arg = site->reads_r3 ? system.GetPPCState().gpr[3] : 0;
+  Rollback::Diag::TraceEvent(Rollback::IsResimulating() ? static_cast<char>(site->kind + 32) :
+                                                          site->kind,
+                             system.GetCoreTiming().GetTicks(), arg);
+}
+
+void OrcaLogicStep(const Core::CPUThreadGuard& guard)
+{
+  Rollback::NoteLogicStep();
+  OrcaTraceMark(guard);
 }
 }  // namespace HLE_Misc

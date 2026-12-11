@@ -11,6 +11,7 @@ class QComboBox;
 class QHBoxLayout;
 class QGridLayout;
 class QGroupBox;
+class QLabel;
 class QPushButton;
 
 namespace Core
@@ -33,6 +34,7 @@ private:
 
   void CreateLayout();
   void ConnectWidgets();
+  void UpdateAdapterPollRate();
 
   // Gamecube
   QGroupBox* m_gc_box;
@@ -40,4 +42,5 @@ private:
   std::array<QComboBox*, 4> m_gc_controller_boxes;
   std::array<QPushButton*, 4> m_gc_buttons;
   std::array<QHBoxLayout*, 4> m_gc_groups;
+  QLabel* m_adapter_poll_rate;
 };
