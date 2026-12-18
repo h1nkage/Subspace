@@ -1069,6 +1069,7 @@ Step Session::Fail(std::string error)
 {
   if (m_error.empty())
     m_error = std::move(error);
+  m_idle_rollback = false;
   if (m_resim_until >= 0)
   {
     m_resim_until = -1;
@@ -1081,6 +1082,70 @@ Step Session::Fail(std::string error)
 Step Session::OnBoundary(int completed_frame, const Pad& local_pad)
 {
   return OnBoundary(completed_frame, local_pad, nullptr);
+}
+
+int Session::IdleDepth(int completed_frame)
+{
+  if (!m_error.empty() || !m_transport.Connected() || m_resim_until >= 0 || m_wait_pending ||
+      m_waiting || m_stalling || CatchingUp() || completed_frame != m_frame - 1)
+  {
+    return 0;
+  }
+  ReceivePackets();
+  if (!m_error.empty() || m_dirty >= m_frame)
+    return 0;
+  const auto after = m_saved.upper_bound(m_dirty);
+  const int from = after == m_saved.begin() ? m_dirty : *std::prev(after);
+  return std::max(m_frame - from, 1);
+}
+
+std::optional<Step> Session::IdleCheck(int completed_frame)
+{
+  if (!m_error.empty() || !m_transport.Connected() || m_resim_until >= 0 || m_wait_pending ||
+      m_waiting || m_stalling || CatchingUp() || completed_frame != m_frame - 1)
+  {
+    return std::nullopt;
+  }
+  ReceivePackets();
+  if (!m_error.empty())
+    return Step{StepKind::Ended, m_frame};
+  if (m_dirty >= m_frame)
+    return std::nullopt;
+  const Step step = StartRollback();
+  if (step.kind == StepKind::Rollback)
+  {
+    m_idle_rollback = true;
+    ++m_stats.idle_rollbacks;
+  }
+  return step;
+}
+
+Step Session::StartRollback()
+{
+  const int dirty = m_dirty;
+  m_dirty = INT_MAX;
+  if (m_frame - dirty > m_config.max_rollback)
+    return Fail(fmt::format("Rollback of {} frames exceeds the limit", m_frame - dirty));
+  const auto after = m_saved.upper_bound(dirty);
+  const int from = after == m_saved.begin() ? -1 : *std::prev(after);
+  const int depth = m_frame - from;
+  if (from < 0 || depth > m_config.max_rollback + MAX_SNAPSHOT_EVERY - 1)
+    return Fail(fmt::format("No snapshot to roll back to frame {} from", dirty));
+  m_last_saved = -1;
+  if (!m_game.Load(from))
+    return Fail(fmt::format("Loading frame {} failed", from));
+  m_saved.erase(m_saved.upper_bound(from), m_saved.end());
+  ++m_stats.rollbacks;
+  m_stats.resimulated_frames += depth;
+  m_stats.deepest_rollback = std::max(m_stats.deepest_rollback, depth);
+  m_guessed_frames += m_frame - dirty;
+  m_resim_until = m_frame - 1;
+  m_game.SetResimulating(true);
+  m_game.SetFinalResimFrame(from == m_resim_until);
+  const Pads pads = PadsFor(from);
+  m_used[from] = pads;
+  m_game.SetPads(from, pads);
+  return {StepKind::Rollback, from};
 }
 
 Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* co_pads)
@@ -1106,6 +1171,11 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
     m_resim_until = -1;
     m_game.SetResimulating(false);
     m_game.SetFinalResimFrame(false);
+    if (m_idle_rollback)
+    {
+      m_idle_rollback = false;
+      return {StepKind::IdleDone, m_frame};
+    }
   }
   else
   {
@@ -1146,32 +1216,7 @@ Step Session::OnBoundary(int completed_frame, const Pad& local_pad, const Pads* 
   SendPacket();
 
   if (m_dirty < m_frame)
-  {
-    const int dirty = m_dirty;
-    m_dirty = INT_MAX;
-    if (m_frame - dirty > m_config.max_rollback)
-      return Fail(fmt::format("Rollback of {} frames exceeds the limit", m_frame - dirty));
-    const auto after = m_saved.upper_bound(dirty);
-    const int from = after == m_saved.begin() ? -1 : *std::prev(after);
-    const int depth = m_frame - from;
-    if (from < 0 || depth > m_config.max_rollback + MAX_SNAPSHOT_EVERY - 1)
-      return Fail(fmt::format("No snapshot to roll back to frame {} from", dirty));
-    m_last_saved = -1;
-    if (!m_game.Load(from))
-      return Fail(fmt::format("Loading frame {} failed", from));
-    m_saved.erase(m_saved.upper_bound(from), m_saved.end());
-    ++m_stats.rollbacks;
-    m_stats.resimulated_frames += depth;
-    m_stats.deepest_rollback = std::max(m_stats.deepest_rollback, depth);
-    m_guessed_frames += m_frame - dirty;
-    m_resim_until = m_frame - 1;
-    m_game.SetResimulating(true);
-    m_game.SetFinalResimFrame(from == m_resim_until);
-    const Pads pads = PadsFor(from);
-    m_used[from] = pads;
-    m_game.SetPads(from, pads);
-    return {StepKind::Rollback, from};
-  }
+    return StartRollback();
 
   if (m_frame - ConfirmedFrame() > StallLimit())
   {

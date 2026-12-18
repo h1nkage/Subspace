@@ -49,6 +49,7 @@ class NetPlaySetupDialog;
 class NetworkWidget;
 class RegisterWidget;
 class RenderWidget;
+class ReplayBrowser;
 class SearchBar;
 class SettingsWindow;
 class SkylanderPortalWindow;
@@ -247,6 +248,9 @@ private:
   MenuBar* m_menu_bar;
   SearchBar* m_search_bar;
   GameList* m_game_list;
+  QWidget* m_game_page = nullptr;
+  ReplayBrowser* m_replay_browser = nullptr;
+  QWidget* m_page_before_render = nullptr;
   GameCount* m_game_count;
   RenderWidget* m_render_widget = nullptr;
   bool m_rendering_to_main;

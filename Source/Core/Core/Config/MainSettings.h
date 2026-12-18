@@ -253,6 +253,7 @@ extern const Info<bool> MAIN_OSD_MESSAGES;
 extern const Info<int> MAIN_OSD_FONT_SIZE;
 extern const Info<bool> MAIN_SKIP_NKIT_WARNING;
 extern const Info<bool> MAIN_CONFIRM_ON_STOP;
+extern const Info<bool> MAIN_CONFIRM_REPLAY_DELETE;
 
 enum class ShowCursor
 {

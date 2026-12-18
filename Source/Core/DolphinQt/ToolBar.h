@@ -22,6 +22,7 @@ public:
   void closeEvent(QCloseEvent*) override;
 signals:
   void OpenPressed();
+  void ReplaysPressed();
   void NetPlayPressed();
   void FindMatchPressed();
   void PlayPressed();

@@ -579,6 +579,21 @@ namespace
 {
 std::optional<bool> s_ranked_for_tests;
 std::optional<bool> s_casual_for_tests;
+bool s_lines_set = false;
+
+void Retire(GuestMemory& m)
+{
+  if (const std::optional<State> stored = ReadState(m))
+  {
+    if (const View v = ReadView(m); v.present && stored->phase == Phase::Select &&
+                                    m.Read32(v.task + TASK_PORT) != PORT_ANY)
+    {
+      m.Write32(v.task + TASK_PORT, PORT_ANY);
+    }
+  }
+  ClearState(m);
+  StageCursors::Clear(m);
+}
 
 bool HeaderSays(const GuestMemory& m, u8 mode)
 {
@@ -610,6 +625,11 @@ bool CasualBrawlMatch(const GuestMemory& m)
   if (s_casual_for_tests)
     return *s_casual_for_tests;
   return HeaderSays(m, kModeCasual);
+}
+
+bool Active(const GuestMemory& m)
+{
+  return (RankedBrawlMatch(m) || CasualBrawlMatch(m)) && !ReadTraining(m);
 }
 
 RS::SetView SetOf(const GuestMemory& m, const State& s, std::array<u8, 2>* score)
@@ -931,6 +951,17 @@ void FrameHook(const Core::CPUThreadGuard& guard, bool resimulating,
   if (!VanillaBrawl())
     return;
   GuardMemory memory(guard);
+  if (!Active(memory))
+  {
+    if (memory.Valid(kRegion) && memory.Read32(kRegion + O_MAGIC) == kMagic)
+      Retire(memory);
+    if (s_lines_set && !resimulating)
+    {
+      SetRulesLines({}, {});
+      s_lines_set = false;
+    }
+    return;
+  }
   bool p1 = false, p2 = false;
   for (const Orca::Events::PortInfo& p : ports)
   {
@@ -958,6 +989,7 @@ void FrameHook(const Core::CPUThreadGuard& guard, bool resimulating,
     }
     auto [line, note] = Lines(memory, ports);
     SetRulesLines(std::move(line), std::move(note));
+    s_lines_set = true;
   }
 }
 
@@ -966,6 +998,8 @@ void GateMasks(const Core::CPUThreadGuard& guard, Rollback::InputGate::Masks* ma
   if (!VanillaBrawl())
     return;
   GuardMemory memory(guard);
+  if (!Active(memory))
+    return;
   Masks(memory, masks);
 }
 }

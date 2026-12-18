@@ -9,6 +9,10 @@
 #include <unordered_map>
 
 #include "Core/HLE/HLE.h"
+#include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/HitboxView.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/UX/GamePatches.h"
 #include "Core/Rollback/Diag.h"
 #include "Core/Rollback/Rollback.h"
 
@@ -94,6 +98,12 @@ void GeckoReturnTrampoline(const Core::CPUThreadGuard& guard)
 }
 // Start hook: runs before the instruction at the profile's frame boundary, which then executes
 // normally. Snapshots are saved and loaded here.
+void OrcaHitboxFrame(const Core::CPUThreadGuard& guard)
+{
+  Orca::UX::ApplyOfflinePatches(guard);
+  Orca::Brawl::HitboxView::Capture(Orca::UX::GuardMemory(guard), true);
+}
+
 void OrcaFrameBoundary(const Core::CPUThreadGuard& guard)
 {
   if (Rollback::Diag::FrameSplit())
@@ -141,7 +151,7 @@ void OrcaPadPass(const Core::CPUThreadGuard& guard)
 
 void OrcaPendingCopy(const Core::CPUThreadGuard& guard)
 {
-  if (!Rollback::DrawingSkipped())
+  if (!Rollback::DrawingSkipped() && !Orca::UX::ReplayPlayback::DrawSkipped())
     return;
   const u32 flags_address = guard.GetSystem().GetPPCState().gpr[3];
   const u8 flags = PowerPC::MMU::HostRead<u8>(guard, flags_address);
@@ -154,6 +164,27 @@ void OrcaPendingCopy(const Core::CPUThreadGuard& guard)
                              "picture comes from the previous frame, which was not drawn",
                    s_pending);
   }
+}
+
+void OrcaGameDraw(const Core::CPUThreadGuard& guard)
+{
+  Orca::UX::ReplayPlayback::TraceAfterEnd(Orca::UX::ReplayPlayback::AfterEnd::DrawCall);
+  auto& ppc_state = guard.GetSystem().GetPPCState();
+  static bool s_skip_this_draw = false;
+  if (HLE::CurrentHookAddress() == Rollback::Diag::GAME_DRAW_CALLS.front())
+    s_skip_this_draw = Orca::UX::ReplayPlayback::DrawSkipped();
+  Rollback::Diag::Crumb(s_skip_this_draw ? "running the game (a draw call was skipped)" :
+                                           "running the game (inside a draw call)");
+  if (s_skip_this_draw)
+  {
+    ppc_state.npc = LR(ppc_state);
+    return;
+  }
+  const u32 caller_stack = ppc_state.gpr[1];
+  const u32 stack = caller_stack - Rollback::Diag::GAME_DRAW_STACK_BYTES;
+  PowerPC::MMU::HostWrite<u32>(guard, caller_stack, stack);
+  ppc_state.gpr[1] = stack;
+  ppc_state.npc = HLE::CurrentHookAddress() + 4;
 }
 
 void OrcaLogicPhase(const Core::CPUThreadGuard& guard)
@@ -276,6 +307,7 @@ void OrcaTraceMark(const Core::CPUThreadGuard& guard)
 void OrcaLogicStep(const Core::CPUThreadGuard& guard)
 {
   Rollback::NoteLogicStep();
+  Orca::UX::ReplayPlayback::LogicStep(guard);
   OrcaTraceMark(guard);
 }
 }  // namespace HLE_Misc

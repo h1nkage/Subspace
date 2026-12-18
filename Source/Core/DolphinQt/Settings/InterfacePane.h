@@ -52,6 +52,7 @@ private:
   ConfigBool* m_checkbox_time_tracking;
 
   ConfigBool* m_checkbox_confirm_on_stop;
+  ConfigBool* m_checkbox_confirm_replay_delete;
   ConfigBool* m_checkbox_use_panic_handlers;
   ConfigBool* m_checkbox_show_active_title;
   ConfigBool* m_checkbox_pause_on_focus_lost;

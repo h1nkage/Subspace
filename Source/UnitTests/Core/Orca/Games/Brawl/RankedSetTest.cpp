@@ -3,6 +3,7 @@
 
 #include <array>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -200,6 +201,42 @@ TEST(OrcaRankedSet, BestOfThree)
   const SetState after = Play(s, Ruleset::Brawl, 13000, Result(0, 1));
   EXPECT_EQ(after.games, 3);
   EXPECT_FALSE(after.fight);
+}
+
+ResultBlock OnPorts(const ResultBlock& two, int low, int high)
+{
+  ResultBlock b = two;
+  b.ports = {};
+  b.ports[static_cast<std::size_t>(low)] = two.ports[0];
+  b.ports[static_cast<std::size_t>(high)] = two.ports[1];
+  return b;
+}
+
+TEST(OrcaRankedSet, AnyTwoPortsCountLowerPortFirst)
+{
+  for (const auto& [low, high] : std::array<std::pair<int, int>, 6>{
+           {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}}})
+  {
+    const ResultBlock first = OnPorts(Result(0, 1), low, high);
+    EXPECT_EQ(RankedSet::SidePorts(first), (std::array<int, 2>{low, high}));
+    SetState s;
+    s = Play(s, Ruleset::Brawl, 1000, first);
+    EXPECT_EQ(s.games, 1);
+    EXPECT_EQ(s.wins, (std::array<u8, 2>{1, 0}));
+    s = Play(s, Ruleset::Brawl, 5000, OnPorts(Result(1, 0, 0, 2), low, high));
+    EXPECT_EQ(s.wins, (std::array<u8, 2>{1, 1}));
+    EXPECT_EQ(s.records[1].winner, 1);
+  }
+}
+
+TEST(OrcaRankedSet, ThreePlayersAreNotCounted)
+{
+  ResultBlock three = Result(0, 1);
+  three.ports[3] = three.ports[1];
+  EXPECT_FALSE(RankedSet::SidePorts(three).has_value());
+  SetState s;
+  s = Play(s, Ruleset::Brawl, 1000, three);
+  EXPECT_EQ(s.games, 0);
 }
 
 TEST(OrcaRankedSet, VoidGamesAreNotRecorded)

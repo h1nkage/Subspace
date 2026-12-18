@@ -48,14 +48,14 @@ bool CopyFolder(const QString& from, const QString& to)
 }
 }
 
-QString NextLogPath()
+QString NextLogPath(const QString& name)
 {
   constexpr int OLD_NUMBERED_LOGS = 5;
   constexpr qint64 MAX_LOG_BYTES = 20 * 1024 * 1024;
   const QString logs = QString::fromStdString(File::GetUserPath(D_LOGS_IDX));
   for (int n = 1; n <= OLD_NUMBERED_LOGS; ++n)
-    QFile::remove(logs + QStringLiteral("orca-engine.%1.log").arg(n));
-  const QString path = logs + QStringLiteral("orca-engine.log");
+    QFile::remove(logs + QStringLiteral("%1.%2.log").arg(name).arg(n));
+  const QString path = logs + name + QStringLiteral(".log");
   if (QFileInfo(path).size() > MAX_LOG_BYTES)
     QFile::remove(path);
   QFile log(path);

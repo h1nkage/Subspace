@@ -23,8 +23,13 @@
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/TimeUtil.h"
+#include "Core/Core.h"
 #include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/RankedSet.h"
+#include "Core/Orca/Games/Brawl/ReplayInfo.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/Session/Online.h"
+#include "Core/Rollback/Harness.h"
 
 namespace Orca::UX::ReplayCapture
 {
@@ -51,6 +56,9 @@ constexpr u32 REWIND_ROOM = 0x8000;
 constexpr int MAX_RECORDS = 0xFFFF;
 constexpr int KEEP_FRAMES = 60 * 60;
 constexpr u32 MAGIC = 0x50523035;
+constexpr u32 CLOCK_FRAMES_PER_SECOND = 60;
+constexpr u32 MOST_GAME_SECONDS = 601;
+constexpr u8 RESULT_HAS_GAME_TIME = 0x80;
 
 struct Snap
 {
@@ -58,6 +66,7 @@ struct Snap
   bool recording = false;
   int count = 0;
   u32 cursor = 0;
+  u32 clock = 0;
 };
 
 struct Take
@@ -69,7 +78,9 @@ struct Take
   u32 stream_offset = 0;
   u32 section = 0;
   std::map<int, std::vector<u8>> records;
+  std::map<int, u64> sums;
   std::vector<std::string> names;
+  std::vector<int> name_ports;
   std::array<std::string, 4> hud_names;
 };
 
@@ -85,12 +96,6 @@ u32 RewindRoom()
     return n > 0x100 ? static_cast<u32>(n) : REWIND_ROOM;
   }();
   return s_room;
-}
-
-u32 RecordSize(u8 flag)
-{
-  return 1 + 4 * static_cast<u32>(std::popcount(static_cast<unsigned>(flag & 0xF))) +
-         4 * ((flag >> 4) & 7);
 }
 
 std::string CleanName(std::string name)
@@ -133,6 +138,70 @@ void AppendNames(std::vector<u8>* file, const std::array<std::string, 4>& names)
   }
 }
 
+u8 ModeCode()
+{
+  if (Orca::Online::TournamentBestOf() != 0)
+    return 4;
+  const char* kind = std::getenv("ORCA_REPLAY_KIND");
+  const std::string_view value = kind ? kind : "";
+  if (value == "friends")
+    return 1;
+  if (value == "casual")
+    return 2;
+  if (value == "ranked")
+    return 3;
+  return 0;
+}
+
+std::array<u8, 8> ResultBytes(const Orca::Engine::GameResult& r, u32 clock_frames)
+{
+  std::array<u8, 8> out{};
+  out[0] = r.kind == Orca::Engine::GameResult::Kind::Win  ? 0 :
+           r.kind == Orca::Engine::GameResult::Kind::Draw ? 1 :
+                                                            2;
+  unsigned winners = r.winning_ports;
+  if (winners == 0 && r.kind == Orca::Engine::GameResult::Kind::Win && r.winner_port >= 0 &&
+      r.winner_port < 4)
+  {
+    winners = 1u << r.winner_port;
+  }
+  const u32 seconds = std::min(clock_frames / CLOCK_FRAMES_PER_SECOND, MOST_GAME_SECONDS);
+  out[1] = static_cast<u8>((winners & 0xF) | RESULT_HAS_GAME_TIME | ((seconds >> 8 & 3) << 4));
+  out[2] = static_cast<u8>(seconds & 0xFF);
+  out[3] = ModeCode();
+  for (int i = 0; i < 4; ++i)
+    out[4 + i] = static_cast<u8>(static_cast<s8>(std::clamp(r.stocks[i], -1, 127)));
+  return out;
+}
+
+void AppendResult(std::vector<u8>* file, const std::array<u8, 8>& result)
+{
+  file->insert(file->end(), UX::ReplayPlayback::RESULT_MAGIC.begin(),
+               UX::ReplayPlayback::RESULT_MAGIC.end());
+  file->push_back(UX::ReplayPlayback::RESULT_VERSION);
+  file->insert(file->end(), result.begin(), result.end());
+}
+
+void AppendChecks(std::vector<u8>* file, const std::vector<std::pair<u32, u64>>& sums)
+{
+  constexpr std::size_t MAX_CHECKS = 0xFFFF;
+  if (sums.empty())
+    return;
+  const std::size_t count = std::min(sums.size(), MAX_CHECKS);
+  file->insert(file->end(), UX::ReplayPlayback::CHECKS_MAGIC.begin(),
+               UX::ReplayPlayback::CHECKS_MAGIC.end());
+  file->push_back(UX::ReplayPlayback::CHECKS_VERSION);
+  file->push_back(static_cast<u8>(count >> 8));
+  file->push_back(static_cast<u8>(count));
+  for (std::size_t i = 0; i < count; ++i)
+  {
+    for (int shift = 24; shift >= 0; shift -= 8)
+      file->push_back(static_cast<u8>(sums[i].first >> shift));
+    for (int shift = 56; shift >= 0; shift -= 8)
+      file->push_back(static_cast<u8>(sums[i].second >> shift));
+  }
+}
+
 std::vector<std::string> PortNames(const std::vector<Orca::Events::PortInfo>& ports)
 {
   std::vector<std::pair<int, std::string>> named;
@@ -149,6 +218,18 @@ std::vector<std::string> PortNames(const std::vector<Orca::Events::PortInfo>& po
   std::vector<std::string> out;
   for (auto& [port, name] : named)
     out.push_back(std::move(name));
+  return out;
+}
+
+std::vector<int> NamePorts(const std::vector<Orca::Events::PortInfo>& ports)
+{
+  std::vector<int> out;
+  for (const Orca::Events::PortInfo& p : ports)
+  {
+    if (p.port >= 0 && p.port <= 3)
+      out.push_back(p.port);
+  }
+  std::sort(out.begin(), out.end());
   return out;
 }
 
@@ -250,6 +331,8 @@ std::filesystem::path ReplayDir()
 
 std::filesystem::path KindFolder()
 {
+  if (Orca::Online::TournamentBestOf() != 0)
+    return "Tournament";
   const char* kind = std::getenv("ORCA_REPLAY_KIND");
   const std::string_view value = kind ? kind : "";
   if (value == "friends")
@@ -261,16 +344,24 @@ std::filesystem::path KindFolder()
   return {};
 }
 
-std::string FileName(const std::vector<std::string>& names, const std::optional<std::tm>& t)
+std::string FileName(const std::vector<std::string>& names, const std::vector<int>& ports,
+                     const std::vector<u8>& body, const std::optional<std::tm>& t)
 {
   std::string base;
-  for (const std::string& n : names)
-    base += (base.empty() ? "" : "-") + n;
+  for (std::size_t i = 0; i < names.size(); ++i)
+  {
+    const int port = i < ports.size() ? ports[i] : -1;
+    const std::string character =
+        ReplayInfo::CharacterName(ReplayInfo::BodyCharacter(body, port));
+    base += (base.empty() ? "" : "-") + names[i];
+    if (!character.empty())
+      base += "(" + character + ")";
+  }
   if (base.empty())
     base = "replay";
   if (t)
   {
-    base += fmt::format("-{:02}-{:02}-{:04}-{:02}-{:02}", t->tm_mon + 1, t->tm_mday,
+    base += fmt::format("-{:02}-{:02}-{:04}-{:02}{:02}", t->tm_mon + 1, t->tm_mday,
                         t->tm_year + 1900, t->tm_hour, t->tm_min);
   }
   return base;
@@ -292,20 +383,24 @@ u64 OsTimeNow()
   return u64(seconds) * TICKS_PER_SECOND;
 }
 
-void WriteAsync(std::vector<u8> body, std::vector<std::string> names,
-                std::array<std::string, 4> hud_names, int records)
+void WriteAsync(std::vector<u8> body, std::vector<std::string> names, std::vector<int> ports,
+                std::array<std::string, 4> hud_names, int records, std::array<u8, 8> result,
+                std::vector<std::pair<u32, u64>> sums)
 {
-  std::thread([body = std::move(body), names = std::move(names), hud_names = std::move(hud_names),
-               records] {
+  std::thread([body = std::move(body), names = std::move(names), ports = std::move(ports),
+               hud_names = std::move(hud_names),
+               records, result, sums = std::move(sums)] {
     std::vector<u8> file = BuildFile(body, OsTimeNow());
     AppendNames(&file, hud_names);
+    AppendResult(&file, result);
+    AppendChecks(&file, sums);
     const std::optional<std::tm> t = Common::LocalTime(std::time(nullptr));
     std::filesystem::path dir = ReplayDir() / KindFolder();
     if (t)
       dir = dir / fmt::format("{:04}", t->tm_year + 1900) / fmt::format("{:02}", t->tm_mon + 1);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::string base = FileName(names, t);
+    const std::string base = FileName(names, ports, body, t);
     std::filesystem::path path = dir / (base + EXTENSION);
     for (int n = 2; std::filesystem::exists(path, ec) && n < 1000; ++n)
       path = dir / fmt::format("{}-{}{}", base, n, EXTENSION);
@@ -315,10 +410,16 @@ void WriteAsync(std::vector<u8> body, std::vector<std::string> names,
       ERROR_LOG_FMT(ROLLBACK, "Replay: couldn't write {}", path.string());
       return;
     }
-    NOTICE_LOG_FMT(ROLLBACK, "Replay: saved {} ({} frames, {} bytes)", path.filename().string(),
-                   records, file.size());
+    NOTICE_LOG_FMT(ROLLBACK, "Replay: saved {} ({} frames, {} bytes, {} gameplay checks)",
+                   path.filename().string(), records, file.size(), sums.size());
   }).detach();
 }
+}
+
+u32 RecordSize(u8 flag)
+{
+  return 1 + 4 * static_cast<u32>(std::popcount(static_cast<unsigned>(flag & 0xF))) +
+         4 * ((flag >> 4) & 7);
 }
 
 void Frame(const Core::CPUThreadGuard& guard, int frame,
@@ -350,6 +451,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame,
     Take take;
     take.id = s_next_take++;
     take.names = PortNames(ports);
+    take.name_ports = NamePorts(ports);
     take.hud_names = HudNames(ports);
     if (!CaptureHeader(m, buffer, section, &take))
       take.broken = true;
@@ -407,6 +509,18 @@ void Frame(const Core::CPUThreadGuard& guard, int frame,
     }
   }
 
+  if (recording && snap.take >= 0 && seen > 0 && seen != prev.count &&
+      seen % UX::ReplayPlayback::CHECK_EVERY == 0)
+  {
+    const auto checked = s_takes.find(snap.take);
+    if (checked != s_takes.end() && !checked->second.broken && !checked->second.capped)
+      checked->second.sums[seen] = Rollback::Harness::GameplaySum(guard.GetSystem());
+  }
+
+  const bool fresh_take = recording && (!prev.recording || prev.take < 0);
+  const u32 clock_before = fresh_take ? 0 : prev.clock;
+  const u32 clock = recording ? RankedSet::ReadFightClock(m).value_or(0) : 0;
+  snap.clock = std::max(clock_before, clock);
   snap.recording = recording;
   snap.count = seen;
   snap.cursor = cursor;
@@ -419,8 +533,9 @@ void Frame(const Core::CPUThreadGuard& guard, int frame,
   Prune(frame);
 }
 
-void GameEnded(int frame)
+void GameEnded(const Orca::Engine::GameResult& result)
 {
+  const int frame = result.frame;
   auto it = s_snaps.upper_bound(frame);
   if (it == s_snaps.begin())
     return;
@@ -439,6 +554,9 @@ void GameEnded(int frame)
     return;
   }
   const int count = std::min(snap.count, MAX_RECORDS);
+  const u32 clock_frames = snap.clock;
+  NOTICE_LOG_FMT(ROLLBACK, "Replay: game at frame {} ran {} clock frames over {} records", frame,
+                 clock_frames, count);
   std::vector<u8> stream;
   for (int i = 0; i < count; ++i)
   {
@@ -460,7 +578,15 @@ void GameEnded(int frame)
   const u32 entry = HEADER_SECTIONS + take.section * SECTION_SIZE;
   Put32(body, entry + 4, static_cast<u32>(stream.size()));
   Put16(body, entry + 8, static_cast<u16>(count));
-  WriteAsync(std::move(body), take.names, take.hud_names, count);
+  std::vector<std::pair<u32, u64>> sums;
+  for (const auto& [record, sum] : take.sums)
+  {
+    if (record <= count)
+      sums.emplace_back(static_cast<u32>(record), sum);
+  }
+  WriteAsync(std::move(body), take.names, take.name_ports, take.hud_names, count,
+             ResultBytes(result, clock_frames),
+             std::move(sums));
   s_takes.erase(take_it);
 }
 

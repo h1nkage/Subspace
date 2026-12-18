@@ -153,6 +153,7 @@ enum class StepKind
   Stall,
   Wait,
   Ended,
+  IdleDone,
 };
 
 struct Step
@@ -166,6 +167,7 @@ struct Stats
   int rollbacks = 0;
   int resimulated_frames = 0;
   int deepest_rollback = 0;
+  int idle_rollbacks = 0;
   int saves = 0;
   int snapshot_every = 1;
   int stalls = 0;
@@ -204,6 +206,8 @@ public:
 
   Step OnBoundary(int completed_frame, const Pad& local_pad);
   Step OnBoundary(int completed_frame, const Pad& local_pad, const Pads* co_pads);
+  std::optional<Step> IdleCheck(int completed_frame);
+  int IdleDepth(int completed_frame);
   void OnRoundTrip(int rtt_ms);
   void SetFixedDelay(std::optional<int> frames, bool automatic = false);
   void SetPredictionWindow(int frames);
@@ -294,6 +298,7 @@ private:
   void ReceiveCoPrefixReplies(const Packet& packet);
   void PrepareCoPrefixReplies(const Packet& packet);
   void ReceivePackets();
+  Step StartRollback();
   void ReceiveOne(const Packet& packet, bool input_only = false);
   bool ApplyGroups(const Packet& packet);
   void AddCoPads(Packet* packet) const;
@@ -348,6 +353,7 @@ private:
 
   int m_frame = 0;
   int m_resim_until = -1;
+  bool m_idle_rollback = false;
   int m_dirty;
 
   std::map<int, Pad> m_local;

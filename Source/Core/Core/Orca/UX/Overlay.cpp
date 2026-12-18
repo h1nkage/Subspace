@@ -13,9 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,9 @@
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/UX/Kit.h"
 #include "Core/Orca/UX/LoadCover.h"
+#include "Core/Orca/Games/Brawl/HitboxView.h"
+#include "Core/Orca/Games/Brawl/OnlineMenu.h"
+#include "Core/Orca/Games/Brawl/RankedSet.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/UX/OrbCombo.h"
 #include "Core/Orca/UX/QueueApp.h"
@@ -39,7 +44,9 @@
 #include "Core/Orca/UX/UX.h"
 #include "Core/Orca/UX/AppCard.h"
 #include "Core/Orca/UX/AppOrbDraw.h"
+#include "Core/Rollback/ReplayStream.h"
 #include "VideoCommon/AsyncRequests.h"
+#include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/OnScreenDisplay.h"
 #include "VideoCommon/Present.h"
 
@@ -82,6 +89,24 @@ int WaitingSeat(const T& stats)
     return stats.waiting_seat;
   else
     return -1;
+}
+
+const Rollback::ReplayStream::NameMap& WatchNames()
+{
+  static const Rollback::ReplayStream::NameMap names = [] {
+    const std::string fields = ::Orca::GetEnv("ORCA_WATCH_NAMES");
+    Rollback::ReplayStream::NameMap parsed =
+        Rollback::ReplayStream::ParseNames(fields).value_or(Rollback::ReplayStream::NameMap{});
+    std::string shown;
+    for (const auto& [port, name] : parsed)
+      shown += fmt::format("{}P{} \"{}\"", shown.empty() ? "" : ", ", port + 1, name);
+    NOTICE_LOG_FMT(ROLLBACK, "Watch names from the lobby: {}",
+                   shown.empty() ? (fields.empty() ? std::string("none sent") :
+                                                     fmt::format("none usable in \"{}\"", fields)) :
+                                   shown);
+    return parsed;
+  }();
+  return names;
 }
 
 std::string NameOf(const Events::PortInfo& p)
@@ -407,6 +432,7 @@ OverlayModel::Frame OverlayModel::View(double now_ms, Stats stats, Perf perf) co
     f.port_ms[port] = m_link.seat_lamp_ms[seat];
   }
   f.show_ping = ::Orca::Online::ShowPing();
+  f.hide_ping = ::Orca::Online::HidePing();
   f.hud_names = ::Orca::Online::HudNames();
   f.corner_sprite = ::Orca::Online::ShowCornerSprite();
   static const bool s_replay_session = !::Orca::GetEnv("ORCA_REPLAY_PLAY").empty();
@@ -424,21 +450,73 @@ OverlayModel::Frame OverlayModel::View(double now_ms, Stats stats, Perf perf) co
   }
   f.frame_ms = ::Orca::Online::ShowFrameMs();
   f.corner_ping = ::Orca::Online::ShowCornerPing();
+  if (::Orca::Online::Watching() && ::Orca::Online::TournamentBestOf() != 0)
+  {
+    if (const std::optional<std::array<int, 2>> wins = RankedSet::CurrentWins())
+    {
+      const Rollback::ReplayStream::NameMap& s_watch_names = WatchNames();
+      std::array<std::string, 4> by_port;
+      for (const Events::PortInfo& p : m_ports)
+      {
+        if (p.port >= 0 && p.port < 4)
+          by_port[static_cast<std::size_t>(p.port)] = NameOf(p);
+      }
+      if (s_watch_names.size() >= 2)
+      {
+        by_port = {};
+        for (const auto& [port, name] : s_watch_names)
+        {
+          if (port >= 0 && port < 4)
+            by_port[static_cast<std::size_t>(port)] = name;
+        }
+      }
+      std::array<std::string, 2> names{"Player", "Player"};
+      std::size_t side = 0;
+      for (const std::string& name : by_port)
+      {
+        if (!name.empty() && side < names.size())
+          names[side++] = name;
+      }
+      f.corner_set = fmt::format("{} {}-{} {}", names[0], (*wins)[0], (*wins)[1], names[1]);
+      f.corner_best_of = fmt::format("Bo{}", ::Orca::Online::TournamentBestOf());
+    }
+  }
+  const bool watching = ::Orca::Online::Watching();
   for (const Events::PortInfo& p : m_ports)
   {
-    if (!m_link.online || p.port < 0 || p.port >= 4)
+    if ((!m_link.online && !watching) || p.port < 0 || p.port >= 4)
       continue;
-    if (p.remote)
+    if (p.remote && !watching)
     {
       const int seat = ::Orca::Online::PortSeat(p.port);
       if (seat < 0 || seat >= 4 || m_link.seat_lamp_ms[seat] < 0)
         continue;
     }
-    f.port_names[p.port] = HudName(NameOf(p));
+    std::string shown_name = NameOf(p);
+    if (watching)
+    {
+      for (const auto& [watch_port, watch_name] : WatchNames())
+      {
+        if (watch_port == p.port && !watch_name.empty())
+          shown_name = watch_name;
+      }
+      f.replay_names = true;
+    }
+    f.port_names[p.port] = HudName(shown_name);
     if (!p.remote)
     {
       f.port_lamps[p.port] = f.lamp;
       f.port_ms[p.port] = m_link.lamp_ms;
+    }
+  }
+  if (watching)
+  {
+    for (const auto& [watch_port, watch_name] : WatchNames())
+    {
+      if (watch_port < 0 || watch_port >= 4 || watch_name.empty())
+        continue;
+      f.port_names[watch_port] = HudName(watch_name);
+      f.replay_names = true;
     }
   }
   if (m_link.online && m_link.stalled_ms > WAITING_AFTER_MS)
@@ -921,6 +999,23 @@ Scene Gather(double now)
     if (!waiting.empty())
       s.hint = s.hint.empty() ? waiting : waiting + " · " + s.hint;
   }
+  if (InTraining())
+  {
+    s.display.cursors.on = false;
+    s.search.clear();
+    s.search_note.clear();
+    s.rules.clear();
+    s.rules_note.clear();
+    s.hint.clear();
+    s.labels = {};
+    s.locked = {};
+    s.legend = false;
+    s.picker = -1;
+    s.picker_ribbon.clear();
+    s.band_seconds = -1;
+    s.line_seconds = -1;
+    s.searching = false;
+  }
   return s;
 }
 
@@ -1101,6 +1196,12 @@ float DrawCorner(ImDrawList* dl, const OverlayModel::Frame& f, ImVec2 at, float 
   const float line_h = Kit::LabelLook(unit, SIZE).px;
   const std::string stats = f.show_signal ? CornerStats(f) : std::string();
   const std::string perf = CornerPerf(f);
+  if (!f.corner_set.empty())
+  {
+    float set_y = Kit::Label(dl, at, unit, f.corner_set, SIZE).max.y;
+    set_y = Kit::Label(dl, ImVec2(at.x, set_y), unit, f.corner_best_of, SIZE).max.y;
+    at.y = set_y + 0.8f * unit;
+  }
   float y = at.y;
   if (CornerLamp(f))
   {
@@ -1149,10 +1250,15 @@ float CornerWidth(const OverlayModel::Frame& f, float unit)
     text = std::max(text, Kit::Measure(look, stats).x);
   if (!perf.empty())
     text = std::max(text, Kit::Measure(look, perf).x);
+  float set_w = 0;
+  if (!f.corner_set.empty())
+  {
+    set_w = std::max(Kit::Measure(look, f.corner_set).x, Kit::Measure(look, f.corner_best_of).x);
+  }
   float w = CornerLamp(f) ? 2 * 3.0f * unit + 0.9f * unit + text : text;
   if (!f.graph.empty())
     w = std::max(w, 40 * unit);
-  return w;
+  return std::max(w, set_w);
 }
 
 std::string FitNote(const Kit::TextLook& look, const std::string& note, float width)
@@ -1245,6 +1351,112 @@ Kit::Box DrawTopCentre(ImDrawList* dl, const Scene& s, ImVec2 vis, ImVec2 vis_si
   return drawn;
 }
 
+void DrawHudNames(ImDrawList* dl, const Scene& s, const OverlayModel::Frame& f, ImVec2 pic,
+                  ImVec2 pic_size, float unit)
+{
+  if ((f.show_signal || f.replay_names) && Config::Get(Config::SYSCONF_WIDESCREEN))
+  {
+    const u8 ports = s.display.hud_ports & 0x0F;
+    const int count = std::popcount(static_cast<unsigned>(ports));
+    if (count >= 2 && !(s.display.hud_ports & 0x10))
+    {
+      const std::array<float, 4>& xs = HUD_LAMP_X[count - 2];
+      const float r = pic_size.y * HUD_LAMP_R;
+      const int mode = f.hud_names;
+      const bool below = mode == 2 || mode == 3;
+      const bool no_names = mode == 4;
+      const float row = pic.y + pic_size.y * (no_names ? HUD_FIGHTER_NAME_Y :
+                                              below    ? HUD_BELOW_ROW_Y :
+                                                         HUD_ROW_Y);
+      const float name_px =
+          pic_size.y * (mode == 2 ? HUD_BELOW_NAME_PX : mode == 3 ? HUD_SMALL_NAME_PX : HUD_NAME_PX);
+      const float name_px2 = pic_size.y * (below ? HUD_BELOW_NAME_PX2 : HUD_NAME_PX2);
+      const bool port_stroke = mode == 1;
+      const bool stroke = port_stroke || mode == 2;
+      int slot = 0;
+      for (int port = 0; port < 4; ++port)
+      {
+        if (!(ports & (1 << port)))
+          continue;
+        if (!f.port_names[port].empty())
+        {
+          const int first_vertex = dl->VtxBuffer.Size;
+          if (stroke)
+          {
+            const float left = pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX) - r * 32.0f / 30.0f -
+                               pic_size.y * HUD_STROKE_LEAD;
+            const float cy = row + pic_size.y * (below ? HUD_BELOW_STROKE_DY : HUD_STROKE_DY);
+            const float h = pic_size.y * (below ? HUD_BELOW_STROKE_H : HUD_STROKE_H);
+            const float w = pic_size.x * (below ? HUD_BELOW_STROKE_W : HUD_STROKE_W);
+            Kit::NameStroke(dl, ImVec2(left, cy - h / 2), ImVec2(left + w, cy + h / 2),
+                            port_stroke ? PORT_STROKE[port] : IM_COL32(0, 0, 0, 230));
+          }
+          if (!no_names)
+          {
+            const HudNameFit fit =
+                FitHudName(f.port_names[port], name_px, name_px2, pic_size.x * HUD_NAME_MAX_W);
+            float name_x = pic.x + pic_size.x * (xs[slot] + HUD_NAME_DX);
+            if (f.replay_names && !f.show_signal)
+            {
+              const float lamp_left =
+                  pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX) - r * 32.0f / 30.0f;
+              name_x = (lamp_left + name_x) / 2;
+            }
+            HudNameText(dl, name_x, row, fit, name_px2, below ? -0.5f : -0.1f);
+          }
+          const bool lamp = f.port_lamps[port] > 0 && !f.hide_ping;
+          if (lamp && f.show_ping)
+          {
+            const std::string ping = PingText(f.port_ms[port]);
+            const float px = pic_size.y * HUD_PING_PX;
+            const HudNameFit pf = FitHudName(ping, px, px, FLT_MAX);
+            const float right = pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX) + r * 32.0f / 30.0f;
+            HudNameText(dl, right - pf.width, row, pf, px, -0.5f);
+          }
+          else if (lamp)
+          {
+            Kit::Connection(dl, ImVec2(pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX), row), r,
+                            unit, f.port_lamps[port]);
+          }
+          FadeSince(dl, first_vertex, 1.0f - HUD_FADED * s.display.hud_fade[port] / 255.0f);
+        }
+        ++slot;
+      }
+    }
+    if (s.display.hud_ports & 0x20)
+    {
+      const float r = pic_size.y * HUD_LAMP_R;
+      const float half = r * 32.0f / 30.0f;
+      const float gap = pic_size.y * HUD_LAMP_GAP;
+      const float row = pic.y + pic_size.y * CSS_ROW_Y;
+      for (int port = 0; port < 4; ++port)
+      {
+        if (f.port_names[port].empty())
+          continue;
+        const HudNameFit fit =
+            FitHudName(f.port_names[port], pic_size.y * CSS_NAME_PX,
+                       pic_size.y * CSS_NAME_PX2, pic_size.x * CSS_NAME_MAX_W);
+        const bool lamp = f.port_lamps[port] > 0 && !f.hide_ping;
+        const float ping_px = pic_size.y * HUD_PING_PX;
+        const HudNameFit pf = FitHudName(PingText(f.port_ms[port]), ping_px, ping_px, FLT_MAX);
+        const float mark = !lamp ? 0 : f.show_ping ? pf.width : 2 * half;
+        const bool no_names = f.hud_names == 4;
+        const float width = no_names ? mark : (lamp ? mark + gap : 0) + fit.width;
+        const float left = pic.x + pic_size.x * PanelCentre(port) - width / 2;
+        if (lamp && f.show_ping)
+          HudNameText(dl, left, row, pf, ping_px, -0.5f);
+        else if (lamp)
+          Kit::Connection(dl, ImVec2(left + half, row), r, unit, f.port_lamps[port]);
+        if (!no_names)
+        {
+          HudNameText(dl, lamp ? left + mark + gap : left, row, fit, pic_size.y * CSS_NAME_PX2,
+                      -0.5f);
+        }
+      }
+    }
+  }
+}
+
 void DrawScene()
 {
   Kit::BeginFrame();
@@ -1324,105 +1536,20 @@ void DrawScene()
     Kit::SearchRing(dl, ImVec2((seat.min.x + seat.max.x) / 2, (seat.min.y + seat.max.y) / 2),
                     pic_size.y * 0.072f, unit, now_s);
   }
-  if ((f.show_signal || f.replay_names) && Config::Get(Config::SYSCONF_WIDESCREEN))
+  const int names_first_index = dl->IdxBuffer.Size;
+  DrawHudNames(dl, s, f, pic, pic_size, unit);
+  OSD::SetHostOverlayPart(dl, names_first_index, dl->IdxBuffer.Size);
+  if (const int clip_height = g_frame_dumper ? g_frame_dumper->ClipHeight() : 0;
+      clip_height > 0 && !s_test_picture)
   {
-    const u8 ports = s.display.hud_ports & 0x0F;
-    const int count = std::popcount(static_cast<unsigned>(ports));
-    if (count >= 2 && !(s.display.hud_ports & 0x10))
-    {
-      const std::array<float, 4>& xs = HUD_LAMP_X[count - 2];
-      const float r = pic_size.y * HUD_LAMP_R;
-      const int mode = f.hud_names;
-      const bool below = mode == 2 || mode == 3;
-      const bool no_names = mode == 4;
-      const float row = pic.y + pic_size.y * (no_names ? HUD_FIGHTER_NAME_Y :
-                                              below    ? HUD_BELOW_ROW_Y :
-                                                         HUD_ROW_Y);
-      const float name_px =
-          pic_size.y * (mode == 2 ? HUD_BELOW_NAME_PX : mode == 3 ? HUD_SMALL_NAME_PX : HUD_NAME_PX);
-      const float name_px2 = pic_size.y * (below ? HUD_BELOW_NAME_PX2 : HUD_NAME_PX2);
-      const bool port_stroke = mode == 1;
-      const bool stroke = port_stroke || mode == 2;
-      int slot = 0;
-      for (int port = 0; port < 4; ++port)
-      {
-        if (!(ports & (1 << port)))
-          continue;
-        if (!f.port_names[port].empty())
-        {
-          const int first_vertex = dl->VtxBuffer.Size;
-          if (stroke)
-          {
-            const float left = pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX) - r * 32.0f / 30.0f -
-                               pic_size.y * HUD_STROKE_LEAD;
-            const float cy = row + pic_size.y * (below ? HUD_BELOW_STROKE_DY : HUD_STROKE_DY);
-            const float h = pic_size.y * (below ? HUD_BELOW_STROKE_H : HUD_STROKE_H);
-            const float w = pic_size.x * (below ? HUD_BELOW_STROKE_W : HUD_STROKE_W);
-            Kit::NameStroke(dl, ImVec2(left, cy - h / 2), ImVec2(left + w, cy + h / 2),
-                            port_stroke ? PORT_STROKE[port] : IM_COL32(0, 0, 0, 230));
-          }
-          if (!no_names)
-          {
-            const HudNameFit fit =
-                FitHudName(f.port_names[port], name_px, name_px2, pic_size.x * HUD_NAME_MAX_W);
-            float name_x = pic.x + pic_size.x * (xs[slot] + HUD_NAME_DX);
-            if (f.replay_names && !f.show_signal)
-            {
-              const float lamp_left =
-                  pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX) - r * 32.0f / 30.0f;
-              name_x = (lamp_left + name_x) / 2;
-            }
-            HudNameText(dl, name_x, row, fit, name_px2, below ? -0.5f : -0.1f);
-          }
-          if (f.port_lamps[port] > 0 && f.show_ping)
-          {
-            const std::string ping = PingText(f.port_ms[port]);
-            const float px = pic_size.y * HUD_PING_PX;
-            const HudNameFit pf = FitHudName(ping, px, px, FLT_MAX);
-            const float right = pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX) + r * 32.0f / 30.0f;
-            HudNameText(dl, right - pf.width, row, pf, px, -0.5f);
-          }
-          else if (f.port_lamps[port] > 0)
-          {
-            Kit::Connection(dl, ImVec2(pic.x + pic_size.x * (xs[slot] + HUD_LAMP_DX), row), r,
-                            unit, f.port_lamps[port]);
-          }
-          FadeSince(dl, first_vertex, 1.0f - HUD_FADED * s.display.hud_fade[port] / 255.0f);
-        }
-        ++slot;
-      }
-    }
-    if (s.display.hud_ports & 0x20)
-    {
-      const float r = pic_size.y * HUD_LAMP_R;
-      const float half = r * 32.0f / 30.0f;
-      const float gap = pic_size.y * HUD_LAMP_GAP;
-      const float row = pic.y + pic_size.y * CSS_ROW_Y;
-      for (int port = 0; port < 4; ++port)
-      {
-        if (f.port_names[port].empty())
-          continue;
-        const HudNameFit fit =
-            FitHudName(f.port_names[port], pic_size.y * CSS_NAME_PX,
-                       pic_size.y * CSS_NAME_PX2, pic_size.x * CSS_NAME_MAX_W);
-        const bool lamp = f.port_lamps[port] > 0;
-        const float ping_px = pic_size.y * HUD_PING_PX;
-        const HudNameFit pf = FitHudName(PingText(f.port_ms[port]), ping_px, ping_px, FLT_MAX);
-        const float mark = !lamp ? 0 : f.show_ping ? pf.width : 2 * half;
-        const bool no_names = f.hud_names == 4;
-        const float width = no_names ? mark : (lamp ? mark + gap : 0) + fit.width;
-        const float left = pic.x + pic_size.x * PanelCentre(port) - width / 2;
-        if (lamp && f.show_ping)
-          HudNameText(dl, left, row, pf, ping_px, -0.5f);
-        else if (lamp)
-          Kit::Connection(dl, ImVec2(left + half, row), r, unit, f.port_lamps[port]);
-        if (!no_names)
-        {
-          HudNameText(dl, lamp ? left + mark + gap : left, row, fit, pic_size.y * CSS_NAME_PX2,
-                      -0.5f);
-        }
-      }
-    }
+    static ImDrawList* const clip_names = new ImDrawList(ImGui::GetDrawListSharedData());
+    const float clip_scale = static_cast<float>(clip_height) / pic_size.y;
+    const ImVec2 clip_size(pic_size.x * clip_scale, pic_size.y * clip_scale);
+    clip_names->_ResetForNewFrame();
+    clip_names->PushTexture(ImGui::GetIO().Fonts->TexRef);
+    clip_names->PushClipRect(ImVec2(0, 0), clip_size);
+    DrawHudNames(clip_names, s, f, ImVec2(0, 0), clip_size, unit * clip_scale);
+    OSD::SetHostOverlayPart(clip_names, 0, clip_names->IdxBuffer.Size, clip_scale);
   }
   const float margin = 2.5f * unit;
   const Kit::Box orb = AppOrb::ButtonBox(orb_view);
@@ -1710,9 +1837,777 @@ void DrawDim()
       IM_COL32(0, 0, 0, static_cast<int>(std::lround(255.0f * std::min(s_dim_shown, 1.0f)))));
 }
 
+ImU32 HitboxFill(const ::Orca::Brawl::HitboxView::Capsule& capsule, int alpha)
+{
+  if (capsule.shape == ::Orca::Brawl::HitboxView::Shape::Hit)
+    return capsule.status == 2 ? IM_COL32(240, 40, 40, alpha) : IM_COL32(240, 140, 140, alpha);
+  if (capsule.shape == ::Orca::Brawl::HitboxView::Shape::Grab)
+    return IM_COL32(170, 60, 240, alpha);
+  switch (capsule.status)
+  {
+  case 1:
+    return IM_COL32(60, 220, 80, alpha);
+  case 2:
+  case 3:
+    return IM_COL32(70, 130, 255, alpha);
+  default:
+    return IM_COL32(250, 220, 40, alpha);
+  }
+}
+
+void CapsulePath(ImDrawList* dl, ImVec2 a, float radius_a, ImVec2 b, float radius_b)
+{
+  const float dx = b.x - a.x;
+  const float dy = b.y - a.y;
+  const float length = std::sqrt(dx * dx + dy * dy);
+  const float pi = 3.14159265f;
+  const float side = length > 0.01f ? std::atan2(dx, -dy) : 0.0f;
+  dl->PathArcTo(a, radius_a, side, side + pi, 24);
+  dl->PathArcTo(b, radius_b, side + pi, side + 2 * pi, 24);
+}
+
+void DrawHitboxes()
+{
+  if (!::Orca::Brawl::HitboxView::Enabled())
+    return;
+  const std::optional<::Orca::Brawl::HitboxView::Snapshot> snapshot =
+      ::Orca::Brawl::HitboxView::Latest();
+  if (!snapshot)
+    return;
+  ImVec2 pic, pic_size;
+  PictureRect(&pic, &pic_size);
+  const float unit = OverlayUnit(pic_size.y);
+  if (unit <= 0 || !(pic_size.x >= 1))
+    return;
+  const bool show_hurts = ::Orca::Brawl::HitboxView::ShowHurts();
+  const bool show_ecb = ::Orca::Brawl::HitboxView::ShowEcb();
+  struct Alphas
+  {
+    int fill;
+    int line;
+  };
+  const auto alphas = [](int percent) {
+    const float opacity = std::clamp(percent, 0, 100) / 100.0f;
+    return Alphas{static_cast<int>(std::lround(255.0f * opacity)),
+                  static_cast<int>(std::lround(255.0f * std::min(1.0f, 2.0f * opacity)))};
+  };
+  const Alphas hit_alphas = alphas(::Orca::Online::HitboxOpacity());
+  const Alphas hurt_alphas = alphas(::Orca::Online::HurtboxOpacity());
+  const Alphas ecb_alphas = alphas(::Orca::Online::EcbOpacity());
+  const bool show_hits = ::Orca::Brawl::HitboxView::ShowHits();
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  dl->PushClipRect(pic, ImVec2(pic.x + pic_size.x, pic.y + pic_size.y), true);
+  const auto to_screen = [&](const ::Orca::Brawl::HitboxView::Circle& c) {
+    return ImVec2(pic.x + (c.x + 1.0f) * 0.5f * pic_size.x,
+                  pic.y + (1.0f - c.y) * 0.5f * pic_size.y);
+  };
+  for (const ::Orca::Brawl::HitboxView::Shape pass :
+       {::Orca::Brawl::HitboxView::Shape::Hurt, ::Orca::Brawl::HitboxView::Shape::Grab,
+        ::Orca::Brawl::HitboxView::Shape::Hit})
+  {
+    for (const ::Orca::Brawl::HitboxView::Capsule& capsule : snapshot->capsules)
+    {
+      if (capsule.shape != pass)
+        continue;
+      if (pass == ::Orca::Brawl::HitboxView::Shape::Hurt ? !show_hurts : !show_hits)
+        continue;
+      const auto a = ::Orca::Brawl::HitboxView::ProjectSphere(snapshot->camera, capsule.start,
+                                                              capsule.radius);
+      const auto b = ::Orca::Brawl::HitboxView::ProjectSphere(snapshot->camera, capsule.end,
+                                                              capsule.radius);
+      if (!a || !b)
+        continue;
+      const ImVec2 at_a = to_screen(*a);
+      const ImVec2 at_b = to_screen(*b);
+      const float radius_a = std::max(a->radius * 0.5f * pic_size.y, 1.0f);
+      const float radius_b = std::max(b->radius * 0.5f * pic_size.y, 1.0f);
+      CapsulePath(dl, at_a, radius_a, at_b, radius_b);
+      const Alphas& shape_alphas =
+          pass == ::Orca::Brawl::HitboxView::Shape::Hurt ? hurt_alphas : hit_alphas;
+      dl->PathFillConvex(HitboxFill(capsule, shape_alphas.fill));
+      CapsulePath(dl, at_a, radius_a, at_b, radius_b);
+      dl->PathStroke(HitboxFill(capsule, shape_alphas.line), ImDrawFlags_Closed,
+                     std::max(0.15f * unit, 1.0f));
+    }
+  }
+  for (const ::Orca::Brawl::HitboxView::Ecb& ecb : snapshot->ecbs)
+  {
+    if (!show_ecb)
+      break;
+    std::array<ImVec2, 4> points{};
+    bool visible = true;
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+      const auto at = ::Orca::Brawl::HitboxView::ProjectSphere(snapshot->camera, ecb.corners[i], 0);
+      if (!at)
+      {
+        visible = false;
+        break;
+      }
+      points[i] = to_screen(*at);
+    }
+    if (!visible)
+      continue;
+    dl->AddConvexPolyFilled(points.data(), static_cast<int>(points.size()),
+                            IM_COL32(255, 255, 255, ecb_alphas.fill));
+    dl->AddPolyline(points.data(), static_cast<int>(points.size()),
+                    IM_COL32(0, 0, 0, ecb_alphas.line),
+                    ImDrawFlags_Closed, std::max(0.15f * unit, 1.0f));
+  }
+  const Kit::TextLook mark_look = Kit::LabelLook(unit, 2.6f);
+  const float mark_gap = 0.5f * unit;
+  if (show_hits && ::Orca::Brawl::HitboxView::ShowAngles())
+  {
+    constexpr int SAKURAI_ANGLE = 361;
+    constexpr int LAST_ANGLE = 368;
+    constexpr int MIXED = -2;
+    constexpr float SAKURAI_HIGH = 45.0f;
+    std::unordered_map<int, int> group_angles;
+    for (const ::Orca::Brawl::HitboxView::Capsule& capsule : snapshot->capsules)
+    {
+      if (capsule.shape != ::Orca::Brawl::HitboxView::Shape::Hit || capsule.angle < 0)
+        continue;
+      const auto [found, added] = group_angles.try_emplace(capsule.group, capsule.angle);
+      if (!added && found->second != capsule.angle)
+        found->second = MIXED;
+    }
+    std::set<int> printed;
+    const ImU32 mark_colour = IM_COL32(255, 255, 255, 255);
+    const float mark_thickness = std::max(0.2f * unit, 1.5f);
+    for (const ::Orca::Brawl::HitboxView::Capsule& capsule : snapshot->capsules)
+    {
+      if (capsule.shape != ::Orca::Brawl::HitboxView::Shape::Hit || capsule.angle < 0 ||
+          capsule.angle > LAST_ANGLE)
+      {
+        continue;
+      }
+      const auto centre = ::Orca::Brawl::HitboxView::ProjectSphere(snapshot->camera, capsule.end,
+                                                                   capsule.radius);
+      if (!centre)
+        continue;
+      const ImVec2 at = to_screen(*centre);
+      const float radius = std::max(centre->radius * 0.5f * pic_size.y, 1.0f);
+      const auto line_to = [&](float degrees) {
+        const float radians = degrees * 3.14159265f / 180.0f;
+        const ::Orca::Brawl::HitboxView::Vec3 tip{
+            capsule.end[0] + std::cos(radians) * capsule.facing * capsule.radius,
+            capsule.end[1] + std::sin(radians) * capsule.radius, capsule.end[2]};
+        const auto end = ::Orca::Brawl::HitboxView::ProjectSphere(snapshot->camera, tip, 0);
+        if (end)
+          dl->AddLine(at, to_screen(*end), mark_colour, mark_thickness);
+      };
+      bool number_above = false;
+      if (capsule.angle < SAKURAI_ANGLE)
+      {
+        line_to(static_cast<float>(capsule.angle));
+        const int drawn =
+            ((capsule.facing < 0 ? 180 - capsule.angle : capsule.angle) % 360 + 360) % 360;
+        number_above = drawn >= 180;
+      }
+      else if (capsule.angle == SAKURAI_ANGLE)
+      {
+        line_to(0.0f);
+        line_to(SAKURAI_HIGH);
+      }
+      else
+      {
+        const float link_w = std::max(radius * 0.7f, 1.2f * unit);
+        const float link_h = link_w * 0.55f;
+        const float step = link_w * 0.75f;
+        const float left = at.x - (link_w + 2 * step) / 2;
+        for (int link = 0; link < 3; ++link)
+        {
+          const float x = left + step * static_cast<float>(link);
+          dl->AddRect(ImVec2(x, at.y - link_h / 2), ImVec2(x + link_w, at.y + link_h / 2),
+                      mark_colour, link_h * 0.3f, 0, mark_thickness);
+        }
+      }
+      const int group_angle = group_angles[capsule.group];
+      if (group_angle != MIXED && !printed.insert(capsule.group).second)
+        continue;
+      const std::string number = fmt::format("{}", capsule.angle);
+      const float number_h = Kit::Measure(mark_look, number).y;
+      const float number_y =
+          number_above ? at.y - radius - mark_gap - number_h : at.y + radius + mark_gap;
+      Kit::Text(dl, ImVec2(at.x, number_y), mark_look, number, 1, Kit::Align::Centre);
+    }
+  }
+  if (show_hits)
+  {
+    for (const ::Orca::Brawl::HitboxView::MoveFrame& move : snapshot->move_frames)
+    {
+      const auto anchor =
+          ::Orca::Brawl::HitboxView::ProjectSphere(snapshot->camera, move.anchor, 0);
+      if (!anchor)
+        continue;
+      const ImVec2 at = to_screen(*anchor);
+      const std::string text = fmt::format("Frame: {}", move.frame);
+      const float line_h = Kit::Measure(mark_look, text).y + 0.2f * unit;
+      Kit::Text(dl, ImVec2(at.x, at.y + mark_gap + line_h * static_cast<float>(move.line)),
+                mark_look, text, 1, Kit::Align::Centre);
+    }
+  }
+  dl->PopClipRect();
+}
+
+void DrawTrainingHelp();
+
+void DrawHitboxesOnly()
+{
+  DrawHitboxes();
+  DrawTrainingHelp();
+}
+
+std::string ReplayTime(int frames)
+{
+  const int seconds = std::max(frames, 0) / 60;
+  return fmt::format("{}:{:02}", seconds / 60, seconds % 60);
+}
+
+void DrawReplayControls()
+{
+  using ReplayPlayback::BarItem;
+  const ReplayPlayback::BarView view = ReplayPlayback::Bar();
+  if (!view.on)
+    return;
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  const float unit = OverlayUnit(display.y);
+  if (unit <= 0 || display.x < 1 || display.y < 1)
+    return;
+  const ReplayPlayback::BarLayout layout = ReplayPlayback::LayoutBar(display.x, display.y);
+  const float k = layout.scale;
+  const float alpha = view.alpha;
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  const auto white = [alpha](float strength) {
+    return IM_COL32(255, 255, 255, static_cast<int>(255.0f * alpha * strength));
+  };
+  const auto rect_of = [&layout](BarItem item) {
+    return layout.items[static_cast<std::size_t>(item)];
+  };
+  const auto label = [&](float x, float centre_y, std::string_view text, Kit::Align align,
+                         ImU32 colour, float px) {
+    const float size = px / unit;
+    const ImVec2 measured = Kit::Measure(Kit::LabelLook(unit, size), text);
+    Kit::Label(dl, ImVec2(x, centre_y - measured.y / 2), unit, text, size, align, colour, alpha);
+  };
+  dl->AddRectFilled(ImVec2(layout.panel.x0, layout.panel.y0),
+                    ImVec2(layout.panel.x1, layout.panel.y1),
+                    IM_COL32(0, 0, 0, static_cast<int>(150.0f * alpha)));
+
+  const ReplayPlayback::BarRect& track = layout.track;
+  const float track_y = (track.y0 + track.y1) / 2;
+  const float played = view.dragging ? view.drag :
+                       view.total > 0 ? std::clamp(static_cast<float>(view.position) /
+                                                       static_cast<float>(view.total),
+                                                   0.0f, 1.0f) :
+                                        0.0f;
+  const float knob_x = track.x0 + (track.x1 - track.x0) * played;
+  dl->AddRectFilled(ImVec2(track.x0, track.y0), ImVec2(track.x1, track.y1), white(0.3f), 3 * k);
+  dl->AddRectFilled(ImVec2(track.x0, track.y0), ImVec2(knob_x, track.y1), white(0.95f), 3 * k);
+  const bool on_track = view.dragging || view.hover == BarItem::Scrubber;
+  dl->AddCircleFilled(ImVec2(knob_x, track_y), (on_track ? 8.0f : 6.0f) * k, white(1.0f), 24);
+  if (on_track && view.pointer_x >= 0)
+  {
+    const float pointer_x = std::clamp(view.pointer_x * display.x, track.x0, track.x1);
+    const float at = (pointer_x - track.x0) / std::max(1.0f, track.x1 - track.x0);
+    label(std::clamp(pointer_x, track.x0 + 24 * k, track.x1 - 24 * k), track_y - 26 * k,
+          ReplayTime(static_cast<int>(at * static_cast<float>(view.total))), Kit::Align::Centre,
+          IM_COL32_WHITE, 17 * k);
+  }
+
+  const std::string clip_saving = view.clip_render ? "Saving render..." : "Saving clip...";
+  const std::string clip_making =
+      fmt::format("{}... {}%", view.clip_render ? "Rendering" : "Clipping", view.clip_percent);
+  const std::string clip_progress = view.clip_percent >= 100 ? clip_saving : clip_making;
+  const std::string clip_text = view.clip_naming ? std::string("Choose a name...") : clip_progress;
+  const std::string time =
+      view.seeking ? fmt::format("Seeking... {}%", view.seek_percent) :
+      view.clip_busy ?
+                     clip_text :
+                     fmt::format("{} / {}", ReplayTime(view.position), ReplayTime(view.total));
+  const float row_y = (rect_of(BarItem::Play).y0 + rect_of(BarItem::Play).y1) / 2;
+  label(track.x0, row_y, time, Kit::Align::Left, IM_COL32_WHITE, 17 * k);
+  if (view.clip_shown)
+  {
+    const ReplayPlayback::BarRect r = rect_of(BarItem::Clip);
+    const ImVec2 min(r.x0, r.y0), max(r.x1, r.y1);
+    if (view.clip_menu || view.pressed == BarItem::Clip)
+      dl->AddRectFilled(min, max, white(0.3f), 6 * k);
+    else if (view.hover == BarItem::Clip)
+      dl->AddRectFilled(min, max, white(0.16f), 6 * k);
+    dl->AddRect(min, max, white(0.7f), 6 * k, 0, std::max(1.0f, 1.5f * k));
+    const float cx = (r.x0 + r.x1) / 2, cy = (r.y0 + r.y1) / 2;
+    if (view.clip_busy && !view.clip_render)
+    {
+      dl->AddRectFilled(ImVec2(cx - 6 * k, cy - 6 * k), ImVec2(cx + 6 * k, cy + 6 * k),
+                        white(1.0f), 2 * k);
+    }
+    else
+    {
+      const float stroke = std::max(1.5f, 1.8f * k);
+      const float ring = 3.6f * k;
+      const ImVec2 upper(cx - 7 * k, cy - 5 * k), lower(cx - 7 * k, cy + 5 * k);
+      dl->AddCircle(upper, ring, white(1.0f), 16, stroke);
+      dl->AddCircle(lower, ring, white(1.0f), 16, stroke);
+      dl->AddLine(ImVec2(upper.x + 2.8f * k, upper.y + 2.2f * k),
+                  ImVec2(cx + 10 * k, cy + 5.5f * k), white(1.0f), stroke);
+      dl->AddLine(ImVec2(lower.x + 2.8f * k, lower.y - 2.2f * k),
+                  ImVec2(cx + 10 * k, cy - 5.5f * k), white(1.0f), stroke);
+      dl->AddCircleFilled(ImVec2(cx + 1.4f * k, cy), 1.2f * k, white(1.0f), 8);
+    }
+  }
+
+  const auto backing = [&](BarItem item) {
+    const ReplayPlayback::BarRect r = rect_of(item);
+    if (view.pressed == item)
+      dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), white(0.3f), 6 * k);
+    else if (view.hover == item)
+      dl->AddRectFilled(ImVec2(r.x0, r.y0), ImVec2(r.x1, r.y1), white(0.16f), 6 * k);
+    return ImVec2((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+  };
+  const auto triangle = [&](ImVec2 centre, float half, bool right) {
+    const float tip = right ? half : -half;
+    dl->AddTriangleFilled(ImVec2(centre.x - tip, centre.y - half),
+                          ImVec2(centre.x - tip, centre.y + half),
+                          ImVec2(centre.x + tip, centre.y), white(1.0f));
+  };
+  label(backing(BarItem::Back10).x, row_y, "-10s", Kit::Align::Centre, IM_COL32_WHITE, 16 * k);
+  label(backing(BarItem::Ahead10).x, row_y, "+10s", Kit::Align::Centre, IM_COL32_WHITE, 16 * k);
+  {
+    const ImVec2 c = backing(BarItem::StepBack);
+    triangle(ImVec2(c.x + 3 * k, c.y), 7 * k, false);
+    dl->AddRectFilled(ImVec2(c.x - 8 * k, c.y - 7 * k), ImVec2(c.x - 5 * k, c.y + 7 * k),
+                      white(1.0f));
+  }
+  {
+    const ImVec2 c = backing(BarItem::StepForward);
+    triangle(ImVec2(c.x - 3 * k, c.y), 7 * k, true);
+    dl->AddRectFilled(ImVec2(c.x + 5 * k, c.y - 7 * k), ImVec2(c.x + 8 * k, c.y + 7 * k),
+                      white(1.0f));
+  }
+  {
+    const ImVec2 c = backing(BarItem::Play);
+    if (view.ended)
+    {
+      const float pi = 3.14159265f;
+      const float radius = 9 * k;
+      const float from = -pi / 2 - 0.5f;
+      dl->PathArcTo(c, radius, from, from + 2 * pi - 1.1f, 28);
+      dl->PathStroke(white(1.0f), 0, std::max(1.5f, 2.6f * k));
+      const ImVec2 out(std::cos(from), std::sin(from));
+      const ImVec2 along(std::sin(from), -std::cos(from));
+      const ImVec2 at(c.x + out.x * radius, c.y + out.y * radius);
+      dl->AddTriangleFilled(ImVec2(at.x + along.x * 7 * k, at.y + along.y * 7 * k),
+                            ImVec2(at.x + out.x * 5 * k, at.y + out.y * 5 * k),
+                            ImVec2(at.x - out.x * 5 * k, at.y - out.y * 5 * k), white(1.0f));
+    }
+    else if (view.paused)
+    {
+      triangle(ImVec2(c.x + 1 * k, c.y), 9 * k, true);
+    }
+    else
+    {
+      dl->AddRectFilled(ImVec2(c.x - 8 * k, c.y - 9 * k), ImVec2(c.x - 3 * k, c.y + 9 * k),
+                        white(1.0f));
+      dl->AddRectFilled(ImVec2(c.x + 3 * k, c.y - 9 * k), ImVec2(c.x + 8 * k, c.y + 9 * k),
+                        white(1.0f));
+    }
+  }
+
+  const bool hitboxes = ::Orca::Online::ShowHitboxes();
+  const bool hurtboxes = ::Orca::Online::ShowHurtboxes();
+  const bool ecb = ::Orca::Online::ShowEcb();
+  const bool names = ::Orca::Online::HudNames() != 4;
+  const bool angles = ::Orca::Online::ShowHitboxAngles();
+  const auto tick_at = [&](float box_left, float centre, bool on) {
+    const ImVec2 box_min(box_left, centre - 8 * k);
+    const ImVec2 box_max(box_left + 16 * k, centre + 8 * k);
+    if (!on)
+    {
+      dl->AddRect(box_min, box_max, white(0.8f), 3 * k, 0, std::max(1.0f, 1.5f * k));
+      return;
+    }
+    dl->AddRectFilled(box_min, box_max, white(0.95f), 3 * k);
+    const ImU32 ink = IM_COL32(20, 22, 32, static_cast<int>(255.0f * alpha));
+    const float thick = std::max(1.5f, 2.2f * k);
+    dl->AddLine(ImVec2(box_min.x + 3 * k, centre), ImVec2(box_min.x + 7 * k, centre + 4 * k), ink,
+                thick);
+    dl->AddLine(ImVec2(box_min.x + 7 * k, centre + 4 * k),
+                ImVec2(box_max.x - 3 * k, centre - 4 * k), ink, thick);
+  };
+  const auto tick_box = [&](const ReplayPlayback::BarRect& r, bool on) {
+    tick_at(r.x1 - 30 * k, (r.y0 + r.y1) / 2, on);
+  };
+  {
+    const ReplayPlayback::BarRect r = rect_of(BarItem::Overlays);
+    const ImVec2 min(r.x0, r.y0), max(r.x1, r.y1);
+    if (view.overlay_menu || view.pressed == BarItem::Overlays)
+      dl->AddRectFilled(min, max, white(0.3f), 6 * k);
+    else if (view.hover == BarItem::Overlays)
+      dl->AddRectFilled(min, max, white(0.16f), 6 * k);
+    dl->AddRect(min, max, white(0.7f), 6 * k, 0, std::max(1.0f, 1.5f * k));
+    Kit::TextLook look = Kit::LabelLook(unit, std::max(11.0f, 17 * k) / unit);
+    look.top = IM_COL32_WHITE;
+    look.bottom = IM_COL32(224, 224, 224, 255);
+    const std::string_view text = "Overlays";
+    const ImVec2 measured = Kit::Measure(look, text);
+    Kit::Text(dl,
+              ImVec2(std::round((r.x0 + r.x1 - measured.x) / 2),
+                     std::round((r.y0 + r.y1 - measured.y) / 2)),
+              look, text, alpha);
+  }
+  if (view.clip_shown)
+  {
+    const ReplayPlayback::BarRect r = rect_of(BarItem::Render);
+    const ImVec2 min(r.x0, r.y0), max(r.x1, r.y1);
+    if (view.render_menu || view.pressed == BarItem::Render)
+      dl->AddRectFilled(min, max, white(0.3f), 6 * k);
+    else if (view.hover == BarItem::Render)
+      dl->AddRectFilled(min, max, white(0.16f), 6 * k);
+    dl->AddRect(min, max, white(0.7f), 6 * k, 0, std::max(1.0f, 1.5f * k));
+    const float cx = (r.x0 + r.x1) / 2, cy = (r.y0 + r.y1) / 2;
+    if (view.clip_busy && view.clip_render)
+    {
+      dl->AddRectFilled(ImVec2(cx - 6 * k, cy - 6 * k), ImVec2(cx + 6 * k, cy + 6 * k),
+                        white(1.0f), 2 * k);
+    }
+    else
+    {
+      const float stroke = std::max(1.5f, 1.8f * k);
+      const ImVec2 body_min(cx - 10 * k, cy - 2 * k), body_max(cx + 10 * k, cy + 9 * k);
+      dl->AddRect(body_min, body_max, white(1.0f), 1.5f * k, 0, stroke);
+      const ImVec2 hinge(cx - 10 * k, cy - 3.5f * k);
+      const ImVec2 arm(20 * k, -5.5f * k);
+      const ImVec2 thick(0.9f * k, 3.4f * k);
+      const auto along = [&](float t) { return ImVec2(hinge.x + arm.x * t, hinge.y + arm.y * t); };
+      const auto lifted = [&](float t) {
+        const ImVec2 at = along(t);
+        return ImVec2(at.x - thick.x, at.y - thick.y);
+      };
+      dl->AddQuad(along(0), along(1), lifted(1), lifted(0), white(1.0f), stroke);
+      for (const float t : {0.2f, 0.5f, 0.8f})
+        dl->AddLine(along(t - 0.08f), lifted(t + 0.08f), white(1.0f), stroke);
+    }
+  }
+  if (view.overlay_menu)
+  {
+    const ReplayPlayback::BarRect& m = layout.overlay_menu;
+    dl->AddRectFilled(ImVec2(m.x0, m.y0), ImVec2(m.x1, m.y1),
+                      IM_COL32(20, 22, 32, static_cast<int>(240.0f * alpha)), 8 * k);
+    dl->AddRect(ImVec2(m.x0, m.y0), ImVec2(m.x1, m.y1), white(0.3f), 8 * k);
+    const std::array<std::tuple<BarItem, std::string_view, bool>, 5> overlay_rows{
+        {{BarItem::Hitboxes, "Hitboxes", hitboxes},
+         {BarItem::Angles, "Hitbox Angles", angles},
+         {BarItem::Hurtboxes, "Hurtboxes", hurtboxes},
+         {BarItem::Ecb, "ECB", ecb},
+         {BarItem::Names, "Display Names", names}}};
+    for (const auto& [row_item, row_text, row_on] : overlay_rows)
+    {
+      const ReplayPlayback::BarRect r = rect_of(row_item);
+      if (view.hover == row_item)
+      {
+        dl->AddRectFilled(ImVec2(r.x0 + 4 * k, r.y0), ImVec2(r.x1 - 4 * k, r.y1), white(0.16f),
+                          5 * k);
+      }
+      label(r.x0 + 14 * k, (r.y0 + r.y1) / 2, row_text, Kit::Align::Left, IM_COL32_WHITE,
+            16 * k);
+      tick_box(r, row_on);
+    }
+  }
+
+  if (view.clip_shown && view.clip_menu)
+  {
+    const ReplayPlayback::BarRect& m = layout.menu;
+    dl->AddRectFilled(ImVec2(m.x0, m.y0), ImVec2(m.x1, m.y1),
+                      IM_COL32(20, 22, 32, static_cast<int>(240.0f * alpha)), 8 * k);
+    dl->AddRect(ImVec2(m.x0, m.y0), ImVec2(m.x1, m.y1), white(0.3f), 8 * k);
+    const ImU32 dim_text = IM_COL32(190, 194, 208, 255);
+    const auto row_centre = [&](BarItem item) {
+      const ReplayPlayback::BarRect r = rect_of(item);
+      return (r.y0 + r.y1) / 2;
+    };
+    const auto hover_fill = [&](const ReplayPlayback::BarRect& r) {
+      dl->AddRectFilled(ImVec2(r.x0 + 2 * k, r.y0 + 2 * k), ImVec2(r.x1 - 2 * k, r.y1 - 2 * k),
+                        white(0.16f), 5 * k);
+    };
+    label(m.x0 + 14 * k, row_centre(BarItem::Clip10), "Length", Kit::Align::Left, dim_text,
+          15 * k);
+    label(m.x0 + 14 * k, row_centre(BarItem::ClipQ360), "Resolution", Kit::Align::Left,
+          dim_text, 15 * k);
+    const std::array<std::tuple<BarItem, std::string_view, bool>, 7> cells{
+        {{BarItem::Clip10, "10 s", view.clip_length == 10},
+         {BarItem::Clip20, "20 s", view.clip_length == 20},
+         {BarItem::Clip30, "30 s", view.clip_length == 30},
+         {BarItem::ClipQ360, "360p", view.clip_resolution == 360},
+         {BarItem::ClipQ480, "480p", view.clip_resolution == 480},
+         {BarItem::ClipQ720, "720p", view.clip_resolution == 720},
+         {BarItem::ClipQ1080, "1080p", view.clip_resolution == 1080}}};
+    for (const auto& [cell_item, cell_text, cell_on] : cells)
+    {
+      const ReplayPlayback::BarRect r = rect_of(cell_item);
+      if (view.hover == cell_item)
+        hover_fill(r);
+      const float centre = (r.y0 + r.y1) / 2;
+      tick_at(r.x0 + 4 * k, centre, cell_on);
+      label(r.x0 + 24 * k, centre, cell_text, Kit::Align::Left, IM_COL32_WHITE, 14 * k);
+    }
+    {
+      const ReplayPlayback::BarRect r = rect_of(BarItem::ClipSmall);
+      if (view.hover == BarItem::ClipSmall)
+        hover_fill(r);
+      label(r.x0 + 14 * k, (r.y0 + r.y1) / 2, "Keep Under 10mb", Kit::Align::Left,
+            IM_COL32_WHITE, 16 * k);
+      tick_box(r, view.clip_small);
+    }
+    {
+      const ReplayPlayback::BarRect r = rect_of(BarItem::ClipRenderAs);
+      const ImVec2 button_min(r.x0, r.y0), button_max(r.x1, r.y1);
+      if (view.pressed == BarItem::ClipRenderAs)
+        dl->AddRectFilled(button_min, button_max, white(0.3f), 6 * k);
+      else if (view.hover == BarItem::ClipRenderAs)
+        dl->AddRectFilled(button_min, button_max, white(0.16f), 6 * k);
+      dl->AddRect(button_min, button_max, white(0.7f), 6 * k, 0, std::max(1.0f, 1.5f * k));
+      label((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, "Render As...", Kit::Align::Centre,
+            IM_COL32_WHITE, 16 * k);
+    }
+  }
+  else if (view.clip_shown && view.render_menu)
+  {
+    const ReplayPlayback::BarRect& m = layout.render_menu;
+    dl->AddRectFilled(ImVec2(m.x0, m.y0), ImVec2(m.x1, m.y1),
+                      IM_COL32(20, 22, 32, static_cast<int>(240.0f * alpha)), 8 * k);
+    dl->AddRect(ImVec2(m.x0, m.y0), ImVec2(m.x1, m.y1), white(0.3f), 8 * k);
+    const ReplayPlayback::BarRect first = rect_of(BarItem::RenderQ360);
+    label(m.x0 + 14 * k, (first.y0 + first.y1) / 2, "Resolution", Kit::Align::Left,
+          IM_COL32(190, 194, 208, 255), 15 * k);
+    const std::array<std::tuple<BarItem, std::string_view, int>, 4> cells{
+        {{BarItem::RenderQ360, "360p", 360},
+         {BarItem::RenderQ480, "480p", 480},
+         {BarItem::RenderQ720, "720p", 720},
+         {BarItem::RenderQ1080, "1080p", 1080}}};
+    for (const auto& [cell_item, cell_text, cell_height] : cells)
+    {
+      const ReplayPlayback::BarRect r = rect_of(cell_item);
+      if (view.hover == cell_item)
+      {
+        dl->AddRectFilled(ImVec2(r.x0 + 2 * k, r.y0 + 2 * k), ImVec2(r.x1 - 2 * k, r.y1 - 2 * k),
+                          white(0.16f), 5 * k);
+      }
+      const float centre = (r.y0 + r.y1) / 2;
+      tick_at(r.x0 + 4 * k, centre, view.render_resolution == cell_height);
+      label(r.x0 + 24 * k, centre, cell_text, Kit::Align::Left, IM_COL32_WHITE, 14 * k);
+    }
+    const ReplayPlayback::BarRect r = rect_of(BarItem::RenderAs);
+    const ImVec2 button_min(r.x0, r.y0), button_max(r.x1, r.y1);
+    if (view.pressed == BarItem::RenderAs)
+      dl->AddRectFilled(button_min, button_max, white(0.3f), 6 * k);
+    else if (view.hover == BarItem::RenderAs)
+      dl->AddRectFilled(button_min, button_max, white(0.16f), 6 * k);
+    dl->AddRect(button_min, button_max, white(0.7f), 6 * k, 0, std::max(1.0f, 1.5f * k));
+    label((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, "Render As...", Kit::Align::Centre,
+          IM_COL32_WHITE, 16 * k);
+  }
+  else if (!view.clip_note.empty())
+  {
+    const float note_px = std::max(12.0f, 15 * k);
+    const ImVec2 note_size = Kit::Measure(Kit::LabelLook(unit, note_px / unit), view.clip_note);
+    const float note_pad_x = 10 * k, note_pad_y = 6 * k;
+    const float note_w = note_size.x + 2 * note_pad_x, note_h = note_size.y + 2 * note_pad_y;
+    const float note_room = std::max(8 * k, display.x - 8 * k - note_w);
+    const float note_x = std::round(std::min(track.x0, note_room));
+    const float note_y = std::round(layout.panel.y0 - 6 * k - note_h);
+    dl->AddRectFilled(ImVec2(note_x, note_y), ImVec2(note_x + note_w, note_y + note_h),
+                      IM_COL32(20, 22, 32, static_cast<int>(235.0f * alpha)), 5 * k);
+    dl->AddRect(ImVec2(note_x, note_y), ImVec2(note_x + note_w, note_y + note_h), white(0.25f),
+                5 * k);
+    label(note_x + note_pad_x, note_y + note_h / 2, view.clip_note, Kit::Align::Left,
+          IM_COL32_WHITE, note_px);
+  }
+
+  constexpr double HELP_AFTER_MS = 500;
+  constexpr double HELP_FOR_MS = 2000;
+  constexpr double LONG_HELP_FOR_MS = 5000;
+  std::string_view help;
+  switch (view.hover)
+  {
+  case BarItem::Clip:
+    help = !view.clip_busy ? "Create a clip" : view.clip_render ? "" : "Stop making the clip";
+    break;
+  case BarItem::Render:
+    help = !view.clip_busy ? "Render the whole replay" : view.clip_render ? "Stop rendering" : "";
+    break;
+  case BarItem::RenderAs:
+    help = "Choose a name, then render the whole replay";
+    break;
+  case BarItem::ClipRenderAs:
+    help = "Choose a name, then make the clip";
+    break;
+  case BarItem::ClipSmall:
+    help = "Attempts to limit file sizes so clips can be uploaded to Discord without Nitro.\n"
+           "Quality is sacrificed first, then resolution is reduced if needed.\n"
+           "Reduction(s) only apply if clip would have been over 10mb.";
+    break;
+  case BarItem::Back10:
+    help = "Back 10 seconds (J)";
+    break;
+  case BarItem::StepBack:
+    help = "Back 1 frame (Left arrow)";
+    break;
+  case BarItem::Play:
+    help = view.ended ? "Restart (Space)" : view.paused ? "Play (Space)" : "Pause (Space)";
+    break;
+  case BarItem::StepForward:
+    help = "Forward 1 frame (Right arrow)";
+    break;
+  case BarItem::Ahead10:
+    help = "Forward 10 seconds (L)";
+    break;
+  case BarItem::Hitboxes:
+    help = hitboxes ? "Hide hitboxes (Ctrl+H)" : "Show hitboxes (Ctrl+H)";
+    break;
+  case BarItem::Hurtboxes:
+    help = hurtboxes ? "Hide hurtboxes (Ctrl+J)" : "Show hurtboxes (Ctrl+J)";
+    break;
+  case BarItem::Ecb:
+    help = ecb ? "Hide ECB (Ctrl+K)" : "Show ECB (Ctrl+K)";
+    break;
+  case BarItem::Names:
+    help = names ? "Hide display names" : "Show display names";
+    break;
+  case BarItem::Angles:
+    help = angles ? "Hide hitbox angles (Ctrl+Shift+H)" : "Show hitbox angles (Ctrl+Shift+H)";
+    break;
+  case BarItem::Overlays:
+    help = "Choose what is drawn over the game";
+    break;
+  default:
+    break;
+  }
+  const double help_for_ms = view.hover == BarItem::ClipSmall ? LONG_HELP_FOR_MS : HELP_FOR_MS;
+  if (help.empty() || view.hover_ms < HELP_AFTER_MS ||
+      view.hover_ms >= HELP_AFTER_MS + help_for_ms || view.pressed != BarItem::None ||
+      view.dragging)
+  {
+    return;
+  }
+  const float help_px = std::max(12.0f, 15 * k);
+  const Kit::TextLook help_look = Kit::LabelLook(unit, help_px / unit);
+  const float line_gap = 4 * k;
+  std::vector<std::string_view> help_lines;
+  float lines_w = 0, lines_h = 0;
+  for (std::string_view rest = help; !rest.empty();)
+  {
+    const std::size_t split = rest.find('\n');
+    const std::string_view line = rest.substr(0, split);
+    rest = split == std::string_view::npos ? std::string_view{} : rest.substr(split + 1);
+    const ImVec2 line_size = Kit::Measure(help_look, line);
+    lines_w = std::max(lines_w, line_size.x);
+    lines_h += line_size.y + (help_lines.empty() ? 0.0f : line_gap);
+    help_lines.push_back(line);
+  }
+  const ReplayPlayback::BarRect over = rect_of(view.hover);
+  const float pad_x = 10 * k, pad_y = 6 * k, edge = 8 * k;
+  const float plate_w = lines_w + 2 * pad_x, plate_h = lines_h + 2 * pad_y;
+  const float plate_x = std::round(std::clamp((over.x0 + over.x1 - plate_w) / 2, edge,
+                                              std::max(edge, display.x - edge - plate_w)));
+  const float plate_top = view.clip_menu      ? layout.menu.y0 :
+                          view.render_menu  ? layout.render_menu.y0 :
+                          view.overlay_menu ? layout.overlay_menu.y0 :
+                                              layout.panel.y0;
+  const float plate_y = std::round(plate_top - 6 * k - plate_h);
+  dl->AddRectFilled(ImVec2(plate_x, plate_y), ImVec2(plate_x + plate_w, plate_y + plate_h),
+                    IM_COL32(20, 22, 32, static_cast<int>(235.0f * alpha)), 5 * k);
+  dl->AddRect(ImVec2(plate_x, plate_y), ImVec2(plate_x + plate_w, plate_y + plate_h),
+              white(0.25f), 5 * k);
+  float line_y = plate_y + pad_y;
+  for (const std::string_view line : help_lines)
+  {
+    const float line_h = Kit::Measure(help_look, line).y;
+    label(plate_x + pad_x, line_y + line_h / 2, line, Kit::Align::Left, IM_COL32_WHITE, help_px);
+    line_y += line_h + line_gap;
+  }
+}
+
+void DrawTrainingHelp()
+{
+  const ::Orca::Brawl::HitboxView::TrainingHelp help = ::Orca::Brawl::HitboxView::TrainingHelpNow();
+  if (!help.shown)
+    return;
+  ImVec2 pic, pic_size;
+  PictureRect(&pic, &pic_size);
+  const float unit = OverlayUnit(ImGui::GetIO().DisplaySize.y);
+  if (unit <= 0 || pic_size.x < 1 || pic_size.y < 1)
+    return;
+  constexpr float HALF_HEIGHT = 24.069f;
+  constexpr float WIDE_ASPECT = 1.7323f, NARROW_ASPECT = 1.2689f;
+  constexpr float PANEL_RIGHT = 34.5f, RIGHT_MARGIN = 7.2f;
+  constexpr float ROW_TOP = 16.4f, ROW_PITCH = 5.7f;
+  const bool wide = pic_size.x > pic_size.y * 1.5f;
+  const float half_width = HALF_HEIGHT * (wide ? WIDE_ASPECT : NARROW_ASPECT);
+  const float shift = wide ? 0.0f : half_width - RIGHT_MARGIN - PANEL_RIGHT;
+  const float game_unit = pic_size.y / (2 * HALF_HEIGHT);
+  const auto at = [&](float x, float y) {
+    return ImVec2(pic.x + pic_size.x / 2 * (1 + (x + shift) / half_width),
+                  pic.y + pic_size.y / 2 * (1 - y / HALF_HEIGHT));
+  };
+  struct Row
+  {
+    std::string_view label;
+    std::string_view value;
+  };
+  constexpr std::array<std::string_view, 4> buttons{"L", "R", "X", "Y"};
+  const std::string_view button = buttons[static_cast<std::size_t>(help.button) & 3];
+  const std::array<Row, 5> rows{{{"Frame Advance", button},
+                                 {"Show Hitboxes/Angles", "Dpad Up"},
+                                 {"Show Hurtboxes", "Dpad Down"},
+                                 {"Show ECB", "Dpad Left"},
+                                 {"Change Frame Adv. Button", "Dpad Right"}}};
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  const auto plate = [&](float x0, float x1, float y0, float y1, ImU32 colour) {
+    constexpr float LEAN = 0.7f;
+    dl->AddQuadFilled(at(x0 + LEAN, y1), at(x1 + LEAN, y1), at(x1, y0), at(x0, y0), colour);
+  };
+  const auto fitted = [&](std::string_view text, float units, float room_units) {
+    Kit::TextLook look = Kit::LabelLook(unit, units * game_unit / unit);
+    const float width = Kit::Measure(look, text).x;
+    const float room = room_units * game_unit * (pic_size.x / pic_size.y) /
+                       (wide ? WIDE_ASPECT : NARROW_ASPECT);
+    if (width > room && width > 0)
+      look = Kit::LabelLook(unit, units * game_unit * room / width / unit);
+    return look;
+  };
+  for (std::size_t i = 0; i < rows.size(); ++i)
+  {
+    const float y = ROW_TOP - ROW_PITCH * static_cast<float>(i);
+    plate(16.0f, 34.3f, y + 1.25f, y + 4.0f, IM_COL32(18, 20, 30, 205));
+    Kit::TextLook label = fitted(rows[i].label, 1.9f, 16.2f);
+    label.top = IM_COL32(255, 222, 60, 255);
+    label.bottom = IM_COL32(246, 190, 24, 255);
+    const ImVec2 label_size = Kit::Measure(label, rows[i].label);
+    const ImVec2 label_at = at(17.4f, y + 2.6f);
+    Kit::Text(dl, ImVec2(std::round(label_at.x), std::round(label_at.y - label_size.y / 2)), label,
+              rows[i].label);
+    plate(20.4f, 33.6f, y - 1.15f, y + 1.2f, IM_COL32(206, 208, 214, 240));
+    Kit::TextLook value = fitted(rows[i].value, 1.35f, 11.5f);
+    value.top = IM_COL32(0, 0, 0, 255);
+    value.bottom = IM_COL32(0, 0, 0, 255);
+    value.outline = 0;
+    value.shadow = ImVec2(0, 0);
+    const ImVec2 value_size = Kit::Measure(value, rows[i].value);
+    const ImVec2 value_at = at(27.35f, y + 0.05f);
+    Kit::Text(dl,
+              ImVec2(std::round(value_at.x - value_size.x / 2),
+                     std::round(value_at.y - value_size.y / 2)),
+              value, rows[i].value);
+  }
+}
+
 void Draw()
 {
   DrawScene();
+  DrawHitboxes();
+  DrawTrainingHelp();
+  DrawReplayControls();
   DrawDim();
 }
 }
@@ -1904,6 +2799,26 @@ void RepresentForJoin()
     if (g_presenter)
       g_presenter->RepresentAny();
   });
+}
+
+void RepresentForReplay()
+{
+  static double s_last = 0;
+  if (!s_visible.load(std::memory_order_relaxed) || !VideoCommon::Presenter::IsSurfaceVisible())
+    return;
+  const double now = NowMs();
+  if (now - s_last < 33)
+    return;
+  s_last = now;
+  AsyncRequests::GetInstance()->PushEvent([] {
+    if (g_presenter)
+      g_presenter->RepresentLast();
+  });
+}
+
+void InitHitboxOverlay()
+{
+  OSD::SetHostOverlay(&DrawHitboxesOnly, &Kit::ReleaseGpu);
 }
 
 void InitOverlay()

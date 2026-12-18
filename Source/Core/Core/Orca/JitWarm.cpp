@@ -314,6 +314,8 @@ bool State::Enabled()
     m_test_slow_us = std::clamp(std::atoi(slow.c_str()), 0, 10'000);
   if (const std::string frame = GetEnv("ORCA_JITWARM_LOAD_FRAME"); !frame.empty())
     m_load_frame = std::clamp(std::atoi(frame.c_str()), 0, WARM_FRAMES - 1);
+  else if (!GetEnv("ORCA_REPLAY_PLAY").empty())
+    m_load_frame = 0;
   const std::string log = GetEnv("ORCA_JITWARM_LOG");
   m_log_frames = log == "1" || log == "2";
   m_log_presence = log == "2";

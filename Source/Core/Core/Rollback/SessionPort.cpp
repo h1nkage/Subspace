@@ -16,6 +16,7 @@
 #include "Core/Rollback/Diag.h"
 #include "Core/Rollback/InputAge.h"
 #include "Core/Rollback/OnlineMatch.h"
+#include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
 namespace Rollback
@@ -241,6 +242,13 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
   {
     const auto call_start = std::chrono::steady_clock::now();
     const Orca::Net::Step step = session.OnBoundary(completed_frame, local_pads[session.LocalSeat()], &local_pads);
+    if (step.kind == Orca::Net::StepKind::IdleDone)
+    {
+      Rollback::FinishIdleWait();
+      if (session.NeedsBoundarySample())
+        sample();
+      continue;
+    }
     if (step.kind == Orca::Net::StepKind::Wait || step.kind == Orca::Net::StepKind::Stall)
     {
       if (!wait_from)

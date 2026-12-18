@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +30,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/JitCommon/JitCache.h"
@@ -1046,5 +1048,228 @@ void JitCodeNote(const std::string& line)
 void AddPortLoad(double ms)
 {
   s_snap.port_loads.push_back(static_cast<float>(ms));
+}
+
+namespace
+{
+constexpr std::size_t CATCH_UP_PARTS = static_cast<std::size_t>(CatchUpPart::Count);
+constexpr u64 CATCH_UP_LOG_EVERY = 1200;
+std::array<std::atomic<u64>, CATCH_UP_PARTS> s_catch_up_ns{};
+
+struct CatchUpBucket
+{
+  u64 frames = 0;
+  double wall_ms = 0;
+  double boundary_ms = 0;
+  std::array<double, CATCH_UP_PARTS> part_ms{};
+  u64 ticks = 0;
+  u64 idle_ticks = 0;
+};
+
+struct CatchUpState
+{
+  bool was_catching = false;
+  bool have_last = false;
+  std::chrono::steady_clock::time_point last{};
+  std::chrono::steady_clock::time_point started{};
+  std::array<u64, CATCH_UP_PARTS> last_ns{};
+  u64 last_ticks = 0;
+  u64 last_idle = 0;
+  u64 window_frames = 0;
+  std::array<CatchUpBucket, 2> window{};
+  std::array<CatchUpBucket, 2> total{};
+};
+CatchUpState s_catch_up;
+
+void AddBucket(CatchUpBucket* into, const CatchUpBucket& from)
+{
+  into->frames += from.frames;
+  into->wall_ms += from.wall_ms;
+  into->boundary_ms += from.boundary_ms;
+  for (std::size_t i = 0; i < CATCH_UP_PARTS; ++i)
+    into->part_ms[i] += from.part_ms[i];
+  into->ticks += from.ticks;
+  into->idle_ticks += from.idle_ticks;
+}
+
+std::string BucketText(const CatchUpBucket& b)
+{
+  if (b.frames == 0)
+    return "none";
+  const double n = static_cast<double>(b.frames);
+  double parts = 0;
+  for (const double ms : b.part_ms)
+    parts += ms;
+  const double guest = std::max(0.0, b.wall_ms - b.boundary_ms - parts);
+  const double busy =
+      b.ticks != 0 ? 100.0 * (1.0 - static_cast<double>(b.idle_ticks) / b.ticks) : 0.0;
+  const auto part = [&b, n](CatchUpPart p) {
+    return b.part_ms[static_cast<std::size_t>(p)] / n;
+  };
+  return fmt::format("{} frames, {:.0f}/s; ms per frame: wall {:.3f}, guest code {:.3f}, GPU "
+                     "work on the CPU thread {:.3f}, waits for the GPU thread {:.3f}, sound "
+                     "mixing {:.3f}, JIT compiling {:.3f}, boundary {:.3f}; emulated CPU busy "
+                     "{:.1f}% of each frame",
+                     b.frames, n * 1000.0 / std::max(b.wall_ms, 0.001), b.wall_ms / n, guest / n,
+                     part(CatchUpPart::Gpu), part(CatchUpPart::GpuWait),
+                     part(CatchUpPart::Sound), part(CatchUpPart::Jit), b.boundary_ms / n, busy);
+}
+
+void LogCatchUp(const char* what, const std::array<CatchUpBucket, 2>& buckets)
+{
+  CatchUpBucket all;
+  for (const CatchUpBucket& b : buckets)
+    AddBucket(&all, b);
+  NOTICE_LOG_FMT(ROLLBACK, "Catch-up profile ({}): all {}", what, BucketText(all));
+  NOTICE_LOG_FMT(ROLLBACK, "Catch-up profile ({}): fights {}", what, BucketText(buckets[1]));
+  NOTICE_LOG_FMT(ROLLBACK, "Catch-up profile ({}): menus and other {}", what,
+                 BucketText(buckets[0]));
+}
+}
+
+bool CatchUpProfile()
+{
+  static const bool on = [] {
+    const char* env = std::getenv("ORCA_TEST_CATCHUP_PROFILE");
+    return env && std::strcmp(env, "1") == 0;
+  }();
+  return on;
+}
+
+void CatchUpAdd(CatchUpPart part, u64 nanoseconds)
+{
+  s_catch_up_ns[static_cast<std::size_t>(part)].fetch_add(nanoseconds, std::memory_order_relaxed);
+}
+
+void CatchUpBoundary(Core::System& system, bool catching, bool fight, double boundary_ms)
+{
+  if (!CatchUpProfile())
+    return;
+  CatchUpState& s = s_catch_up;
+  const auto now = std::chrono::steady_clock::now();
+  const u64 ticks = system.GetCoreTiming().GetTicks();
+  const u64 idle = system.GetCoreTiming().GetIdleTicks();
+  std::array<u64, CATCH_UP_PARTS> ns{};
+  for (std::size_t i = 0; i < CATCH_UP_PARTS; ++i)
+    ns[i] = s_catch_up_ns[i].load(std::memory_order_relaxed);
+  if (catching && s.was_catching && s.have_last)
+  {
+    CatchUpBucket frame;
+    frame.frames = 1;
+    frame.wall_ms = std::chrono::duration<double, std::milli>(now - s.last).count();
+    frame.boundary_ms = boundary_ms;
+    for (std::size_t i = 0; i < CATCH_UP_PARTS; ++i)
+      frame.part_ms[i] = static_cast<double>(ns[i] - s.last_ns[i]) / 1e6;
+    frame.ticks = ticks > s.last_ticks ? ticks - s.last_ticks : 0;
+    frame.idle_ticks = idle > s.last_idle ? std::min(idle - s.last_idle, frame.ticks) : 0;
+    const std::size_t bucket = fight ? 1 : 0;
+    AddBucket(&s.window[bucket], frame);
+    AddBucket(&s.total[bucket], frame);
+    if (++s.window_frames >= CATCH_UP_LOG_EVERY)
+    {
+      LogCatchUp("last 1200 frames", s.window);
+      s.window = {};
+      s.window_frames = 0;
+    }
+  }
+  if (catching && !s.was_catching)
+  {
+    s.started = now;
+    NOTICE_LOG_FMT(ROLLBACK, "Catch-up profile: catching up from here");
+  }
+  if (!catching && s.was_catching)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Catch-up profile: caught up after {:.1f} s",
+                   std::chrono::duration<double>(now - s.started).count());
+    LogCatchUp("whole catch-up", s.total);
+    s.total = {};
+    s.window = {};
+    s.window_frames = 0;
+  }
+  s.was_catching = catching;
+  s.have_last = true;
+  s.last = now;
+  s.last_ns = ns;
+  s.last_ticks = ticks;
+  s.last_idle = idle;
+}
+
+void CatchUpFinish()
+{
+  if (!CatchUpProfile())
+    return;
+  CatchUpState& s = s_catch_up;
+  if (!s.was_catching)
+    return;
+  NOTICE_LOG_FMT(ROLLBACK, "Catch-up profile: ended while catching up, after {:.1f} s",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - s.started)
+                     .count());
+  LogCatchUp("whole catch-up", s.total);
+  s = {};
+}
+
+namespace
+{
+constexpr int WATCH_REPORTS = 8;
+constexpr int WATCH_SECONDS = 3;
+
+struct CrumbSlot
+{
+  std::atomic<const char*> where{"nothing yet"};
+  std::atomic<s64> at_ms{0};
+};
+std::array<CrumbSlot, 2> s_crumbs;
+
+s64 CrumbClockMs()
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}
+
+bool CrumbsOn()
+{
+  static const bool on = [] {
+    const char* test = std::getenv("ORCA_TEST_REPLAY_SKIP_DRAW");
+    const char* replay = std::getenv("ORCA_REPLAY_PLAY");
+    return (test && *test) || (replay && *replay);
+  }();
+  return on;
+}
+
+void Crumb(const char* where)
+{
+  if (!CrumbsOn())
+    return;
+  CrumbSlot* const slot =
+      Core::IsCPUThread() ? &s_crumbs[0] : Core::IsGPUThread() ? &s_crumbs[1] : nullptr;
+  if (!slot)
+    return;
+  slot->where.store(where, std::memory_order_relaxed);
+  slot->at_ms.store(CrumbClockMs(), std::memory_order_relaxed);
+}
+
+void WatchStop()
+{
+  if (!CrumbsOn())
+    return;
+  static std::atomic<bool> s_started{false};
+  if (s_started.exchange(true))
+    return;
+  std::thread([] {
+    for (int report = 1; report <= WATCH_REPORTS; ++report)
+    {
+      std::this_thread::sleep_for(std::chrono::seconds(WATCH_SECONDS));
+      const s64 now = CrumbClockMs();
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Stop watch: {} s after the stop was asked: CPU thread last at \"{}\" "
+                     "{} ms ago; video thread last at \"{}\" {} ms ago",
+                     report * WATCH_SECONDS, s_crumbs[0].where.load(std::memory_order_relaxed),
+                     now - s_crumbs[0].at_ms.load(std::memory_order_relaxed),
+                     s_crumbs[1].where.load(std::memory_order_relaxed),
+                     now - s_crumbs[1].at_ms.load(std::memory_order_relaxed));
+    }
+  }).detach();
 }
 }

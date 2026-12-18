@@ -35,6 +35,7 @@
 
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
+#include "Core/Orca/Session/Online.h"
 #include "Common/FileUtil.h"
 #include "Common/HttpRequest.h"
 #include "Common/Random.h"
@@ -345,7 +346,7 @@ void MatchDialog::CreateLayout()
   m_overrides_check = new QCheckBox(tr("Override automatic settings"));
   m_overrides_check->setChecked(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES));
   m_overrides_check->setToolTip(
-      tr("Off: Rollback Frames starts at 5, and your buffer is calculated from your ping when the "
+      tr("Off: Rollback Frames starts at 7, and your buffer is calculated from your ping when the "
          "game starts.\nOn: The numbers below are used."));
   m_auto_mode_label = new QLabel(tr("Auto Buffer Frames:"));
   m_auto_mode_box = new QComboBox;
@@ -598,7 +599,7 @@ void MatchDialog::UpdateOverrideWidgets()
   }
   else
   {
-    m_rollback_box->setValue(5);
+    m_rollback_box->setValue(7);
     m_buffer->setRange(0, 12);
     m_buffer->setSpecialValueText(tr("Auto"));
     m_buffer->setValue(0);
@@ -890,7 +891,7 @@ void MatchDialog::Launch(const MatchFound& match)
   env.insert(QStringLiteral("ORCA_ROLLBACK_FRAMES"),
              QString::number(overrides ?
                                  std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_ROLLBACK), 1, 10) :
-                                 5));
+                                 7));
   env.insert(QStringLiteral("ORCA_ROLLBACK_CHOSEN"),
              overrides ? QStringLiteral("1") : QStringLiteral("0"));
   env.remove(QStringLiteral("ORCA_AUTO_DELAY_MIN"));
@@ -950,6 +951,8 @@ void MatchDialog::Launch(const MatchFound& match)
           });
         });
       }
+      if (Orca::Online::SaveTrainingLine(line.toStdString()))
+        continue;
       if (line.startsWith(QStringLiteral("orca error ")))
       {
         const qsizetype sentence = line.indexOf(QLatin1Char(' '), 11);
@@ -1013,13 +1016,23 @@ void MatchDialog::SendSettings()
                                                                 Config::Get(Config::MAIN_AUDIO_VOLUME)));
   send("music", Config::Get(Config::MAIN_DISABLE_MUSIC) ? QStringLiteral("off") : QStringLiteral("on"));
   send("voices", Config::Get(Config::MAIN_JP_VOICES) ? QStringLiteral("on") : QStringLiteral("off"));
-  send("ping", number(Config::Get(Config::NETPLAY_SUBSPACE_PING_DISPLAY) == 1 ? 1 : 0));
+  send("ping", number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_PING_DISPLAY), 0, 2)));
   send("names", number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
   send("cornersprite", number(Config::Get(Config::NETPLAY_SUBSPACE_CORNER_SPRITE) ? 1 : 0));
   send("cornerfps", number(Config::Get(Config::NETPLAY_SUBSPACE_CORNER_FPS) ? 1 : 0));
   send("framems", number(Config::Get(Config::NETPLAY_SUBSPACE_FRAME_MS) ? 1 : 0));
   send("cornerping", number(Config::Get(Config::NETPLAY_SUBSPACE_CORNER_PING) ? 1 : 0));
   send("stallraise", number(Config::Get(Config::NETPLAY_SUBSPACE_STALL_RAISE) ? 1 : 0));
+  send("hitboxes", number(Config::Get(Config::NETPLAY_SUBSPACE_SHOW_HITBOXES) ? 1 : 0));
+  send("hurtboxes", number(Config::Get(Config::NETPLAY_SUBSPACE_SHOW_HURTBOXES) ? 1 : 0));
+  send("ecb", number(Config::Get(Config::NETPLAY_SUBSPACE_SHOW_ECB) ? 1 : 0));
+  send("angles", number(Config::Get(Config::NETPLAY_SUBSPACE_SHOW_HITBOX_ANGLES) ? 1 : 0));
+  send("hitboxopacity",
+       number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HITBOX_OPACITY), 0, 100)));
+  send("hurtboxopacity",
+       number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HURTBOX_OPACITY), 0, 100)));
+  send("ecbopacity",
+       number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_ECB_OPACITY), 0, 100)));
 }
 
 void MatchDialog::EngineFinished(int code)

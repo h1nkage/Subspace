@@ -168,7 +168,18 @@ namespace
 std::mutex s_host_overlay_mutex;
 std::function<void()> s_host_overlay;
 std::function<void()> s_host_overlay_release;
+HostOverlayPart s_host_overlay_part;
 }  // namespace
+
+void SetHostOverlayPart(const void* list, int first_index, int end_index, float own_scale)
+{
+  s_host_overlay_part = {list, first_index, end_index, own_scale};
+}
+
+HostOverlayPart GetHostOverlayPart()
+{
+  return s_host_overlay_part;
+}
 
 void SetHostOverlay(std::function<void()> draw, std::function<void()> release)
 {
@@ -180,6 +191,7 @@ void SetHostOverlay(std::function<void()> draw, std::function<void()> release)
 void DrawHostOverlay()
 {
   std::lock_guard lock{s_host_overlay_mutex};
+  s_host_overlay_part = {};
   if (s_host_overlay)
     s_host_overlay();
 }

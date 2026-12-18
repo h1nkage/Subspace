@@ -40,6 +40,8 @@
 #include "VideoCommon/VideoState.h"
 #include "VideoCommon/Widescreen.h"
 
+#include "Core/Rollback/Diag.h"
+
 std::unique_ptr<VideoCommon::Presenter> g_presenter;
 
 namespace VideoCommon
@@ -351,8 +353,39 @@ void Presenter::SetNextSwapEstimatedTime(u64 ticks, TimePoint host_time)
   m_next_swap_estimated_time = host_time;
 }
 
+void Presenter::RenderClipPicture()
+{
+  const MathUtil::Rectangle<int> picture = GetTargetRectangle();
+  int width = picture.GetWidth();
+  int height = picture.GetHeight();
+  if (width <= 0 || height <= 0)
+    return;
+  if (const int wanted = g_frame_dumper->ClipHeight(); wanted > 0)
+  {
+    width = static_cast<int>(static_cast<s64>(width) * wanted / height);
+    height = wanted;
+    if (width <= 0)
+      return;
+  }
+  const int resolution_lcm = g_frame_dumper->GetRequiredResolutionLeastCommonMultiple();
+  if ((width % resolution_lcm) != 0)
+    width += resolution_lcm - (width % resolution_lcm);
+  if ((height % resolution_lcm) != 0)
+    height += resolution_lcm - (height % resolution_lcm);
+  AbstractFramebuffer* const target =
+      g_frame_dumper->PrepareClipPicture(m_xfb_entry->texture.get(), m_xfb_rect, width, height);
+  if (!target)
+    return;
+  g_gfx->BeginUtilityDrawing();
+  m_onscreen_ui->DrawHostOverlayPart(target, picture);
+  g_gfx->EndUtilityDrawing();
+  g_frame_dumper->ClipPictureDrawn();
+}
+
 void Presenter::ProcessFrameDumping(u64 ticks) const
 {
+  if (g_frame_dumper->TakeClipPicture(ticks, m_frame_count))
+    return;
   if (g_frame_dumper->IsFrameDumping() && m_xfb_entry && m_test_target)
   {
     g_frame_dumper->DumpCurrentFrame(m_test_target.get(), m_test_target->GetRect(),
@@ -1098,6 +1131,7 @@ void Presenter::RepresentLast()
 
 void Presenter::Present(PresentInfo* present_info, bool window_requested)
 {
+  const Rollback::Diag::CrumbScope crumb("putting a frame on screen", "idle (frame shown)");
   // One atomic check when disabled, before any crop/aspect math or surface queries.
   if (Broadcast::Active())
   {
@@ -1200,7 +1234,10 @@ void Presenter::Present(PresentInfo* present_info, bool window_requested)
     {
       const auto present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
 
+      const auto hold_start = Clock::now();
       Core::System::GetInstance().GetCoreTiming().SleepUntil(present_time);
+      VideoCommon_NotePictureShown(
+          std::chrono::duration<double, std::milli>(Clock::now() - hold_start).count());
 
       // Perhaps in the future a more accurate time can be acquired from the various backends.
       present_info->actual_present_time = Clock::now();
@@ -1226,6 +1263,9 @@ void Presenter::Present(PresentInfo* present_info, bool window_requested)
       g_gfx->Flush();
     }
   }
+
+  if (m_onscreen_ui && m_xfb_entry && !m_test_framebuffer && g_frame_dumper->ClipActive())
+    RenderClipPicture();
 
   if (m_xfb_entry)
   {

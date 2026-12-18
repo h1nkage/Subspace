@@ -157,7 +157,8 @@ std::optional<std::string> FindBrawlDisc()
   return best;
 }
 
-bool StartEngine(const std::string& replay, const std::string& disc, std::string* error)
+bool StartEngine(const std::string& replay, const std::string& disc, std::string* error,
+                 const std::string& mode)
 {
   const QString engine = OrcaEngine::Find();
   if (engine.isEmpty())
@@ -183,8 +184,27 @@ bool StartEngine(const std::string& replay, const std::string& disc, std::string
   }
   env.insert(QStringLiteral("ORCA_SESSION"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_REPLAY_PLAY"), QString::fromStdString(replay));
+  env.insert(QStringLiteral("ORCA_REPLAY_MODE"), QString::fromStdString(mode));
   env.insert(QStringLiteral("ORCA_SUBSPACE_HUD_NAMES"),
              QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
+  env.insert(QStringLiteral("ORCA_SUBSPACE_HITBOXES"),
+             Config::Get(Config::NETPLAY_SUBSPACE_SHOW_HITBOXES) ? QStringLiteral("1") :
+                                                                  QStringLiteral("0"));
+  env.insert(QStringLiteral("ORCA_SUBSPACE_HURTBOXES"),
+             Config::Get(Config::NETPLAY_SUBSPACE_SHOW_HURTBOXES) ? QStringLiteral("1") :
+                                                                   QStringLiteral("0"));
+  env.insert(QStringLiteral("ORCA_SUBSPACE_ECB"), Config::Get(Config::NETPLAY_SUBSPACE_SHOW_ECB) ?
+                                                      QStringLiteral("1") :
+                                                      QStringLiteral("0"));
+  env.insert(
+      QStringLiteral("ORCA_SUBSPACE_HITBOX_OPACITY"),
+      QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HITBOX_OPACITY), 0, 100)));
+  env.insert(
+      QStringLiteral("ORCA_SUBSPACE_HURTBOX_OPACITY"),
+      QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HURTBOX_OPACITY), 0, 100)));
+  env.insert(
+      QStringLiteral("ORCA_SUBSPACE_ECB_OPACITY"),
+      QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_ECB_OPACITY), 0, 100)));
   env.insert(QStringLiteral("ORCA_MUSIC"), Config::Get(Config::MAIN_DISABLE_MUSIC) ?
                                                 QStringLiteral("off") :
                                                 QStringLiteral("on"));
@@ -197,7 +217,8 @@ bool StartEngine(const std::string& replay, const std::string& disc, std::string
   process.setProgram(engine);
   process.setArguments({QStringLiteral("-u"), user, QStringLiteral("-e"),
                         QString::fromStdString(disc)});
-  process.setStandardOutputFile(OrcaEngine::NextLogPath(), QIODevice::Append);
+  process.setStandardOutputFile(OrcaEngine::NextLogPath(OrcaEngine::PLAYBACK_LOG),
+                                QIODevice::Append);
   if (!process.startDetached())
   {
     *error = "the game engine didn't start";

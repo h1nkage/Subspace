@@ -13,12 +13,15 @@
 #include "Common/Logging/Log.h"
 
 #include "Core/Config/MainSettings.h"
+#include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/GeckoCode.h"
 #include "Core/HLE/HLE_Misc.h"
 #include "Core/HLE/HLE_OS.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
+#include "Core/Orca/Games/Brawl/HitboxView.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -32,7 +35,7 @@ static std::map<u32, u32> s_hooked_addresses;
 static u32 s_current_hook_address = 0;
 
 // clang-format off
-constexpr std::array<Hook, 36> os_patches{{
+constexpr std::array<Hook, 38> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -75,10 +78,12 @@ constexpr std::array<Hook, 36> os_patches{{
     {"OrcaPadQueue",                 HLE_Misc::OrcaPadQueue,                HookType::Start,   HookFlag::Fixed},
     {"OrcaDrawMark",                 HLE_Misc::OrcaDrawMark,                HookType::Start,   HookFlag::Fixed},
     {"OrcaResimHide",                HLE_Misc::OrcaResimHide,               HookType::Start,   HookFlag::Fixed},
+    {"OrcaGameDraw",                 HLE_Misc::OrcaGameDraw,                HookType::Replace, HookFlag::Fixed},
     {"OrcaTraceMark",                HLE_Misc::OrcaTraceMark,               HookType::Start,   HookFlag::Fixed},
     {"OrcaLoopTop",                  HLE_Misc::OrcaLoopTop,                 HookType::Start,   HookFlag::Fixed},
     {"OrcaPadPass",                  HLE_Misc::OrcaPadPass,                 HookType::Start,   HookFlag::Fixed},
     {"OrcaLogicStep",                HLE_Misc::OrcaLogicStep,               HookType::Start,   HookFlag::Fixed},
+    {"OrcaHitboxFrame",              HLE_Misc::OrcaHitboxFrame,             HookType::Start,   HookFlag::Fixed},
 }};
 // clang-format on
 
@@ -125,6 +130,16 @@ void PatchFixedFunctions(Core::System& system)
   // loading a savestate where PC is inside the code handler while cheats are disabled.
   Patch(system, Gecko::HLE_TRAMPOLINE_ADDRESS, "GeckoHandlerReturnTrampoline");
 
+  Orca::Brawl::HitboxView::Reset();
+  if (!Orca::ActiveProfile() && !Orca::SessionActive() &&
+      SConfig::GetInstance().GetGameID() == "RSBE01" && SConfig::GetInstance().GetRevision() == 2 &&
+      system.GetMemory().Read_U32(Orca::Brawl::HitboxView::OFFLINE_FRAME_HOOK & 0x1FFFFFFF) ==
+          Orca::Brawl::HitboxView::OFFLINE_FRAME_HOOK_WORD)
+  {
+    Patch(system, Orca::Brawl::HitboxView::OFFLINE_FRAME_HOOK, "OrcaHitboxFrame");
+    NOTICE_LOG_FMT(ROLLBACK, "RSBE01: hitbox display hook at {:08x}",
+                   Orca::Brawl::HitboxView::OFFLINE_FRAME_HOOK);
+  }
   if (const Orca::Profile* profile = Orca::ActiveProfile(); profile && profile->frame_hook)
   {
     const u32 hook = *profile->frame_hook;
@@ -217,6 +232,23 @@ void PatchFixedFunctions(Core::System& system)
         }
         NOTICE_LOG_FMT(ROLLBACK, "{}: scene hiding in re-run frames: {} of {} hooks installed",
                        profile->game_id, hide_hooks, hide_sites.size());
+      }
+      const int skip_test = Orca::UX::ReplayPlayback::SkipDrawTest();
+      if (skip_test == 1 || (skip_test < 0 && Orca::UX::ReplayPlayback::Requested()))
+      {
+        int draw_hooks = 0;
+        for (const u32 draw_call : Rollback::Diag::GAME_DRAW_CALLS)
+        {
+          if (system.GetMemory().Read_U32(draw_call & 0x1FFFFFFF) !=
+              Rollback::Diag::GAME_DRAW_FIRST_WORD)
+          {
+            continue;
+          }
+          Patch(system, draw_call, "OrcaGameDraw");
+          ++draw_hooks;
+        }
+        NOTICE_LOG_FMT(ROLLBACK, "{}: replay draw skipping: {} of {} game draw calls hooked",
+                       profile->game_id, draw_hooks, Rollback::Diag::GAME_DRAW_CALLS.size());
       }
       if (Rollback::Diag::PhaseTimes() || Orca::TestNoAccurateNans())
       {

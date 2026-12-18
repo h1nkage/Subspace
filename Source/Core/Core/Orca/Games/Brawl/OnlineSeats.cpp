@@ -28,6 +28,7 @@ constexpr u32 VTABLES_TO = 0x80600000;
 
 constexpr const char* SCENE_CSS = "scSelctCharacter";
 constexpr const char* SCENE_BETWEEN = "scMemoryChange";
+constexpr const char* SEQUENCE_TRAINING = "sqTraining";
 
 bool Pointer(const GuestMemory& m, u32 p)
 {
@@ -54,6 +55,11 @@ u32 Area(const GuestMemory& m, int port)
 bool Supported()
 {
   return Rules::ProfileRuleset() != Rules::Ruleset::None;
+}
+
+bool InTraining(const GuestMemory& m)
+{
+  return ReadSequenceName(m) == SEQUENCE_TRAINING;
 }
 }
 
@@ -255,7 +261,7 @@ int ApplySeats(GuestMemory& m, u8 plugged, u8* hidden_out)
 Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
 {
   Rollback::InputGate::Masks masks{};
-  if (ReadSceneName(m) != SCENE_CSS)
+  if (ReadSceneName(m) != SCENE_CSS || Rules::CssRulesOpen(m) || InTraining(m))
     return masks;
   const Rules::Header header = Rules::ReadHeader(m);
   const u8 plugged = PluggedInMemory(m);
@@ -311,6 +317,8 @@ void ClearFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
   if (!Supported())
     return;
   GuardMemory m(guard);
+  if (InTraining(m))
+    return;
   const int record = ClearRecord(m, plugged);
   const int panels = ClearPanels(m, plugged);
   if ((record > 0 || panels > 0) && !resimulating)
@@ -327,6 +335,8 @@ void SeatsFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
   if (!Supported())
     return;
   GuardMemory m(guard);
+  if (InTraining(m))
+    return;
   const u8 closed_before = ClosedPorts(m);
   UpdateClosed(m, plugged);
   const u8 closed_after = ClosedPorts(m);

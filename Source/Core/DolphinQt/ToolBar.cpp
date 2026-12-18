@@ -116,14 +116,7 @@ void ToolBar::MakeActions()
   m_set_pc_action = addAction(tr("Set PC"), this, &ToolBar::SetPCPressed);
 
   m_open_action = addAction(tr("Games"), this, &ToolBar::OpenPressed);
-  m_replays_action = addAction(tr("Replays"), [] {
-    const std::string folder = Orca::UX::ReplayCapture::ReplayFolder();
-    std::error_code ec;
-    std::filesystem::create_directories(folder + "/Friends", ec);
-    std::filesystem::create_directories(folder + "/Anyone/Casual", ec);
-    std::filesystem::create_directories(folder + "/Anyone/Ranked", ec);
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(folder)));
-  });
+  m_replays_action = addAction(tr("Replays"), this, &ToolBar::ReplaysPressed);
   m_textures_action = addAction(tr("Textures"), [] {
     const std::string game = File::GetExeDirectory() + "/Textures/RSBE01";
     const std::string folder = game + "/Load";

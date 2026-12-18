@@ -35,6 +35,7 @@ struct Live
   std::array<u16, 2> percent{0, 0};
   std::array<bool, 2> on_ledge{false, false};
   std::array<u32, 2> status{0, 0};
+  std::array<u8, 2> ports{0, 1};
   bool operator==(const Live&) const = default;
 };
 
@@ -47,6 +48,7 @@ struct Facts
   bool live_read = false;
 };
 
+std::optional<std::array<int, 2>> SidePorts(const ResultBlock& block);
 std::optional<SetBlock::GameRecord> Judge(SetBlock::Ruleset ruleset, const SetBlock::SetState& set,
                                           const ResultBlock& block, u8 decision);
 
@@ -65,6 +67,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating);
 std::string ScoreLine(const SetBlock::SetState& set, int local_port, bool results = false);
 std::string ResultToast(std::string_view out, int mine, int theirs);
 std::string CurrentScoreLine();
+std::optional<std::array<int, 2>> CurrentWins();
 void SetLocalPort(int port);
 
 using Dots = Orca::Engine::SetDots;

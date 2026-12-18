@@ -515,6 +515,27 @@ TEST(OrcaOnlineSeats, TheGateKeepsAOffTheButtonsOnlyWhereItShould)
   EXPECT_TRUE(GateMasks(sss)[0].Empty());
 }
 
+TEST(OrcaOnlineSeats, EveryPlayerKeepsAWhileTheRulesMenuIsOpen)
+{
+  FakeMemory m = Game("scSelctCharacter", 25);
+  SetHand(m, 1, Rules::CSS_HAND_NOTHING, -19.0f);
+  EXPECT_FALSE(Rules::CssRulesOpen(m));
+  EXPECT_NE(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
+  m.Put32(TASK + 0x630, 1);
+  EXPECT_TRUE(Rules::CssRulesOpen(m));
+  for (int port = 0; port < 4; ++port)
+    EXPECT_TRUE(GateMasks(m)[port].Empty());
+  m.Put32(TASK + 0x630, 2);
+  EXPECT_FALSE(Rules::CssRulesOpen(m));
+  EXPECT_NE(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
+  m.Put32(TASK + 0x630, 0);
+  EXPECT_NE(GateMasks(m)[1].buttons & PAD_BUTTON_A, 0);
+  m.Put32(TASK + 0x630, 1);
+  SetScene(m, "scSelStage");
+  EXPECT_FALSE(Rules::CssRulesOpen(m));
+  EXPECT_TRUE(GateMasks(m)[1].Empty());
+}
+
 TEST(OrcaOnlineSeats, InAMultiFriendRoomAHeldTokenCanReturnToItsOwnPanel)
 {
   FakeMemory m = Game("scSelctCharacter", 25);

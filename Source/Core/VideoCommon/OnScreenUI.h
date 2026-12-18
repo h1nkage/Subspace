@@ -10,8 +10,10 @@
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Common/MathUtil.h"
 #include "VideoCommon/OnScreenUIKeyMap.h"
 
+class AbstractFramebuffer;
 class NativeVertexFormat;
 class AbstractTexture;
 class AbstractPipeline;
@@ -47,6 +49,8 @@ public:
   // Should be called with the ImGui lock held.
   void DrawImGui();
 
+  void DrawHostOverlayPart(AbstractFramebuffer* target, const MathUtil::Rectangle<int>& picture);
+
   // Recompiles ImGui pipeline - call when stereo mode changes.
   bool RecompileImGuiPipeline();
 
@@ -69,6 +73,7 @@ private:
   std::unique_ptr<NativeVertexFormat> m_imgui_vertex_format;
   std::vector<std::unique_ptr<AbstractTexture>> m_imgui_textures;
   std::unique_ptr<AbstractPipeline> m_imgui_pipeline;
+  std::unique_ptr<AbstractPipeline> m_imgui_capture_pipeline;
   std::map<u32, int> m_dolphin_to_imgui_map;
   std::mutex m_imgui_mutex;
   u64 m_imgui_last_frame_time = 0;

@@ -40,6 +40,7 @@
 #include "Core/Orca/UX/Chat.h"
 #include "Core/Orca/UX/LoadCover.h"
 #include "Core/Orca/UX/Overlay.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 namespace Rollback::ReplayStream
@@ -1135,6 +1136,7 @@ void Player::ClearWatchCard()
 void Player::Finish(const PlayerHost& host, bool ok, const std::string& why)
 {
   ClearWatchCard();
+  Diag::CatchUpFinish();
   if (ok && m_product && (!m_reader || !m_reader->Complete() || m_reader->Archive().frames.empty()))
   {
     Finish(host, false, "the replay stream ended incomplete");

@@ -304,6 +304,12 @@ add_executable(dolphin-emu
   InfinityBase/InfinityBaseWindow.h
   Main.cpp
   MainWindow.cpp
+  ReplayBrowser.cpp
+  ReplayBrowser.h
+  ReplayVideos.cpp
+  ReplayVideos.h
+  SaveNameDialog.cpp
+  SaveNameDialog.h
   ReplayLaunch.cpp
   ReplayLaunch.h
   MainWindow.h

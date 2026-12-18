@@ -3,6 +3,8 @@
 
 #include "VideoCommon/OnScreenUI.h"
 
+#include <algorithm>
+
 #include "Common/CommonPaths.h"
 #include "Common/EnumMap.h"
 #include "Common/FileUtil.h"
@@ -17,6 +19,7 @@
 #include "Core/Movie.h"
 #include "Core/System.h"
 
+#include "VideoCommon/AbstractFramebuffer.h"
 #include "VideoCommon/AbstractGfx.h"
 #include "VideoCommon/AbstractPipeline.h"
 #include "VideoCommon/AbstractShader.h"
@@ -180,6 +183,23 @@ bool OnScreenUI::RecompileImGuiPipeline()
   {
     PanicAlertFmt("Failed to create imgui pipeline");
     return false;
+  }
+
+  std::unique_ptr<AbstractShader> capture_pixel_shader;
+  if (linear_space_output)
+  {
+    capture_pixel_shader = g_gfx->CreateShaderFromSource(
+        ShaderStage::Pixel, FramebufferShaderGen::GenerateImGuiPixelShader(false), nullptr,
+        "ImGui capture pixel shader");
+  }
+  m_imgui_capture_pipeline.reset();
+  if (!linear_space_output || capture_pixel_shader)
+  {
+    AbstractPipelineConfig capture_config = pconfig;
+    if (capture_pixel_shader)
+      capture_config.pixel_shader = capture_pixel_shader.get();
+    capture_config.framebuffer_state.color_texture_format = AbstractTextureFormat::RGBA8;
+    m_imgui_capture_pipeline = g_gfx->CreatePipeline(capture_config);
   }
 
   return true;
@@ -408,6 +428,83 @@ void OnScreenUI::DrawChallengesAndLeaderboards()
     ImGui::End();
   }
 #endif  // USE_RETRO_ACHIEVEMENTS
+}
+
+void OnScreenUI::DrawHostOverlayPart(AbstractFramebuffer* target,
+                                     const MathUtil::Rectangle<int>& picture)
+{
+  const OSD::HostOverlayPart part = OSD::GetHostOverlayPart();
+  ImDrawData* draw_data = ImGui::GetDrawData();
+  if (!target || !draw_data || !m_imgui_capture_pipeline || !part.list ||
+      part.end_index <= part.first_index || picture.GetWidth() <= 0 || picture.GetHeight() <= 0)
+  {
+    return;
+  }
+  const bool own_list = part.own_scale > 0.0f;
+  const ImDrawList* list = own_list ? static_cast<const ImDrawList*>(part.list) : nullptr;
+  for (int i = 0; !own_list && i < draw_data->CmdListsCount; i++)
+  {
+    if (draw_data->CmdLists[i] == part.list)
+      list = draw_data->CmdLists[i];
+  }
+  if (!list || list->VtxBuffer.empty() || part.end_index > list->IdxBuffer.Size)
+    return;
+
+  const float target_width = static_cast<float>(target->GetWidth());
+  const float target_height = static_cast<float>(target->GetHeight());
+  const float left = own_list ? 0.0f : static_cast<float>(picture.left);
+  const float top = own_list ? 0.0f : static_cast<float>(picture.top);
+  const float drawn_scale = own_list ? part.own_scale : 1.0f;
+  const float scale_x = target_width / static_cast<float>(picture.GetWidth()) / drawn_scale;
+  const float scale_y = target_height / static_cast<float>(picture.GetHeight()) / drawn_scale;
+  std::vector<ImDrawVert> vertices(list->VtxBuffer.Data,
+                                   list->VtxBuffer.Data + list->VtxBuffer.Size);
+  for (ImDrawVert& vertex : vertices)
+  {
+    vertex.pos.x = (vertex.pos.x - left) * scale_x;
+    vertex.pos.y = (vertex.pos.y - top) * scale_y;
+  }
+
+  g_gfx->SetFramebuffer(target);
+  g_gfx->SetViewport(0.0f, 0.0f, target_width, target_height, 0.0f, 1.0f);
+  struct CaptureUbo
+  {
+    float u_rcp_viewport_size_mul2[2];
+    float padding[2];
+  };
+  CaptureUbo ubo = {{1.0f / target_width * 2.0f, 1.0f / target_height * 2.0f}, {0.0f, 0.0f}};
+  g_gfx->SetPipeline(m_imgui_capture_pipeline.get());
+  g_gfx->SetSamplerState(0, RenderState::GetLinearSamplerState());
+  g_vertex_manager->UploadUtilityUniforms(&ubo, sizeof(ubo));
+  u32 base_vertex, base_index;
+  g_vertex_manager->UploadUtilityVertices(vertices.data(), sizeof(ImDrawVert),
+                                          static_cast<u32>(vertices.size()), list->IdxBuffer.Data,
+                                          list->IdxBuffer.Size, &base_vertex, &base_index);
+  const int max_x = static_cast<int>(target->GetWidth());
+  const int max_y = static_cast<int>(target->GetHeight());
+  for (const ImDrawCmd& cmd : list->CmdBuffer)
+  {
+    if (cmd.UserCallback)
+      continue;
+    const int cmd_first = static_cast<int>(cmd.IdxOffset);
+    const int first = std::max(cmd_first, part.first_index);
+    const int end = std::min(cmd_first + static_cast<int>(cmd.ElemCount), part.end_index);
+    if (end <= first)
+      continue;
+    const int clip_left = std::clamp(static_cast<int>((cmd.ClipRect.x - left) * scale_x), 0, max_x);
+    const int clip_top = std::clamp(static_cast<int>((cmd.ClipRect.y - top) * scale_y), 0, max_y);
+    const int clip_right =
+        std::clamp(static_cast<int>((cmd.ClipRect.z - left) * scale_x), 0, max_x);
+    const int clip_bottom =
+        std::clamp(static_cast<int>((cmd.ClipRect.w - top) * scale_y), 0, max_y);
+    if (clip_right <= clip_left || clip_bottom <= clip_top)
+      continue;
+    g_gfx->SetScissorRect(g_gfx->ConvertFramebufferRectangle(
+        MathUtil::Rectangle<int>(clip_left, clip_top, clip_right, clip_bottom), target));
+    g_gfx->SetTexture(0, reinterpret_cast<const AbstractTexture*>(cmd.GetTexID()));
+    g_gfx->DrawIndexed(base_index + static_cast<u32>(first), static_cast<u32>(end - first),
+                       base_vertex + cmd.VtxOffset);
+  }
 }
 
 void OnScreenUI::Finalize()

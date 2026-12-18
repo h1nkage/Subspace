@@ -11,5 +11,6 @@ namespace ReplayLaunch
 void LinkReplayFiles();
 bool IsReplayPath(const std::string& path);
 std::optional<std::string> FindBrawlDisc();
-bool StartEngine(const std::string& replay, const std::string& disc, std::string* error);
+bool StartEngine(const std::string& replay, const std::string& disc, std::string* error,
+                 const std::string& mode = {});
 }

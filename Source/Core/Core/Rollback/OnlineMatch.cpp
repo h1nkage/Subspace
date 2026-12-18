@@ -453,7 +453,7 @@ std::string SilentSentence(const std::vector<std::string>& names)
 constexpr std::chrono::seconds LEAVE_SILENCE_LIMIT{3};
 constexpr int IDLE_GRACE_FRAMES = 12;
 constexpr int MAX_ROLLBACK = 10;
-constexpr int DEFAULT_ROLLBACK_FRAMES = 5;
+constexpr int DEFAULT_ROLLBACK_FRAMES = 7;
 
 int s_rollback_frames = [] {
   if (const char* env = std::getenv("ORCA_ROLLBACK_FRAMES"); env && *env)
@@ -4236,7 +4236,7 @@ void ConfirmResults(Match& match)
                        fmt::format("void ({})", report.why));
     Orca::Online::ReportGame(report);
     if (Orca::Online::InRoom())
-      Orca::UX::ReplayCapture::GameEnded(r.frame);
+      Orca::UX::ReplayCapture::GameEnded(r);
     if (match.replay_out)
       match.replay_out->SendPacked();
   }
@@ -5333,6 +5333,43 @@ Pad SeenLocalPad(const Match& match, const std::function<Pad(int)>& sample, int 
 }
 }
 
+int IdleDepth()
+{
+  Match& match = TheMatch();
+  if (!match.session || !match.port || match.replaying || match.port->Resimulating() ||
+      match.port->CatchingUp())
+  {
+    return 0;
+  }
+  return match.session->IdleDepth(match.running);
+}
+
+static std::optional<int> IdleRollback(Core::System& system, Match& match,
+                                       const FrameHook& on_frame)
+{
+  if (!match.session || !match.port)
+    return std::nullopt;
+  const int running_before = match.running;
+  const std::optional<Orca::Net::Step> step = match.session->IdleCheck(running_before);
+  if (!step || step->kind != Orca::Net::StepKind::Rollback)
+    return std::nullopt;
+  Orca::Perf::NoteRollback(running_before - step->frame + 1);
+  match.stats_rbmax = std::max(match.stats_rbmax, running_before - step->frame + 1);
+  auto* record = Orca::Net::ReplayRecordingScope::Frame(step->frame);
+  auto ports = PortsAt(match, step->frame);
+  auto canonical = Orca::Net::SyncedPorts(ports);
+  if (record)
+  {
+    record->ports =
+        std::make_shared<const std::vector<Orca::Events::PortInfo>>(std::move(canonical));
+  }
+  Orca::Net::ReplayScope replay_scope(record, true);
+  ReplayFrameHook(system, match, step->frame, true, ports, false, on_frame, true);
+  match.running = step->frame;
+  PublishStats(match);
+  return step->frame;
+}
+
 bool EarlyReadWanted()
 {
   const Match& match = TheMatch();
@@ -5377,6 +5414,12 @@ std::optional<int> OnBoundary(Core::System& system,
                               const std::function<void(int local_seat)>& local_pad_waiting)
 {
   s_solo_idle = false;
+  if (Rollback::TakeIdleStep())
+  {
+    if (const std::optional<int> idle_frame = IdleRollback(system, TheMatch(), on_frame))
+      return idle_frame;
+    Rollback::FinishIdleWait();
+  }
   UpdateJoinCard(TheMatch(), false);
   PerfBoundary(TheMatch());
   const bool was_replaying = TheMatch().replaying != nullptr;

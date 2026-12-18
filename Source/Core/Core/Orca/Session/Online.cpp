@@ -29,6 +29,7 @@
 #include "Core/ConfigLoaders/GameConfigLoader.h"
 #include "Core/ConfigManager.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Config/NetplaySettings.h"
 #include "Core/Core.h"
 #include "Core/Config/SessionSettings.h"
 #include "Core/Orca/BootAudit.h"
@@ -526,7 +527,7 @@ std::optional<int> s_volume_request;
 std::optional<int> s_rollback_request;
 bool s_rollback_request_chosen = false;
 std::optional<AutoDelayRequest> s_auto_delay_request;
-std::atomic<bool> s_show_ping{false};
+std::atomic<int> s_ping_display{0};
 std::atomic<int> s_hud_names{-1};
 std::atomic<bool> s_corner_sprite{true};
 std::atomic<bool> s_corner_fps{true};
@@ -534,6 +535,13 @@ std::atomic<bool> s_corner_ping{true};
 std::atomic<bool> s_stall_raise{true};
 std::atomic<int> s_start_ping{-1};
 std::atomic<bool> s_frame_ms{false};
+std::atomic<int> s_show_hitboxes{-1};
+std::atomic<int> s_show_hurtboxes{-1};
+std::atomic<int> s_show_ecb{-1};
+std::atomic<int> s_show_hitbox_angles{-1};
+std::atomic<int> s_hitbox_opacity{-1};
+std::atomic<int> s_hurtbox_opacity{-1};
+std::atomic<int> s_ecb_opacity{-1};
 
 void TakeLobbyLine(const std::string& line)
 {
@@ -542,8 +550,8 @@ void TakeLobbyLine(const std::string& line)
   if (in >> cmd && cmd == "ping")
   {
     int on = -1;
-    if (in >> on && (on == 0 || on == 1))
-      s_show_ping.store(on == 1, std::memory_order_relaxed);
+    if (in >> on && on >= 0 && on <= 2)
+      s_ping_display.store(on, std::memory_order_relaxed);
     return;
   }
   if (cmd == "cornersprite" || cmd == "cornerfps" || cmd == "framems" || cmd == "cornerping" ||
@@ -557,6 +565,27 @@ void TakeLobbyLine(const std::string& line)
     int on = -1;
     if (in >> on && (on == 0 || on == 1))
       flag.store(on == 1, std::memory_order_relaxed);
+    return;
+  }
+  if (cmd == "hitboxes" || cmd == "hurtboxes" || cmd == "ecb" || cmd == "angles")
+  {
+    std::atomic<int>& flag = cmd == "hitboxes"  ? s_show_hitboxes :
+                             cmd == "hurtboxes" ? s_show_hurtboxes :
+                             cmd == "angles"    ? s_show_hitbox_angles :
+                                                  s_show_ecb;
+    int on = -1;
+    if (in >> on && (on == 0 || on == 1) && flag.exchange(on, std::memory_order_relaxed) != on)
+      NOTICE_LOG_FMT(NETPLAY, "Training: the launcher set {} to {}", cmd, on);
+    return;
+  }
+  if (cmd == "hitboxopacity" || cmd == "hurtboxopacity" || cmd == "ecbopacity")
+  {
+    std::atomic<int>& level = cmd == "hitboxopacity"  ? s_hitbox_opacity :
+                              cmd == "hurtboxopacity" ? s_hurtbox_opacity :
+                                                        s_ecb_opacity;
+    int percent = -1;
+    if (in >> percent && percent >= 0 && percent <= 100)
+      level.store(percent, std::memory_order_relaxed);
     return;
   }
   if (cmd == "startping")
@@ -715,6 +744,16 @@ int TournamentBestOf()
   return best_of;
 }
 
+bool Watching()
+{
+  static const bool watching = [] {
+    const char* env = std::getenv("ORCA_REPLAY_SOURCE");
+    const std::string value = env ? env : "";
+    return value.starts_with("ws://") || value.starts_with("wss://");
+  }();
+  return watching;
+}
+
 std::optional<int> TakeRollbackRequest()
 {
   EnsureLobbyReader();
@@ -738,7 +777,13 @@ std::optional<int> TakeVolumeRequest()
 bool ShowPing()
 {
   EnsureLobbyReader();
-  return s_show_ping.load(std::memory_order_relaxed);
+  return s_ping_display.load(std::memory_order_relaxed) == 1;
+}
+
+bool HidePing()
+{
+  EnsureLobbyReader();
+  return s_ping_display.load(std::memory_order_relaxed) == 2;
 }
 
 bool ShowCornerSprite()
@@ -761,14 +806,138 @@ bool ShowCornerPing()
 
 bool StallRaise()
 {
-  EnsureLobbyReader();
-  return s_stall_raise.load(std::memory_order_relaxed);
+  return false;
 }
 
 bool ShowFrameMs()
 {
   EnsureLobbyReader();
   return s_frame_ms.load(std::memory_order_relaxed);
+}
+
+namespace
+{
+constexpr int DEFAULT_SHAPE_OPACITY = 40;
+
+int LaunchPercent(const char* name)
+{
+  const std::string value = Orca::GetEnv(name);
+  const int percent = value.empty() ? -1 : std::atoi(value.c_str());
+  return percent >= 0 && percent <= 100 ? percent : DEFAULT_SHAPE_OPACITY;
+}
+
+bool TrainingFlag(const std::atomic<int>& lobby, bool launch, const Config::Info<bool>& setting)
+{
+  if (!SessionActive())
+    return Config::Get(setting);
+  EnsureLobbyReader();
+  const int on = lobby.load(std::memory_order_relaxed);
+  return on >= 0 ? on == 1 : launch;
+}
+
+int TrainingPercent(const std::atomic<int>& lobby, int launch, const Config::Info<int>& setting)
+{
+  if (!SessionActive())
+    return std::clamp(Config::Get(setting), 0, 100);
+  EnsureLobbyReader();
+  const int percent = lobby.load(std::memory_order_relaxed);
+  return percent >= 0 ? percent : launch;
+}
+}
+
+bool ShowHitboxes()
+{
+  static const bool s_launch = Orca::GetEnv("ORCA_SUBSPACE_HITBOXES") == "1";
+  return TrainingFlag(s_show_hitboxes, s_launch, Config::NETPLAY_SUBSPACE_SHOW_HITBOXES);
+}
+
+bool ShowHurtboxes()
+{
+  static const bool s_launch = Orca::GetEnv("ORCA_SUBSPACE_HURTBOXES") == "1";
+  return TrainingFlag(s_show_hurtboxes, s_launch, Config::NETPLAY_SUBSPACE_SHOW_HURTBOXES);
+}
+
+bool ShowEcb()
+{
+  static const bool s_launch = Orca::GetEnv("ORCA_SUBSPACE_ECB") == "1";
+  return TrainingFlag(s_show_ecb, s_launch, Config::NETPLAY_SUBSPACE_SHOW_ECB);
+}
+
+bool ShowHitboxAngles()
+{
+  static const bool s_launch = Orca::GetEnv("ORCA_SUBSPACE_HITBOX_ANGLES") == "1";
+  return TrainingFlag(s_show_hitbox_angles, s_launch,
+                      Config::NETPLAY_SUBSPACE_SHOW_HITBOX_ANGLES);
+}
+
+std::optional<bool> ToggleTrainingShape(std::string_view name)
+{
+  std::atomic<int>* const flag = name == "hitboxes"  ? &s_show_hitboxes :
+                                 name == "hurtboxes" ? &s_show_hurtboxes :
+                                 name == "ecb"       ? &s_show_ecb :
+                                 name == "angles"    ? &s_show_hitbox_angles :
+                                                       nullptr;
+  if (!flag)
+    return std::nullopt;
+  const bool was = name == "hitboxes"  ? ShowHitboxes() :
+                   name == "hurtboxes" ? ShowHurtboxes() :
+                   name == "angles"    ? ShowHitboxAngles() :
+                                         ShowEcb();
+  flag->store(was ? 0 : 1, std::memory_order_relaxed);
+  return !was;
+}
+
+void SetTrainingShape(std::string_view name, bool on)
+{
+  std::atomic<int>* const flag = name == "hitboxes"  ? &s_show_hitboxes :
+                                 name == "hurtboxes" ? &s_show_hurtboxes :
+                                 name == "ecb"       ? &s_show_ecb :
+                                 name == "angles"    ? &s_show_hitbox_angles :
+                                                       nullptr;
+  if (flag)
+    flag->store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool SaveTrainingLine(std::string_view line)
+{
+  constexpr std::string_view PREFIX = "orca training ";
+  if (!line.starts_with(PREFIX))
+    return false;
+  line.remove_prefix(PREFIX.size());
+  const size_t space = line.find(' ');
+  if (space == std::string_view::npos)
+    return true;
+  const std::string_view name = line.substr(0, space);
+  const std::string_view value = line.substr(space + 1);
+  if (value != "0" && value != "1")
+    return true;
+  const Config::Info<bool>* const setting =
+      name == "hitboxes"  ? &Config::NETPLAY_SUBSPACE_SHOW_HITBOXES :
+      name == "hurtboxes" ? &Config::NETPLAY_SUBSPACE_SHOW_HURTBOXES :
+      name == "ecb"       ? &Config::NETPLAY_SUBSPACE_SHOW_ECB :
+      name == "angles"    ? &Config::NETPLAY_SUBSPACE_SHOW_HITBOX_ANGLES :
+                            nullptr;
+  if (setting)
+    Config::SetBaseOrCurrent(*setting, value == "1");
+  return true;
+}
+
+int HitboxOpacity()
+{
+  static const int s_launch = LaunchPercent("ORCA_SUBSPACE_HITBOX_OPACITY");
+  return TrainingPercent(s_hitbox_opacity, s_launch, Config::NETPLAY_SUBSPACE_HITBOX_OPACITY);
+}
+
+int HurtboxOpacity()
+{
+  static const int s_launch = LaunchPercent("ORCA_SUBSPACE_HURTBOX_OPACITY");
+  return TrainingPercent(s_hurtbox_opacity, s_launch, Config::NETPLAY_SUBSPACE_HURTBOX_OPACITY);
+}
+
+int EcbOpacity()
+{
+  static const int s_launch = LaunchPercent("ORCA_SUBSPACE_ECB_OPACITY");
+  return TrainingPercent(s_ecb_opacity, s_launch, Config::NETPLAY_SUBSPACE_ECB_OPACITY);
 }
 
 int HudNames()
@@ -778,6 +947,29 @@ int HudNames()
     return mode;
   const std::string launch = Orca::GetEnv("ORCA_SUBSPACE_HUD_NAMES");
   return launch == "0" ? 0 : launch == "1" ? 1 : launch == "2" ? 2 : launch == "4" ? 4 : 3;
+}
+
+bool ToggleHudNames()
+{
+  constexpr int HIDDEN = 4;
+  constexpr int USUAL = 3;
+  static std::atomic<int> s_shown_mode{USUAL};
+  const int now = HudNames();
+  if (now != HIDDEN)
+  {
+    s_shown_mode.store(now, std::memory_order_relaxed);
+    s_hud_names.store(HIDDEN, std::memory_order_relaxed);
+    return false;
+  }
+  s_hud_names.store(s_shown_mode.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  return true;
+}
+
+void SetHudNamesShown(bool shown)
+{
+  constexpr int HIDDEN = 4;
+  if ((HudNames() != HIDDEN) != shown)
+    ToggleHudNames();
 }
 
 std::optional<bool> Joining()

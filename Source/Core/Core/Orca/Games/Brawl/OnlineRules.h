@@ -77,6 +77,7 @@ struct CssHand
 };
 constexpr u32 CSS_HAND_STATE_KEYPAD = 8;
 u32 ReadCssArea(const GuestMemory& memory, int port);
+bool CssRulesOpen(const GuestMemory& memory);
 CssHand ReadCssHand(const GuestMemory& memory, int port);
 bool CssHandMayPressA(const CssHand& hand, float bottom = CSS_A_BOTTOM);
 

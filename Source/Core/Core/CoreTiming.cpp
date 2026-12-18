@@ -24,8 +24,10 @@
 #include "Core/HW/CPU.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Orca/Perf.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/Interpreter/Interpreter.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
@@ -467,6 +469,13 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
   if (Core::IsCPUThread())
   {
     const TimePoint time = Clock::now();
+    const Rollback::Diag::CrumbScope crumb("sleeping in the speed limiter",
+                                           "running the game (after a speed limiter sleep)");
+    if (Rollback::Diag::CrumbsOn() && time_point - time > std::chrono::seconds(2))
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Speed limiter: asked to sleep {:.1f} s",
+                     std::chrono::duration<double>(time_point - time).count());
+    }
 
     if (use_precision_timer)
       m_precision_cpu_timer.SleepUntil(time_point);
@@ -499,8 +508,12 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
   // Make sure we don't get too far ahead of proper timing though,
   //  otherwise the emulator unreasonably speeds through loading screens that don't have XFB copies,
   //  making audio sound terrible.
-  const bool skip_throttle = already_throttled && m_config_rush_frame_presentation &&
-                             ((GetTargetHostTime(target_cycle) - time) < m_max_throttle_skip_time);
+  const bool boundary_pacing = !m_in_boundary_throttle && BoundaryPacing(time);
+  const bool skip_throttle =
+      (boundary_pacing || (already_throttled && m_config_rush_frame_presentation)) &&
+      ((GetTargetHostTime(target_cycle) - time) < m_max_throttle_skip_time);
+  if (boundary_pacing)
+    ++(skip_throttle ? m_inner_waits_skipped : m_inner_waits_kept);
   if (skip_throttle)
     return;
 
@@ -552,10 +565,47 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
       std::chrono::duration<double, std::milli>(Clock::now() - time).count();
 }
 
+bool CoreTimingManager::BoundaryPacing(TimePoint now) const
+{
+  constexpr s64 BOUNDARY_PACING_GAP_NS = 100'000'000;
+  static const bool wanted = Orca::GetEnv("ORCA_TEST_ONE_WAIT") == "1";
+  if (!wanted || m_last_boundary_throttle_ns == 0)
+    return false;
+  const s64 now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+  return now_ns - m_last_boundary_throttle_ns < BOUNDARY_PACING_GAP_NS;
+}
+
 void CoreTimingManager::ThrottleForBoundary(const s64 target_cycle)
 {
+  static bool s_logged = false;
+  if (!s_logged && Orca::GetEnv("ORCA_TEST_ONE_WAIT") == "1")
+  {
+    s_logged = true;
+    NOTICE_LOG_FMT(ROLLBACK, "Pacing: one wait per frame, at the boundary (test switch)");
+  }
+  m_last_boundary_throttle_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    Clock::now().time_since_epoch())
+                                    .count();
   m_throttled_after_presentation.store(false, std::memory_order_relaxed);
+  m_in_boundary_throttle = true;
+  const double slept_before = m_throttle_slept_ms;
   Throttle(target_cycle);
+  m_in_boundary_throttle = false;
+  m_boundary_slept_ms += m_throttle_slept_ms - slept_before;
+  constexpr u64 PACING_LOG_EVERY = 600;
+  if (++m_boundary_throttles % PACING_LOG_EVERY != 0 || !s_logged)
+    return;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Pacing: last {} frames: boundary wait {:.2f} ms avg, {} waits inside frames "
+                 "skipped, {} kept (the game was over {} ms ahead)",
+                 PACING_LOG_EVERY, m_boundary_slept_ms / PACING_LOG_EVERY, m_inner_waits_skipped,
+                 m_inner_waits_kept,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(m_max_throttle_skip_time)
+                     .count());
+  m_boundary_slept_ms = 0;
+  m_inner_waits_skipped = 0;
+  m_inner_waits_kept = 0;
 }
 
 void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)

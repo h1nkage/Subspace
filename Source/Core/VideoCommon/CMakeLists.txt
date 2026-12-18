@@ -277,7 +277,7 @@ else()
   )
 endif()
 
-if(FFmpeg_FOUND)
+if(FFmpeg_FOUND AND ENCODE_FRAMEDUMPS)
   target_sources(videocommon PRIVATE
     FrameDumpFFMpeg.cpp
   )

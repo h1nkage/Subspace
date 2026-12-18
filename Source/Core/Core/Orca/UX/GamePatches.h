@@ -79,4 +79,5 @@ PatchPlan PlanGamePatches(std::span<const GamePatch> patches, const GuestMemory&
 
 void ApplyGamePatches(const Core::CPUThreadGuard& guard);
 void ApplyToggledGamePatches(const Core::CPUThreadGuard& guard);
+void ApplyOfflinePatches(const Core::CPUThreadGuard& guard);
 }

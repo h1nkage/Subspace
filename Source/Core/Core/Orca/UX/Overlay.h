@@ -94,6 +94,7 @@ public:
     std::array<int, 4> port_lamps{};
     std::array<std::string, 4> port_names;
     bool show_ping = false;
+    bool hide_ping = false;
     int hud_names = 0;
     std::array<int, 4> port_ms{-1, -1, -1, -1};
     std::string waiting;
@@ -107,6 +108,8 @@ public:
     bool corner_fps = true;
     bool frame_ms = false;
     bool corner_ping = true;
+    std::string corner_set;
+    std::string corner_best_of;
     Signal perf_level = Signal::Good;
     std::vector<float> graph;
   };
@@ -153,11 +156,13 @@ private:
 };
 
 void InitOverlay();
+void InitHitboxOverlay();
 void ShutdownOverlay();
 void RepresentDuringStall(int stalled_ms);
 void SetJoinCard(std::string title, std::string note, bool cover);
 void ClearJoinCard();
 void RepresentForJoin();
+void RepresentForReplay();
 void SetHostVisible(bool visible);
 bool HostVisible();
 void SetDim(int percent);

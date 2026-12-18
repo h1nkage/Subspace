@@ -25,6 +25,7 @@ void SetOn(bool on);
 void NoteScene(std::string_view scene);
 bool WaitingForMenuSong();
 void NoteMenuSong(bool playing);
+void SetMenuSongHold(bool hold);
 
 constexpr bool IsMusicVoice(u16 is_stream)
 {

@@ -40,6 +40,18 @@ template <bool is_preprocess>
 class RunCallback final : public Callback
 {
 public:
+  RunCallback()
+      : m_fifo(Core::System::GetInstance().GetFifo()), m_det(m_fifo.UseDeterministicGPUThread())
+  {
+  }
+
+  OPCODE_CALLBACK(bool ShouldAbort() const)
+  {
+    if constexpr (is_preprocess)
+      return false;
+    else
+      return !m_in_display_list && m_det && m_fifo.AbortForRollback();
+  }
   OPCODE_CALLBACK(void OnXF(u16 address, u8 count, const u8* data))
   {
     m_cycles += 18 + 6 * count;
@@ -147,7 +159,10 @@ public:
 
     ASSERT(bytes == size);
     if constexpr (!is_preprocess)
+    {
+      VideoCommon_NotePostTokenDraw(num_vertices);
       VideoCommon_OnGuestDraw();
+    }
 
     // 4 GPU ticks per vertex, 3 CPU ticks per GPU tick
     m_cycles += num_vertices * 4 * 3 + 6;
@@ -189,6 +204,7 @@ public:
         if (fifo.UseDeterministicGPUThread())
         {
           start_address = static_cast<u8*>(fifo.PopFifoAuxBuffer(size));
+          fifo.NoteGpuActivity(Fifo::GpuActivity::DisplayList);
         }
         else
         {
@@ -208,6 +224,8 @@ public:
           // un-swap
           g_stats.SwapDL();
         }
+        if (fifo.UseDeterministicGPUThread())
+          fifo.NoteGpuActivity(Fifo::GpuActivity::Commands);
       }
 
       m_in_display_list = false;
@@ -277,6 +295,8 @@ public:
     return loader->m_vertex_size;
   }
 
+  Fifo::FifoManager& m_fifo;
+  bool m_det = false;
   u32 m_cycles = 0;
   bool m_in_display_list = false;
 };

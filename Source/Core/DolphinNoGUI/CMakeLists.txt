@@ -27,6 +27,18 @@ if(WIN32)
   target_sources(dolphin-nogui PRIVATE PlatformWin32.cpp)
 endif()
 
+if(SUBSPACE_CLIPS)
+  target_sources(dolphin-nogui PRIVATE ClipWriter.cpp ClipWriter.h)
+  target_compile_definitions(dolphin-nogui PRIVATE SUBSPACE_CLIPS)
+  target_link_libraries(dolphin-nogui PRIVATE
+    FFmpeg::avformat
+    FFmpeg::avcodec
+    FFmpeg::swscale
+    FFmpeg::swresample
+    FFmpeg::avutil
+  )
+endif()
+
 if(APPLE)
   target_sources(dolphin-nogui PRIVATE PlatformMacos.mm)
   target_compile_options(dolphin-nogui PRIVATE -fobjc-arc)

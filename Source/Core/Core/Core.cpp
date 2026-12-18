@@ -69,6 +69,7 @@
 #include "Core/Orca/BootMemory.h"
 #include "Core/Orca/BootPhase.h"
 #include "Core/Orca/Branding.h"
+#include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PatchEngine.h"
 #include "Core/PowerPC/GDBStub.h"
@@ -76,6 +77,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
 #include "Core/Rollback/Cow.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
@@ -269,6 +271,12 @@ static void ResetRumble()
 }
 
 // Called from GUI thread
+static void StopTrace(std::string_view step)
+{
+  if (Rollback::Diag::CrumbsOn())
+    NOTICE_LOG_FMT(ROLLBACK, "Stop trace: {}", step);
+}
+
 void Stop(Core::System& system)  // - Hammertime!
 {
   {
@@ -283,20 +291,28 @@ void Stop(Core::System& system)  // - Hammertime!
 
   // Release any CPU-side online start before Stop asks the CPU thread to finish.
   Orca::BootAudit::CancelSession();
+  StopTrace("stop asked");
+  Rollback::Diag::WatchStop();
+  Orca::UX::ReplayPlayback::PrepareStop();
+  StopTrace("replay drawing is back on");
   NotifyStateChanged(State::Stopping);
+  StopTrace("listeners told");
 
   AchievementManager::GetInstance().CloseGame();
 
   // Dump left over jobs
   HostDispatchJobs(system);
+  StopTrace("left-over jobs run");
 
   system.GetFifo().EmulatorState(false);
+  StopTrace("video loop told to pause");
 
   INFO_LOG_FMT(CONSOLE, "Stop [Main Thread]\t\t---- Shutting down ----");
 
   // Stop the CPU
   INFO_LOG_FMT(CONSOLE, "{}", StopMessage(true, "Stop CPU"));
   system.GetCPU().Stop();
+  StopTrace("CPU stopped");
 }
 
 void DeclareAsCPUThread()
@@ -396,6 +412,8 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
   // Enter CPU run loop. When we leave it - we are done.
   Orca::BootPhase::Mark(Orca::BootPhase::Phase::Launcher);
   system.GetCPU().Run();
+  Rollback::Diag::Crumb("left the CPU loop");
+  StopTrace("CPU thread left its loop");
 
 #ifdef USE_MEMORYWATCHER
   s_memory_watcher.reset();
@@ -494,6 +512,7 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
 
       system.GetFifo().RunGpuLoop();
       INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "Video Loop Ended"));
+      StopTrace("video loop ended");
 
       deinit_video();
     }};
@@ -503,9 +522,11 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
       // Return a scope guard that signals the GPU thread to stop then joins it.
       return std::make_unique<GuardType>([&, gpu_thread = std::move(gpu_thread)]() mutable {
         INFO_LOG_FMT(CONSOLE, "{}", StopMessage(true, "Wait for Video Loop to exit ..."));
+        StopTrace("waiting for the video loop");
         system.GetFifo().ExitGpuLoop();
         gpu_thread.join();
         INFO_LOG_FMT(CONSOLE, "{}", StopMessage(true, "GPU thread stopped."));
+        StopTrace("video thread stopped");
       });
     }
 
@@ -590,8 +611,10 @@ static void EmuThreadBoot(Core::System& system, std::unique_ptr<BootParameters> 
 
   Common::ScopeGuard hw_guard{[&system] {
     INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "Shutting down HW"));
+    StopTrace("shutting down hardware");
     HW::Shutdown(system);
     INFO_LOG_FMT(CONSOLE, "{}", StopMessage(false, "HW shutdown"));
+    StopTrace("hardware shut down");
 
     // The config must be restored only after the whole HW has shut down,
     // not when it is still running.

@@ -11,5 +11,7 @@ namespace OrcaEngine
 {
 QString Find();
 QString PrepareUserFolder(const std::string& game_id, QString* error);
-QString NextLogPath();
+inline const QString GAME_LOG = QStringLiteral("orca-engine");
+inline const QString PLAYBACK_LOG = QStringLiteral("playback");
+QString NextLogPath(const QString& name = GAME_LOG);
 }

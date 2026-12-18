@@ -20,6 +20,7 @@ private:
 
   ConfigRadioInt* m_ping_sprite;
   ConfigRadioInt* m_ping_number;
+  ConfigRadioInt* m_ping_hidden;
   QLabel* m_ping_image;
   QLabel* m_ping_text;
   ConfigChoiceMap<int>* m_hud_names;

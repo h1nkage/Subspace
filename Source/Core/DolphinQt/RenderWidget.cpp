@@ -17,7 +17,9 @@
 #include <QTimer>
 #include <QWindow>
 
+#include "Common/Config/Config.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Config/NetplaySettings.h"
 #include "Core/Core.h"
 #include "Core/State.h"
 #include "Core/System.h"
@@ -367,6 +369,26 @@ bool RenderWidget::event(QEvent* event)
     QKeyEvent* ke = static_cast<QKeyEvent*>(event);
     if (ke->key() == Qt::Key_Escape)
       emit EscapePressed();
+
+    if (!ke->isAutoRepeat() && ke->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier) &&
+        ke->key() == Qt::Key_H)
+    {
+      Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_SHOW_HITBOX_ANGLES,
+                               !Config::Get(Config::NETPLAY_SUBSPACE_SHOW_HITBOX_ANGLES));
+      return true;
+    }
+
+    if (!ke->isAutoRepeat() && ke->modifiers() == Qt::ControlModifier &&
+        (ke->key() == Qt::Key_H || ke->key() == Qt::Key_J || ke->key() == Qt::Key_K))
+    {
+      const Config::Info<bool>& setting = ke->key() == Qt::Key_H ?
+                                              Config::NETPLAY_SUBSPACE_SHOW_HITBOXES :
+                                          ke->key() == Qt::Key_J ?
+                                              Config::NETPLAY_SUBSPACE_SHOW_HURTBOXES :
+                                              Config::NETPLAY_SUBSPACE_SHOW_ECB;
+      Config::SetBaseOrCurrent(setting, !Config::Get(setting));
+      return true;
+    }
 
     // The render window might flicker on some platforms because Qt tries to change focus to a new
     // element when there is none (?) Handling this event before it reaches QWidget fixes the issue.

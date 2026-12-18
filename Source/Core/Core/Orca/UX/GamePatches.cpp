@@ -401,9 +401,54 @@ const std::vector<GamePatch>& ActivePatches()
   return s_patches;
 }
 
-void Apply(const Core::CPUThreadGuard& guard, bool toggled)
+constexpr std::string_view CSS_CONTROLS_SECTION =
+    "# --- Character select: change controls from the name list";
+constexpr std::string_view TRAINING_SECTION = "# --- Training: 1 Frame speed and the D-pad";
+
+std::vector<GamePatch> SectionPatches(std::string_view header)
 {
-  const std::vector<GamePatch>& patches = ActivePatches();
+  const std::string path = File::GetSysDirectory() + "Subspace/RSBE01.patches";
+  std::string text;
+  if (!File::ReadFileToString(path, text))
+  {
+    ERROR_LOG_FMT(ROLLBACK, "Orca: {} can't be read: no \"{}\" patches", path, header);
+    return {};
+  }
+  const size_t start = text.find(header);
+  if (start == std::string::npos)
+  {
+    ERROR_LOG_FMT(ROLLBACK, "Orca: {} has no \"{}\" section", path, header);
+    return {};
+  }
+  const size_t next = text.find("\n# --- ", start + header.size());
+  const std::string_view section =
+      std::string_view(text).substr(start, next == std::string::npos ? std::string::npos :
+                                                                       next + 1 - start);
+  std::string error;
+  std::optional<std::vector<GamePatch>> parsed = ParseGamePatches(section, &error);
+  if (!parsed)
+  {
+    ERROR_LOG_FMT(ROLLBACK, "Orca: {} \"{}\" refused, {}", path, header, error);
+    return {};
+  }
+  NOTICE_LOG_FMT(ROLLBACK, "Orca: {} \"{}\" patches from {}", parsed->size(), header, path);
+  return std::move(*parsed);
+}
+
+const std::vector<GamePatch>& OfflinePatches()
+{
+  static const std::vector<GamePatch> s_patches = [] {
+    std::vector<GamePatch> all = SectionPatches(CSS_CONTROLS_SECTION);
+    std::vector<GamePatch> training = SectionPatches(TRAINING_SECTION);
+    all.insert(all.end(), training.begin(), training.end());
+    return all;
+  }();
+  return s_patches;
+}
+
+void Apply(const Core::CPUThreadGuard& guard, bool toggled,
+           const std::vector<GamePatch>& patches)
+{
   if (patches.empty())
     return;
   GuardMemory memory(guard);
@@ -426,11 +471,18 @@ void Apply(const Core::CPUThreadGuard& guard, bool toggled)
 
 void ApplyGamePatches(const Core::CPUThreadGuard& guard)
 {
-  Apply(guard, false);
+  Apply(guard, false, ActivePatches());
 }
 
 void ApplyToggledGamePatches(const Core::CPUThreadGuard& guard)
 {
-  Apply(guard, true);
+  Apply(guard, true, ActivePatches());
+}
+
+void ApplyOfflinePatches(const Core::CPUThreadGuard& guard)
+{
+  const std::vector<GamePatch>& patches = OfflinePatches();
+  Apply(guard, false, patches);
+  Apply(guard, true, patches);
 }
 }

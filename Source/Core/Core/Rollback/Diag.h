@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -70,6 +72,9 @@ constexpr u32 HIDE_SHADOW_BIT = 0x40;
 constexpr u32 HIDE_LAYER_BIT = 0x80;
 constexpr u32 HIDE_SLOT_SIGN_BIT = 0x80;
 constexpr u32 HIDE_NO_COPY_SLOT = 0xFF;
+constexpr std::array<u32, 2> GAME_DRAW_CALLS{0x8002E79C, 0x8002E844};
+constexpr u32 GAME_DRAW_FIRST_WORD = 0x9421FFE0;
+constexpr u32 GAME_DRAW_STACK_BYTES = 0x20;
 enum class HiddenDraw
 {
   Layer,
@@ -108,4 +113,58 @@ void JitCodeInvalidated(u32 address, u32 length, bool forced);
 void JitCodeCleared(const char* why);
 void JitCodeNote(const std::string& line);
 void JitCodeCensus(const Core::CPUThreadGuard& guard, const char* why);
+
+enum class CatchUpPart
+{
+  Gpu,
+  GpuWait,
+  Sound,
+  Jit,
+  Count,
+};
+bool CatchUpProfile();
+void CatchUpAdd(CatchUpPart part, u64 nanoseconds);
+void CatchUpBoundary(Core::System& system, bool catching, bool fight, double boundary_ms);
+void CatchUpFinish();
+
+class CatchUpTimer
+{
+public:
+  explicit CatchUpTimer(CatchUpPart part)
+      : m_part(part), m_on(CatchUpProfile()),
+        m_start(m_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{})
+  {
+  }
+  ~CatchUpTimer()
+  {
+    if (!m_on)
+      return;
+    const auto elapsed = std::chrono::steady_clock::now() - m_start;
+    CatchUpAdd(m_part, static_cast<u64>(
+                           std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+  }
+  CatchUpTimer(const CatchUpTimer&) = delete;
+  CatchUpTimer& operator=(const CatchUpTimer&) = delete;
+
+private:
+  CatchUpPart m_part;
+  bool m_on;
+  std::chrono::steady_clock::time_point m_start;
+};
+
+bool CrumbsOn();
+void Crumb(const char* where);
+void WatchStop();
+
+class CrumbScope
+{
+public:
+  CrumbScope(const char* inside, const char* after) : m_after(after) { Crumb(inside); }
+  ~CrumbScope() { Crumb(m_after); }
+  CrumbScope(const CrumbScope&) = delete;
+  CrumbScope& operator=(const CrumbScope&) = delete;
+
+private:
+  const char* m_after;
+};
 }

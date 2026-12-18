@@ -36,6 +36,8 @@
 #include "Core/HW/Memmap.h"
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
+#include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/HitboxLog.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/Events.h"
 #include "Core/Orca/Session/Keyframe.h"
@@ -1356,6 +1358,19 @@ int ShownFrame()
   return s_shown_frame.load(std::memory_order_relaxed);
 }
 
+std::string GameplayLine(Core::System& system)
+{
+  const GuestView view = ViewOf(system);
+  return fmt::format("rng={:08x}{}", GuestWord(view, GAME_RANDOM_STATE).value_or(0),
+                     GameplayFields(view));
+}
+
+u64 GameplaySum(Core::System& system)
+{
+  const std::string line = GameplayLine(system);
+  return XXH3_64bits(line.data(), line.size());
+}
+
 namespace
 {
 struct ComboFrame
@@ -1760,6 +1775,8 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
     LogHeapHashes(system, frame_here);
   if (first_pass_here)
     LogMatchFighters(guard, frame_here);
+  if (first_pass_here && Orca::Brawl::HitboxLog::Enabled())
+    Orca::Brawl::HitboxLog::Frame(Orca::UX::GuardMemory(guard), frame_here);
   if (s_hashlog && first_pass_here && s_synctest_k <= 0)
   {
     const auto regions = HashRegions(system);

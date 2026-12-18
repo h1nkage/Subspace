@@ -40,6 +40,8 @@
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
 #include "Core/Orca/Activity.h"
+#include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/HitboxView.h"
 #include "Core/Orca/Games/Brawl/RankedSet.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/JitWarm.h"
@@ -472,8 +474,65 @@ struct LoadDrainStats
   u64 loads = 0;
   double total_ms = 0.0;
   double max_ms = 0.0;
+  u64 aborted = 0;
+  double memory_ms = 0.0;
+  double code_ms = 0.0;
+  double state_ms = 0.0;
+  double graphics_ms = 0.0;
+  double rest_ms = 0.0;
 };
 LoadDrainStats s_load_drain;
+
+struct KeptRange
+{
+  u32 address;
+  u32 size;
+};
+
+const std::vector<KeptRange>& KeptRanges()
+{
+  static const std::vector<KeptRange> ranges = [] {
+    std::vector<KeptRange> out;
+    const std::string text = Orca::GetEnv("ORCA_TEST_KEEP_RANGES");
+    std::size_t at = 0;
+    while (at < text.size())
+    {
+      std::size_t comma = text.find(',', at);
+      if (comma == std::string::npos)
+        comma = text.size();
+      const std::string part = text.substr(at, comma - at);
+      at = comma + 1;
+      const std::size_t dash = part.find('-');
+      if (dash == std::string::npos)
+        continue;
+      const u32 start = static_cast<u32>(std::strtoul(part.substr(0, dash).c_str(), nullptr, 16));
+      const u32 end = static_cast<u32>(std::strtoul(part.substr(dash + 1).c_str(), nullptr, 16));
+      if (end > start)
+        out.push_back(KeptRange{start, end - start});
+    }
+    for (const KeptRange& range : out)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Test: snapshot loads keep {:08x}-{:08x} as it is",
+                     range.address, range.address + range.size);
+    }
+    return out;
+  }();
+  return ranges;
+}
+
+u8* KeptHost(Memory::MemoryManager& memory, const KeptRange& range)
+{
+  const u32 physical = range.address & 0x1FFFFFFF;
+  if (physical + u64{range.size} <= memory.GetRamSize())
+    return memory.GetRAM() + physical;
+  constexpr u32 EXRAM_PHYSICAL = 0x10000000;
+  if (memory.GetEXRAM() && physical >= EXRAM_PHYSICAL &&
+      physical - EXRAM_PHYSICAL + u64{range.size} <= memory.GetExRamSize())
+  {
+    return memory.GetEXRAM() + (physical - EXRAM_PHYSICAL);
+  }
+  return nullptr;
+}
 }  // namespace
 
 bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
@@ -485,17 +544,28 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
     return false;
   }
   const auto drain_start = std::chrono::steady_clock::now();
-  VideoCommon_DrainForLoad();
+  const bool target_captured =
+      slot->video_capture && slot->video_capture->state.load(std::memory_order_acquire) ==
+                                 RollbackVideoCapture::READY;
+  const bool aborted = VideoCommon_DrainForLoad(target_captured);
 
   const auto start = std::chrono::steady_clock::now();
   if (Orca::Online::Enabled())
   {
     const double drain_ms = std::chrono::duration<double, std::milli>(start - drain_start).count();
     ++s_load_drain.loads;
+    if (aborted)
+      ++s_load_drain.aborted;
     s_load_drain.total_ms += drain_ms;
     s_load_drain.max_ms = std::max(s_load_drain.max_ms, drain_ms);
   }
   auto& memory = system.GetMemory();
+  std::vector<std::vector<u8>> kept;
+  for (const KeptRange& range : KeptRanges())
+  {
+    const u8* const host = KeptHost(memory, range);
+    kept.emplace_back(host ? std::vector<u8>(host, host + range.size) : std::vector<u8>());
+  }
   std::unordered_set<u32> changed_pages;
   auto memory_done = start;
   if (slot->cow_id != 0)
@@ -530,6 +600,14 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
     RestoreRam(system, memory.GetRAM(), slot->mem1, MEM1_VIRTUAL, &changed_pages);
     if (memory.GetEXRAM() && !slot->mem2.empty())
       RestoreRam(system, memory.GetEXRAM(), slot->mem2, MEM2_VIRTUAL, &changed_pages);
+  }
+  for (std::size_t i = 0; i < kept.size(); ++i)
+  {
+    u8* const host = KeptHost(memory, KeptRanges()[i]);
+    if (!host || kept[i].empty())
+      continue;
+    Cow::PrepareHostWrite(host, kept[i].size());
+    std::memcpy(host, kept[i].data(), kept[i].size());
   }
   std::memcpy(memory.GetL1Cache(), slot->l1_cache.data(), slot->l1_cache.size());
   ForgetLearnedJitAddresses(system, changed_pages);
@@ -576,6 +654,18 @@ bool SnapshotRing::LoadSlot(Core::System& system, s64 frame, bool redisplay)
       Forget(&other);
   }
   m_next = (static_cast<std::size_t>(slot - m_slots.data()) + 1) % m_slots.size();
+  const double graphics_restore_ms = VideoCommon_TakeQueuedLoadMs();
+  if (Orca::Online::Enabled())
+  {
+    const auto part_ms = [](auto from, auto to) {
+      return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    s_load_drain.memory_ms += part_ms(start, memory_done);
+    s_load_drain.code_ms += part_ms(memory_done, jit_done);
+    s_load_drain.state_ms += part_ms(jit_done, state_done) - graphics_restore_ms;
+    s_load_drain.graphics_ms += graphics_restore_ms;
+    s_load_drain.rest_ms += part_ms(state_done, std::chrono::steady_clock::now());
+  }
   if (Diag::SnapTime())
   {
     const auto load_done = std::chrono::steady_clock::now();
@@ -924,6 +1014,33 @@ struct FrameWork
 };
 
 FrameWork s_frame_work;
+struct IdleCounts
+{
+  u64 started = 0;
+  u64 finished = 0;
+  u64 in_time = 0;
+  std::array<u64, 3> finished_by_depth{};
+  std::array<u64, 3> in_time_by_depth{};
+  std::array<double, 3> margin_ms_by_depth{};
+  u64 missed_late_start = 0;
+  double late_start_room_ms = 0.0;
+  double late_start_needed_ms = 0.0;
+  u64 missed_slow = 0;
+  double slow_predicted_ms = 0.0;
+  double slow_took_ms = 0.0;
+};
+IdleCounts s_idle;
+double s_idle_room_ms = 0.0;
+double s_idle_predicted_ms = 0.0;
+bool s_idle_step = false;
+TimePoint s_idle_deadline{};
+TimePoint s_idle_started_at{};
+int s_idle_depth = 0;
+double s_idle_load_now_ms = 0;
+double s_idle_load_ms = 3.0;
+double s_idle_rerun_ms = 5.0;
+constexpr double IDLE_AVERAGE_WEIGHT = 0.25;
+constexpr double IDLE_MARGIN_MS = 1.0;
 std::chrono::steady_clock::time_point s_work_start{};
 u64 s_work_rerun_stops_at_start = 0;
 std::chrono::nanoseconds s_boundary_waited{};
@@ -1065,15 +1182,116 @@ std::string DescribeFrameWork()
   }
   else
   {
-    text += fmt::format("; rollback loads: {}, waited for the graphics thread {:.2f} ms avg, "
-                        "{:.2f} max",
-                        s_load_drain.loads, s_load_drain.total_ms / s_load_drain.loads,
-                        s_load_drain.max_ms);
+    text += fmt::format("; rollback loads: {} ({} dropped the queued drawing), waited for the "
+                        "graphics thread {:.2f} ms avg, {:.2f} max",
+                        s_load_drain.loads, s_load_drain.aborted,
+                        s_load_drain.total_ms / s_load_drain.loads, s_load_drain.max_ms);
+    text += fmt::format("; inside a load after that wait: memory {:.2f} ms, code cache {:.2f}, "
+                        "graphics state {:.2f}, other state {:.2f}, rest {:.2f} (averages)",
+                        s_load_drain.memory_ms / s_load_drain.loads,
+                        s_load_drain.code_ms / s_load_drain.loads,
+                        s_load_drain.graphics_ms / s_load_drain.loads,
+                        s_load_drain.state_ms / s_load_drain.loads,
+                        s_load_drain.rest_ms / s_load_drain.loads);
+    if (s_load_drain.aborted != 0)
+    {
+      text += fmt::format("; graphics thread when the drop was asked: {}",
+                          VideoCommon_DescribeAbortWaits());
+    }
   }
   text += fmt::format("; fight frames by logic steps: one {}, none {}, two or more {}",
                       s_logic_steps_in_fights.one, s_logic_steps_in_fights.none,
                       s_logic_steps_in_fights.several);
+  if (s_idle.started != 0)
+  {
+    text += fmt::format("; idle rollbacks: {} started, {} finished, {} of them before the deadline",
+                        s_idle.started, s_idle.finished, s_idle.in_time);
+    static constexpr std::array<const char*, 3> depth_names = {"1 frame", "2 frames",
+                                                               "3 or more"};
+    for (std::size_t bucket = 0; bucket < depth_names.size(); ++bucket)
+    {
+      const u64 finished = s_idle.finished_by_depth[bucket];
+      if (finished == 0)
+        continue;
+      const double margin = s_idle.margin_ms_by_depth[bucket] / finished;
+      text += fmt::format(", {}: {} of {} in time, ended {:.1f} ms {} the deadline on average",
+                          depth_names[bucket], s_idle.in_time_by_depth[bucket], finished,
+                          std::abs(margin), margin >= 0.0 ? "before" : "after");
+    }
+  }
+  if (s_idle.missed_late_start != 0)
+  {
+    text += fmt::format("; idle rollbacks that missed because they started with too little time: "
+                        "{} ({:.1f} ms left, {:.1f} needed, averages)",
+                        s_idle.missed_late_start,
+                        s_idle.late_start_room_ms / s_idle.missed_late_start,
+                        s_idle.late_start_needed_ms / s_idle.missed_late_start);
+  }
+  if (s_idle.missed_slow != 0)
+  {
+    text += fmt::format("; idle rollbacks that missed because they took longer than predicted: "
+                        "{} ({:.1f} ms predicted, {:.1f} taken, averages)",
+                        s_idle.missed_slow, s_idle.slow_predicted_ms / s_idle.missed_slow,
+                        s_idle.slow_took_ms / s_idle.missed_slow);
+  }
+  text += fmt::format("; pictures: {}", VideoCommon_DescribePictures());
   return text;
+}
+
+bool TakeIdleStep()
+{
+  return std::exchange(s_idle_step, false);
+}
+
+void FinishIdleWait()
+{
+  auto& timing = Core::System::GetInstance().GetCoreTiming();
+  if (s_idle_deadline != TimePoint{})
+  {
+    const TimePoint now = Clock::now();
+    ++s_idle.finished;
+    if (now <= s_idle_deadline)
+      ++s_idle.in_time;
+    const std::size_t depth_bucket = static_cast<std::size_t>(std::clamp(s_idle_depth, 1, 3) - 1);
+    ++s_idle.finished_by_depth[depth_bucket];
+    if (now <= s_idle_deadline)
+      ++s_idle.in_time_by_depth[depth_bucket];
+    s_idle.margin_ms_by_depth[depth_bucket] +=
+        std::chrono::duration<double, std::milli>(s_idle_deadline - now).count();
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(now - s_idle_started_at).count();
+    if (now > s_idle_deadline)
+    {
+      if (s_idle_room_ms < s_idle_predicted_ms)
+      {
+        ++s_idle.missed_late_start;
+        s_idle.late_start_room_ms += s_idle_room_ms;
+        s_idle.late_start_needed_ms += s_idle_predicted_ms;
+      }
+      else
+      {
+        ++s_idle.missed_slow;
+        s_idle.slow_predicted_ms += s_idle_predicted_ms;
+        s_idle.slow_took_ms += total_ms;
+      }
+    }
+    const double rerun_ms = (total_ms - s_idle_load_now_ms) / std::max(s_idle_depth, 1);
+    s_idle_rerun_ms += (rerun_ms - s_idle_rerun_ms) * IDLE_AVERAGE_WEIGHT;
+    if (s_idle.finished <= 10 || s_idle.finished % 200 == 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Idle rollback {}: {} frames back took {:.1f} ms (load {:.1f}), ended "
+                     "{:.1f} ms {} the deadline; averages: load {:.1f} ms, {:.1f} ms a frame",
+                     s_idle.finished, s_idle_depth, total_ms, s_idle_load_now_ms,
+                     std::abs(std::chrono::duration<double, std::milli>(now - s_idle_deadline)
+                                  .count()),
+                     now <= s_idle_deadline ? "before" : "after", s_idle_load_ms,
+                     s_idle_rerun_ms);
+    }
+    s_idle_deadline = TimePoint{};
+  }
+  if (!EnvOff("ORCA_VI_THROTTLE"))
+    timing.ThrottleForBoundary(static_cast<s64>(timing.GetTicks()));
 }
 
 bool BoundaryInFight()
@@ -1093,9 +1311,12 @@ void NoteLogicStep()
 
 void ResetFrameWork()
 {
+  s_idle = IdleCounts{};
   s_frame_work = FrameWork{};
   s_work_start = std::chrono::steady_clock::time_point{};
   s_load_drain = LoadDrainStats{};
+  VideoCommon_ResetAbortWaits();
+  VideoCommon_ResetPictures();
   s_logic_steps_in_fights = LogicStepCounts{};
 }
 
@@ -1279,6 +1500,66 @@ void EarlyReadCheck()
     FireEarlyRead(now);
 }
 
+namespace
+{
+bool WaitForIdleRollback(Core::System& system, u64 ticks)
+{
+  static const bool wanted = Orca::GetEnv("ORCA_TEST_IDLE_ROLLBACK") == "1";
+  if (!wanted)
+    return false;
+  constexpr auto SLICE = std::chrono::milliseconds(1);
+  constexpr auto STOP_BEFORE_DEADLINE = std::chrono::milliseconds(3);
+  static bool s_logged = false;
+  if (!s_logged)
+  {
+    s_logged = true;
+    NOTICE_LOG_FMT(ROLLBACK, "Idle rollbacks: on (test switch)");
+  }
+  HostFloatScope host_float(system.GetPPCState());
+  const TimePoint deadline = system.GetCoreTiming().GetTargetHostTime(static_cast<s64>(ticks));
+  const TimePoint start = Clock::now();
+  bool start_now = false;
+  int depth = 0;
+  double predicted_ms = 0.0;
+  while (true)
+  {
+    depth = OnlineMatch::IdleDepth();
+    const TimePoint now = Clock::now();
+    if (depth > 0)
+    {
+      const double cost_ms = depth * s_idle_rerun_ms + s_idle_load_ms + IDLE_MARGIN_MS;
+      predicted_ms = cost_ms - IDLE_MARGIN_MS;
+      const TimePoint start_at =
+          deadline - std::chrono::duration_cast<Clock::duration>(
+                         std::chrono::duration<double, std::milli>(cost_ms));
+      if (now + SLICE > start_at)
+      {
+        start_now = true;
+        break;
+      }
+    }
+    else if (deadline - now <= STOP_BEFORE_DEADLINE)
+    {
+      break;
+    }
+    std::this_thread::sleep_for(SLICE);
+  }
+  NoteBoundaryWait(Clock::now() - start);
+  if (start_now)
+  {
+    ++s_idle.started;
+    s_idle_deadline = deadline;
+    s_idle_started_at = Clock::now();
+    s_idle_depth = depth;
+    s_idle_load_now_ms = 0;
+    s_idle_predicted_ms = predicted_ms;
+    s_idle_room_ms =
+        std::chrono::duration<double, std::milli>(deadline - s_idle_started_at).count();
+  }
+  return start_now;
+}
+}
+
 void RunPendingViBoundary(Core::System& system)
 {
   static const bool s_disc_hook = [] {
@@ -1317,7 +1598,8 @@ void RunPendingViBoundary(Core::System& system)
     Diag::TraceEvent('S', ticks, static_cast<u32>(field));
   if (!resimulating)
     EarlyReadBeforeBoundary(!throttle_off);
-  if (!resimulating && !throttle_off)
+  s_idle_step = !resimulating && !throttle_off && WaitForIdleRollback(system, ticks);
+  if (!resimulating && !throttle_off && !s_idle_step)
     system.GetCoreTiming().ThrottleForBoundary(static_cast<s64>(ticks));
   if (trace)
     Diag::TraceEvent('W', ticks, static_cast<u32>(field));
@@ -1325,9 +1607,24 @@ void RunPendingViBoundary(Core::System& system)
   {
     const Core::CPUThreadGuard guard(system);
     ProcessBoundary(guard, true);
+    if (Diag::CatchUpProfile())
+    {
+      const RingPort* const port = RingPort::Active();
+      const bool catching = port && port->CatchingUp();
+      const bool fight = catching && Orca::JitWarm::SceneIsMatch(guard).value_or(false);
+      const auto boundary = std::chrono::steady_clock::now() - step_start;
+      Diag::CatchUpBoundary(system, catching, fight,
+                            std::chrono::duration<double, std::milli>(boundary).count());
+    }
   }
   if (trace)
     Diag::TraceEvent('B', ticks, static_cast<u32>(field));
+  if (s_idle_deadline != TimePoint{} && !resimulating && s_idle_load_now_ms == 0)
+  {
+    s_idle_load_now_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - s_idle_started_at).count();
+    s_idle_load_ms += (s_idle_load_now_ms - s_idle_load_ms) * IDLE_AVERAGE_WEIGHT;
+  }
   InputAge::Resumed();
   if (IsResimulating())
     s_early_armed = false;
@@ -1402,7 +1699,17 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   EarlyReadBeforeBoundary(false);
   if (Diag::FrameTraceOn() && !IsResimulating())
     Diag::TraceEvent('H', guard.GetSystem().GetCoreTiming().GetTicks(), 0);
+  const auto boundary_start = std::chrono::steady_clock::now();
   ProcessBoundary(guard, false);
+  if (Diag::CatchUpProfile())
+  {
+    const RingPort* const port = RingPort::Active();
+    const bool catching = port && port->CatchingUp();
+    const bool fight = catching && Orca::JitWarm::SceneIsMatch(guard).value_or(false);
+    const auto boundary = std::chrono::steady_clock::now() - boundary_start;
+    Diag::CatchUpBoundary(guard.GetSystem(), catching, fight,
+                          std::chrono::duration<double, std::milli>(boundary).count());
+  }
   InputAge::Resumed();
   if (IsResimulating())
     s_early_armed = false;
@@ -1592,9 +1899,30 @@ bool ResultsScreen(const Core::CPUThreadGuard& guard)
   return s_results;
 }
 
+void NoteTranslationOff(const Core::CPUThreadGuard& guard)
+{
+  static u64 s_translation_off = 0;
+  auto& system = guard.GetSystem();
+  const PowerPC::PowerPCState& ppc = system.GetPPCState();
+  if (ppc.msr.DR)
+    return;
+  ++s_translation_off;
+  if (s_translation_off > 10 && s_translation_off % 100 != 0)
+    return;
+  const RingPort* const port = RingPort::Active();
+  const bool rerun = port ? port->Resimulating() : IsResimulating();
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Frame boundary with address translation off at tick {} (pc {:08x}{}); {} so far",
+                 system.GetCoreTiming().GetTicks(), ppc.pc, rerun ? ", re-run" : "",
+                 s_translation_off);
+}
+
 void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi)
 {
+  const Diag::CrumbScope crumb("in the frame boundary code",
+                               "running the game (after a frame boundary)");
   HostFloatScope host_float(guard.GetSystem().GetPPCState());
+  NoteTranslationOff(guard);
   TallyLogicSteps();
   s_logic_field_counted = false;
   s_logic_field_in_match = false;
@@ -1663,6 +1991,14 @@ void ProcessBoundary(const Core::CPUThreadGuard& guard, bool at_vi)
     Orca::UX::RankedSet::HudFrame(guard, false);
     Orca::UX::ApplyToggledGamePatches(guard);
     Orca::UX::ReplayPlayback::Hold(guard);
+  }
+
+  {
+    const Orca::UX::GuardMemory hitbox_memory(guard);
+    const bool rerun = port ? port->Resimulating() : IsResimulating();
+    const bool watched_training =
+        Orca::Online::Watching() && Orca::Brawl::HitboxView::InTraining(hitbox_memory);
+    Orca::Brawl::HitboxView::Capture(hitbox_memory, !rerun || watched_training);
   }
 
   Harness::OnFrameBoundary(guard);

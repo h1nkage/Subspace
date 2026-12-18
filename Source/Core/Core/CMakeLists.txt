@@ -603,6 +603,8 @@ add_library(core
   Orca/Session/Session.h
   Orca/Session/RelayRoom.cpp
   Orca/Session/RelayRoom.h
+  Orca/Session/WifiStreaming.cpp
+  Orca/Session/WifiStreaming.h
   Orca/Games/Brawl/BrawlStages.cpp
   Orca/Games/Brawl/BrawlGame.cpp
   Orca/Games/Brawl/BrawlGame.h
@@ -622,6 +624,10 @@ add_library(core
   Orca/UX/ControllerSource.cpp
   Orca/UX/ControllerSource.h
   Orca/Games/Brawl/FreeSpace.h
+  Orca/Games/Brawl/HitboxLog.cpp
+  Orca/Games/Brawl/HitboxLog.h
+  Orca/Games/Brawl/HitboxView.cpp
+  Orca/Games/Brawl/HitboxView.h
   Orca/UX/GameFont.cpp
   Orca/UX/GameFont.h
   Orca/UX/GamePatches.cpp
@@ -654,6 +660,8 @@ add_library(core
   Orca/Pf.h
   Orca/UX/Overlay.cpp
   Orca/UX/Overlay.h
+  Orca/UX/SaveName.cpp
+  Orca/UX/SaveName.h
   Orca/UX/Probe.cpp
   Orca/UX/Probe.h
   Orca/UX/QueueApp.cpp
@@ -666,9 +674,19 @@ add_library(core
   Orca/UX/RankedSteps.h
   Orca/Games/Brawl/Relabel.cpp
   Orca/Games/Brawl/Relabel.h
+  Orca/Games/Brawl/ReplayArt.cpp
+  Orca/Games/Brawl/ReplayArt.h
   Orca/Games/Brawl/ReplayCapture.cpp
   Orca/Games/Brawl/ReplayCapture.h
+  Orca/Games/Brawl/ReplayInfo.cpp
+  Orca/Games/Brawl/ReplayInfo.h
+  Orca/Games/Brawl/ReplayVideoInfo.cpp
+  Orca/Games/Brawl/ReplayVideoInfo.h
+  Orca/Games/Brawl/ReplayClip.cpp
+  Orca/Games/Brawl/ReplayClip.h
   Orca/Games/Brawl/ReplayPlayback.cpp
+  Orca/Games/Brawl/ReplaySeekStats.cpp
+  Orca/Games/Brawl/ReplaySeekStats.h
   Orca/Games/Brawl/ReplayPlayback.h
   Orca/Games/Brawl/Results.cpp
   Orca/Games/Brawl/Results.h

@@ -3,12 +3,14 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <string>
 
 #include "Common/BlockingLoop.h"
 #include "Common/CommonTypes.h"
@@ -41,6 +43,17 @@ enum class SyncGPUReason
   AuxSpace,
 };
 
+enum class GpuActivity : int
+{
+  Idle,
+  Requests,
+  Commands,
+  DisplayList,
+  QueuedAction,
+  Present,
+  Count,
+};
+
 class FifoManager final
 {
 public:
@@ -63,6 +76,14 @@ public:
 
   // In deterministic GPU thread mode this waits for the GPU to be done with pending work.
   void SyncGPU(SyncGPUReason reason, bool may_move_read_ptr = true);
+  bool SyncGPUForRollbackLoad();
+  bool AbortForRollback() const { return m_abort_for_rollback.load(std::memory_order_relaxed); }
+  void NoteGpuActivity(GpuActivity activity)
+  {
+    m_gpu_activity.store(activity, std::memory_order_relaxed);
+  }
+  std::string DescribeAbortWaits() const;
+  void ResetAbortWaits();
 
   // In single core mode, this runs the GPU for a single slice.
   // In dual core mode, this synchronizes with the GPU thread.
@@ -111,6 +132,12 @@ private:
   std::mutex m_queued_run_mutex;
   std::deque<QueuedAction> m_queued_actions;
   std::atomic<bool> m_queued_actions_pending{false};
+  std::atomic<bool> m_abort_for_rollback{false};
+  std::atomic<GpuActivity> m_gpu_activity{GpuActivity::Idle};
+  static constexpr std::size_t ABORT_WAIT_KINDS = static_cast<std::size_t>(GpuActivity::Count) + 1;
+  std::array<u64, ABORT_WAIT_KINDS> m_abort_wait_count{};
+  std::array<double, ABORT_WAIT_KINDS> m_abort_wait_ms{};
+  double m_abort_cancel_ms = 0.0;
 
   // Most of this array is unlikely to be faulted in...
   u8 m_fifo_aux_data[AUX_FIFO_SIZE]{};

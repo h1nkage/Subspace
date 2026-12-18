@@ -405,6 +405,12 @@ void Frame(const Core::CPUThreadGuard& guard, bool resimulating,
     return;
   }
   GuardMemory memory(guard);
+  if (ReadTraining(memory))
+  {
+    if (!resimulating)
+      s_shown.store(0, std::memory_order_relaxed);
+    return;
+  }
   u8 shown = 0;
   const int written = Apply(memory, ports, &shown, ruleset == Rules::Ruleset::Brawl, band_clock);
   if (resimulating)

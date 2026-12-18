@@ -22,4 +22,6 @@ void RewindTo(int frame);
 void Restart();
 void OnFrameBoundary(const Core::CPUThreadGuard& guard);
 int ShownFrame();
+std::string GameplayLine(Core::System& system);
+u64 GameplaySum(Core::System& system);
 }

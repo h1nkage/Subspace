@@ -29,6 +29,8 @@ public:
 
   // Called from main thread
   void PushSamples(const s16* samples, std::size_t num_samples);
+  using ClipTap = void (*)(const s16* samples, std::size_t num_samples, u32 sample_rate);
+  static void SetClipTap(ClipTap tap);
   void PushStreamingSamples(const s16* samples, std::size_t num_samples);
   void PushWiimoteSpeakerSamples(std::size_t wiimote_index, const s16* samples,
                                  std::size_t num_samples, u32 sample_rate_divisor);

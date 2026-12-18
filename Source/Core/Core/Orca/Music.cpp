@@ -49,10 +49,27 @@ std::atomic<bool>& StartUpHold()
   return hold;
 }
 
+std::atomic<bool>& MenuSongHold()
+{
+  static std::atomic<bool> hold{false};
+  return hold;
+}
+
 bool On()
 {
   return OnFlag().load(std::memory_order_relaxed) &&
-         !StartUpHold().load(std::memory_order_relaxed);
+         !StartUpHold().load(std::memory_order_relaxed) &&
+         !MenuSongHold().load(std::memory_order_relaxed);
+}
+
+void SetMenuSongHold(bool hold)
+{
+  if (MenuSongHold().exchange(hold, std::memory_order_relaxed) != hold)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Music: {}", hold ? "held while the menu song is still the game's "
+                                                 "current song" :
+                                                 "the menu song hold is over");
+  }
 }
 
 std::atomic<bool>& MenuSongWait()
@@ -87,7 +104,7 @@ bool WaitingForMenuSong()
 
 void NoteMenuSong(bool playing)
 {
-  constexpr int FRAMES_AFTER_SONG_STARTS = 30;
+  constexpr int FRAMES_AFTER_SONG_STARTS = 3;
   constexpr int MOST_FRAMES_WAITED = 240;
   static int s_frames_waited = 0;
   static int s_frames_playing = 0;

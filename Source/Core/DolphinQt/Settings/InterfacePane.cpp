@@ -198,6 +198,8 @@ void InterfacePane::CreateInGame()
 
   m_checkbox_top_window = new ConfigBool(tr("Keep Window on Top"), Config::MAIN_KEEP_WINDOW_ON_TOP);
   m_checkbox_confirm_on_stop = new ConfigBool(tr("Confirm on Stop"), Config::MAIN_CONFIRM_ON_STOP);
+  m_checkbox_confirm_replay_delete =
+      new ConfigBool(tr("Confirm Before Deleting Replays"), Config::MAIN_CONFIRM_REPLAY_DELETE);
   m_checkbox_use_panic_handlers =
       new ConfigBool(tr("Use Panic Handlers"), Config::MAIN_USE_PANIC_HANDLERS);
   m_checkbox_show_active_title =
@@ -228,6 +230,7 @@ void InterfacePane::CreateInGame()
   mouse_groupbox->setLayout(m_vboxlayout_hide_mouse);
   groupbox_layout->addWidget(m_checkbox_top_window);
   groupbox_layout->addWidget(m_checkbox_confirm_on_stop);
+  groupbox_layout->addWidget(m_checkbox_confirm_replay_delete);
   groupbox_layout->addWidget(m_checkbox_use_panic_handlers);
   groupbox_layout->addWidget(m_checkbox_show_active_title);
   groupbox_layout->addWidget(m_checkbox_pause_on_focus_lost);

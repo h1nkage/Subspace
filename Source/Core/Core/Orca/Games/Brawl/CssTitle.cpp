@@ -9,6 +9,7 @@
 #include "Common/Logging/Log.h"
 #include "Core/Orca/Games/Brawl/MenuText.h"
 #include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/OnlineMenu.h"
 #include "Core/Orca/Games/Brawl/OnlineRules.h"
 #include "Core/Orca/Session/Online.h"
 
@@ -236,6 +237,8 @@ void Frame(const Core::CPUThreadGuard& guard, bool resimulating,
       ++players;
   }
   GuardMemory memory(guard);
+  if (ReadTraining(memory))
+    return;
   Title shown = Title::Game;
   if (Apply(memory, players, &shown) && !resimulating)
   {

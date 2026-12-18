@@ -27,6 +27,7 @@
 #include "Core/HW/Memmap.h"
 #include "Core/Orca/Music.h"
 #include "Core/Orca/Voices.h"
+#include "Core/Rollback/Diag.h"
 
 namespace DSP::HLE
 {
@@ -237,6 +238,7 @@ void AXWiiUCode::Initialize()
 
 void AXWiiUCode::HandleCommandList()
 {
+  const Rollback::Diag::CatchUpTimer catch_up_timer(Rollback::Diag::CatchUpPart::Sound);
   // Temp variables for addresses computation
   u16 addr_hi, addr_lo;
   u16 addr2_hi, addr2_lo;

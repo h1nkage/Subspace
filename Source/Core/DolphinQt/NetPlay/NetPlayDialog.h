@@ -58,6 +58,7 @@ public:
 
   void Update() override;
   void AppendChat(const std::string& msg) override;
+  void ShareTrainingShapes();
 
   void OnMsgChangeGame(const NetPlay::SyncIdentifier& sync_identifier,
                        const std::string& netplay_name) override;
@@ -224,9 +225,9 @@ private:
   bool m_is_copy_button_retry = false;
   bool m_got_stop_request = true;
   int m_buffer_size = 0;
-  int m_rollback_frames = 5;
+  int m_rollback_frames = 7;
   bool m_rollback_chosen = false;
-  int m_rollback_announced = 5;
+  int m_rollback_announced = 7;
   bool m_rollback_announced_chosen = false;
   int m_player_count = 0;
   int m_old_player_count = 0;
@@ -247,9 +248,18 @@ private:
   int m_orca_corner_ping_sent = -1;
   int m_orca_stall_raise_sent = -1;
   int m_orca_frame_ms_sent = -1;
+  int m_orca_hitboxes_sent = -1;
+  int m_orca_hurtboxes_sent = -1;
+  int m_orca_ecb_sent = -1;
+  int m_orca_angles_sent = -1;
+  bool m_orca_training_owner = false;
+  int m_orca_hitbox_opacity_sent = -1;
+  int m_orca_hurtbox_opacity_sent = -1;
+  int m_orca_ecb_opacity_sent = -1;
   // The engine's output: copied to Logs/orca-engine.log, and scanned for its error line so the
   // lobby can say why a game closed.
   std::unique_ptr<QFile> m_orca_log;
+  QString m_orca_log_name;
   QByteArray m_orca_output;
   QString m_orca_error;
   // The game went on after m_orca_error (a later state line): it wasn't what closed the game.

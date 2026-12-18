@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "Common/Assert.h"
 #include "Common/BlockingLoop.h"
@@ -24,6 +25,7 @@
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Host.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 #include "VideoCommon/AsyncRequests.h"
@@ -208,6 +210,7 @@ void FifoManager::EmulatorState(bool running)
 
 void FifoManager::SyncGPU(SyncGPUReason reason, bool may_move_read_ptr)
 {
+  const Rollback::Diag::CatchUpTimer catch_up_timer(Rollback::Diag::CatchUpPart::GpuWait);
   if (m_use_deterministic_gpu_thread)
   {
     if (m_video_buffer_write_ptr > m_video_buffer_seen_ptr.load() ||
@@ -215,7 +218,9 @@ void FifoManager::SyncGPU(SyncGPUReason reason, bool may_move_read_ptr)
     {
       m_gpu_mainloop.Wakeup();
     }
+    Rollback::Diag::Crumb("waiting for the video thread to catch up");
     m_gpu_mainloop.Wait();
+    Rollback::Diag::Crumb("running the game (after waiting for the video thread)");
     if (!m_gpu_mainloop.IsRunning())
       return;
 
@@ -254,6 +259,75 @@ void FifoManager::SyncGPU(SyncGPUReason reason, bool may_move_read_ptr)
       m_video_buffer_seen_ptr = unexecuted ? m_video_buffer : write_ptr;
     }
   }
+}
+
+bool FifoManager::SyncGPUForRollbackLoad()
+{
+  if (!m_system.IsDualCoreMode())
+    return false;
+  if (!m_use_deterministic_gpu_thread || !m_emu_running_state.IsSet())
+    return false;
+
+  const Rollback::Diag::CatchUpTimer catch_up_timer(Rollback::Diag::CatchUpPart::GpuWait);
+  const std::size_t wait_kind =
+      m_gpu_mainloop.IsDone() ?
+          0 :
+          1 + static_cast<std::size_t>(m_gpu_activity.load(std::memory_order_relaxed));
+  const auto wait_start = std::chrono::steady_clock::now();
+  m_abort_for_rollback.store(true, std::memory_order_release);
+  if (m_gpu_mainloop.IsRunning())
+    m_gpu_mainloop.Wakeup();
+  Rollback::Diag::Crumb("waiting for the video thread to drop its queued commands");
+  m_gpu_mainloop.Wait();
+  Rollback::Diag::Crumb("running the game (after waiting for the video thread)");
+  const auto wait_end = std::chrono::steady_clock::now();
+  CancelQueuedActions();
+  const auto cancel_end = std::chrono::steady_clock::now();
+  ++m_abort_wait_count[wait_kind];
+  m_abort_wait_ms[wait_kind] +=
+      std::chrono::duration<double, std::milli>(wait_end - wait_start).count();
+  m_abort_cancel_ms += std::chrono::duration<double, std::milli>(cancel_end - wait_end).count();
+
+  if (m_gpu_mainloop.IsRunning())
+  {
+    m_fifo_aux_write_ptr = m_fifo_aux_data;
+    m_fifo_aux_read_ptr = m_fifo_aux_data;
+    m_video_buffer_read_ptr = m_video_buffer;
+    m_video_buffer_pp_read_ptr = m_video_buffer;
+    m_video_buffer_write_ptr = m_video_buffer;
+    m_video_buffer_seen_ptr = m_video_buffer;
+  }
+  m_abort_for_rollback.store(false, std::memory_order_release);
+  return true;
+}
+
+std::string FifoManager::DescribeAbortWaits() const
+{
+  static constexpr std::array<const char*, ABORT_WAIT_KINDS> names = {
+      "asleep",          "awake between jobs", "handling requests", "drawing commands",
+      "in a display list", "in a queued action", "showing a picture"};
+  std::string text;
+  u64 total = 0;
+  for (std::size_t kind = 0; kind < ABORT_WAIT_KINDS; ++kind)
+  {
+    const u64 count = m_abort_wait_count[kind];
+    if (count == 0)
+      continue;
+    total += count;
+    text += fmt::format("{}{} {} ({:.2f} ms avg)", text.empty() ? "" : ", ", names[kind], count,
+                        m_abort_wait_ms[kind] / count);
+  }
+  if (total == 0)
+    return "none";
+  text += fmt::format("; cancelling queued actions {:.2f} ms avg", m_abort_cancel_ms / total);
+  return text;
+}
+
+void FifoManager::ResetAbortWaits()
+{
+  m_abort_wait_count = {};
+  m_abort_wait_ms = {};
+  m_abort_cancel_ms = 0.0;
 }
 
 void FifoManager::PushFifoAuxBuffer(const void* ptr, size_t size)
@@ -394,8 +468,16 @@ void FifoManager::RunQueuedActions(u8* write_ptr)
     }
     if (m_video_buffer_read_ptr < next.position)
     {
+      NoteGpuActivity(GpuActivity::Commands);
       m_video_buffer_read_ptr =
           OpcodeDecoder::RunFifo(DataReader(m_video_buffer_read_ptr, next.position), nullptr);
+    }
+    NoteGpuActivity(GpuActivity::QueuedAction);
+    if (m_abort_for_rollback.load(std::memory_order_acquire))
+    {
+      if (next.action)
+        next.action(false);
+      return;
     }
     if (m_video_buffer_read_ptr != next.position)
     {
@@ -424,11 +506,18 @@ void FifoManager::RunGpuLoop()
   m_gpu_mainloop.Run(
       [this] {
         // Run events from the CPU thread.
+        Rollback::Diag::Crumb("handling requests from other threads");
+        NoteGpuActivity(GpuActivity::Requests);
         AsyncRequests::GetInstance()->PullEvents();
+        NoteGpuActivity(GpuActivity::Idle);
+        Rollback::Diag::Crumb("idle");
 
         // Do nothing while paused
         if (!m_emu_running_state.IsSet())
+        {
+          Rollback::Diag::Crumb("paused");
           return;
+        }
 
         if (m_use_deterministic_gpu_thread)
         {
@@ -437,13 +526,27 @@ void FifoManager::RunGpuLoop()
           u8* write_ptr = m_video_buffer_write_ptr;
           if (m_queued_actions_pending.load(std::memory_order_acquire))
             RunQueuedActions(write_ptr);
+          NoteGpuActivity(GpuActivity::Idle);
+          if (m_abort_for_rollback.load(std::memory_order_acquire))
+          {
+            if (g_vertex_manager)
+              g_vertex_manager->Flush();
+            m_video_buffer_seen_ptr = write_ptr;
+            return;
+          }
           // See comment in SyncGPU
           if (write_ptr > seen_ptr)
           {
             const GpuWorkProbe::Scope probe(GpuWorkProbe::Work::Commands);
+            Rollback::Diag::Crumb("drawing the game's commands");
+            NoteGpuActivity(GpuActivity::Commands);
             m_video_buffer_read_ptr =
                 OpcodeDecoder::RunFifo(DataReader(m_video_buffer_read_ptr, write_ptr), nullptr);
             m_video_buffer_seen_ptr = write_ptr;
+            if (m_abort_for_rollback.load(std::memory_order_acquire) && g_vertex_manager)
+              g_vertex_manager->Flush();
+            NoteGpuActivity(GpuActivity::Idle);
+            Rollback::Diag::Crumb("idle (commands drawn)");
           }
         }
         else
@@ -591,6 +694,9 @@ void FifoManager::RunGpu()
 
 int FifoManager::RunGpuOnCpu(int ticks)
 {
+  const Rollback::Diag::CatchUpTimer catch_up_timer(Rollback::Diag::CatchUpPart::Gpu);
+  const Rollback::Diag::CrumbScope crumb("reading the game's draw commands",
+                                         "running the game (after reading draw commands)");
   static const bool timed = [] {
     const char* env = std::getenv("ORCA_SNAPTIME");
     return env && *env == '1';
@@ -757,7 +863,11 @@ int FifoManager::WaitForGpuThread(int ticks)
 
   // Wait for GPU
   if (now >= m_config_sync_gpu_max_distance)
+  {
+    const Rollback::Diag::CrumbScope crumb("waiting for the video thread's wake-up",
+                                           "running the game (after the video thread woke it)");
     m_sync_wakeup_event.Wait();
+  }
 
   return GpuTimeSlotSize(m_use_deterministic_gpu_thread);
 }

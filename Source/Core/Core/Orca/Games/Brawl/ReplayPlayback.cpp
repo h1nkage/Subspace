@@ -3,17 +3,27 @@
 
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 
+#include "Core/Orca/Games/Brawl/HitboxView.h"
+#include "Core/Orca/Games/Brawl/OnlineMenu.h"
+#include "Core/Orca/Games/Brawl/ReplayClip.h"
+#include "Core/Orca/Games/Brawl/ReplayCapture.h"
+#include "Core/Orca/Games/Brawl/ReplayInfo.h"
+#include "Core/Orca/Games/Brawl/ReplaySeekStats.h"
+#include "Core/Orca/Games/Brawl/ReplayVideoInfo.h"
+
 #include <algorithm>
 #include <array>
 #include <random>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <mutex>
 #include <thread>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <fmt/format.h>
@@ -24,13 +34,25 @@
 #include "Common/Hash.h"
 #include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
+#include "Common/StringUtil.h"
+#include "Core/HW/SystemTimers.h"
+#include "Core/HW/VideoInterface.h"
 #include "Core/System.h"
 #include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Music.h"
+#include "Core/Orca/Profile.h"
+#include "VideoCommon/FramebufferManager.h"
+#include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Session/PadCodec.h"
 #include "Core/Orca/UX/LoadCover.h"
+#include "Core/Orca/UX/Overlay.h"
+#include "Core/Orca/UX/SaveName.h"
+#include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/CPU.h"
+#include "Core/Rollback/Diag.h"
+#include "Core/Rollback/Harness.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/System.h"
 
@@ -151,6 +173,268 @@ bool s_rewinding = false;
 bool s_throttle_off = false;
 std::map<int, Keyframe> s_keyframes;
 
+constexpr int GAMEPLAY_LOG_STEPS = 300;
+int s_test_steps = -1;
+std::chrono::steady_clock::time_point s_test_started;
+
+constexpr int JUMP_FRAMES = 600;
+constexpr int DRAWN_TAIL_FRAMES = 30;
+constexpr int STOP_DRAWN_BOUNDARIES = 2;
+constexpr int STOP_WAIT_MS = 300;
+constexpr int END_MARGIN_FRAMES = 120;
+constexpr int LONG_RUN_FRAMES = 90;
+constexpr int RUN_SHOWN_EVERY = 20;
+constexpr double BAR_SHOWN_MS = 2000;
+constexpr float BAR_FULL_WIDTH = 1000.0f;
+constexpr float BAR_STACKED_WIDTH = 660.0f;
+constexpr float BAR_READABLE = 0.7f;
+constexpr float BAR_SECOND_ROW = 40.0f;
+constexpr double BAR_FADE_MS = 300;
+constexpr float BAR_MOVE = 0.002f;
+constexpr double HOVER_SPENT_MS = -1e12;
+
+std::atomic<bool> s_ended{false};
+std::atomic<bool> s_skip_draws{false};
+std::atomic<bool> s_stop_coming{false};
+std::atomic<int> s_boundaries{0};
+std::atomic<int> s_seek{-1};
+std::atomic<int> s_jump{0};
+std::atomic<int> s_ui_start{-1};
+std::atomic<int> s_ui_position{0};
+std::atomic<int> s_ui_total{0};
+std::atomic<bool> s_ui_seeking{false};
+std::atomic<int> s_ui_seek_percent{0};
+bool s_end_held = false;
+int s_start = -1;
+int s_end = -1;
+int s_total = 0;
+int s_run_from = 0;
+int s_run_drawn = 0;
+double s_run_load_ms = 0;
+const char* s_run_source = "";
+std::chrono::steady_clock::time_point s_run_started;
+Keyframe s_start_keyframe;
+Rollback::MachineImage s_start_image;
+
+struct PointerState
+{
+  float x = -1;
+  float y = -1;
+  bool over_panel = false;
+  BarItem hover = BarItem::None;
+  BarItem pressed = BarItem::None;
+  bool dragging = false;
+  float drag = 0;
+  double woke_ms = -1e12;
+  double hover_since_ms = 0;
+  bool clip_menu = false;
+  bool overlay_menu = false;
+  bool render_menu = false;
+};
+
+std::mutex s_bar_mutex;
+PointerState s_pointer;
+
+constexpr int CLIP_MIN_FRAMES = 60;
+constexpr int CLIP_TRIES = 3;
+constexpr int CLIP_SOUND_KBPS = 128;
+constexpr int CLIP_MIN_KBPS = 300;
+constexpr u64 CLIP_SMALL_LIMIT = 10'000'000;
+constexpr double CLIP_SMALL_BUDGET = 9'300'000.0;
+constexpr double CLIP_SMALL_SHARE = 0.96;
+constexpr double CLIP_RETRY_SHARE = 0.97;
+constexpr double CLIP_SMALLER_BELOW = 0.25;
+constexpr double CLIP_SIZE_POWER = 1.5;
+constexpr std::array<int, 3> CLIP_HEIGHTS{720, 480, 360};
+constexpr int CLIP_LAST_WAIT_MS = 1500;
+constexpr int CLIP_QUIET_MS = 200;
+constexpr int CLIP_FLUSH_EVERY_MS = 16;
+constexpr double CLIP_NOTE_MS = 6000;
+constexpr const char* CLIP_SETTING = "ReplayClip.txt";
+constexpr const char* CLIP_PART_NOTE = "ClipPart.txt";
+constexpr std::string_view CLIP_PART_ENDING = ".mp4.part";
+constexpr const char* OVERLAY_SETTING = "ReplayOverlays.txt";
+constexpr int HUD_NAMES_HIDDEN = 4;
+constexpr std::array<BarItem, 9> CLIP_MENU_ITEMS{
+    BarItem::Clip10,   BarItem::Clip20,   BarItem::Clip30,
+    BarItem::ClipQ360, BarItem::ClipQ480, BarItem::ClipQ720,
+    BarItem::ClipQ1080, BarItem::ClipSmall, BarItem::ClipRenderAs};
+constexpr std::array<BarItem, 5> RENDER_MENU_ITEMS{
+    BarItem::RenderQ360, BarItem::RenderQ480, BarItem::RenderQ720, BarItem::RenderQ1080,
+    BarItem::RenderAs};
+constexpr int CLIP_REQUEST_CLIP = 1;
+constexpr int CLIP_REQUEST_RENDER = 2;
+constexpr u64 RENDER_FREE_BYTES = 1'000'000'000;
+constexpr std::array<int, 3> CLIP_LENGTHS{10, 20, 30};
+constexpr std::array<int, 4> CLIP_RESOLUTIONS{360, 480, 720, 1080};
+constexpr int CLIP_USUAL_LENGTH = 10;
+constexpr int CLIP_USUAL_RESOLUTION = 720;
+constexpr int MENU_SONG_HOLD_FRAMES = 900;
+constexpr u32 MUSIC_SONG_LIST = 0x174;
+constexpr u32 MUSIC_DIRECT_SONG_LIST = 0x2D;
+constexpr int CLIP_NATIVE_HEIGHT = 528;
+constexpr int CLIP_SCALE_UNCHANGED = -1;
+constexpr std::array<BarItem, 5> OVERLAY_MENU_ITEMS{BarItem::Hitboxes, BarItem::Angles,
+                                                    BarItem::Hurtboxes, BarItem::Ecb,
+                                                    BarItem::Names};
+
+enum class ClipStage
+{
+  Idle,
+  Rewind,
+  Record,
+  Save,
+  Again,
+  Name,
+  Named,
+};
+
+std::atomic<int> s_clip_request{0};
+std::atomic<bool> s_clip_cancel{false};
+std::atomic<bool> s_clip_small{false};
+std::atomic<bool> s_clip_naming{false};
+std::atomic<int> s_clip_length{CLIP_USUAL_LENGTH};
+std::atomic<int> s_clip_resolution{CLIP_USUAL_RESOLUTION};
+std::atomic<int> s_render_resolution{CLIP_USUAL_RESOLUTION};
+std::atomic<bool> s_clip_render{false};
+std::atomic<bool> s_clip_busy{false};
+std::atomic<int> s_clip_percent{0};
+ClipStage s_clip_stage = ClipStage::Idle;
+int s_clip_from = 0;
+int s_clip_to = 0;
+int s_clip_try = 0;
+int s_clip_kbps = 0;
+int s_clip_frames = 0;
+int s_clip_height = 0;
+bool s_clip_stepped = false;
+bool s_clip_was_paused = false;
+int s_clip_return = 0;
+int s_clip_scale_before = CLIP_SCALE_UNCHANGED;
+std::string s_clip_folder;
+ReplayVideoInfo::VideoInfo s_video_info;
+std::string s_clip_stem;
+std::string s_clip_path;
+std::string s_clip_file;
+std::string s_clip_note;
+double s_clip_note_ms = -1e12;
+
+double BarClockMs()
+{
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string ClipSettingPath()
+{
+  return File::GetUserPath(D_CONFIG_IDX) + CLIP_SETTING;
+}
+
+std::string ClipPartNotePath()
+{
+  return File::GetUserPath(D_CONFIG_IDX) + CLIP_PART_NOTE;
+}
+
+void NoteClipPart(const std::string& video_path)
+{
+  File::WriteStringToFile(ClipPartNotePath(), video_path + ".part");
+}
+
+void ForgetClipPart()
+{
+  std::error_code ec;
+  std::filesystem::remove(StringToPath(ClipPartNotePath()), ec);
+}
+
+void RemoveLeftoverClipPart()
+{
+  std::string part;
+  if (!File::ReadFileToString(ClipPartNotePath(), part))
+    return;
+  while (!part.empty() && (part.back() == '\n' || part.back() == '\r'))
+    part.pop_back();
+  std::error_code ec;
+  if (part.ends_with(CLIP_PART_ENDING) && std::filesystem::remove(StringToPath(part), ec))
+    NOTICE_LOG_FMT(ROLLBACK, "Replay clip: removed an unfinished file left by an earlier run");
+  ForgetClipPart();
+}
+
+void LoadClipSetting()
+{
+  std::string text;
+  File::ReadFileToString(ClipSettingPath(), text);
+  const auto number = [&text](std::string_view name) {
+    const std::string key = fmt::format("{}=", name);
+    const std::size_t at = text.find(key);
+    return at == std::string::npos ? -1 : std::atoi(text.c_str() + at + key.size());
+  };
+  s_clip_small = number("small") == 1;
+  const int length = number("length");
+  const int saved = number("resolution");
+  const int resolution = saved > 0 ? saved : number("quality");
+  s_clip_length = std::ranges::find(CLIP_LENGTHS, length) != CLIP_LENGTHS.end() ?
+                      length :
+                      CLIP_USUAL_LENGTH;
+  const bool known = std::ranges::find(CLIP_RESOLUTIONS, resolution) != CLIP_RESOLUTIONS.end();
+  s_clip_resolution = known ? resolution : CLIP_USUAL_RESOLUTION;
+  const int render = number("render");
+  const bool render_known = std::ranges::find(CLIP_RESOLUTIONS, render) != CLIP_RESOLUTIONS.end();
+  s_render_resolution = render_known ? render : CLIP_USUAL_RESOLUTION;
+}
+
+int OverlayChoices()
+{
+  return (Online::ShowHitboxes() ? 1 : 0) | (Online::ShowHurtboxes() ? 2 : 0) |
+         (Online::ShowEcb() ? 4 : 0) | (Online::HudNames() != HUD_NAMES_HIDDEN ? 8 : 0) |
+         (Online::ShowHitboxAngles() ? 16 : 0);
+}
+
+std::atomic<int> s_overlay_saved{-1};
+
+void LoadOverlaySetting()
+{
+  std::string text;
+  File::ReadFileToString(File::GetUserPath(D_CONFIG_IDX) + OVERLAY_SETTING, text);
+  const auto on = [&text](std::string_view name, bool usual) {
+    if (text.find(fmt::format("{}=1", name)) != std::string::npos)
+      return true;
+    if (text.find(fmt::format("{}=0", name)) != std::string::npos)
+      return false;
+    return usual;
+  };
+  Online::SetTrainingShape("hitboxes", on("hitboxes", false));
+  Online::SetTrainingShape("hurtboxes", on("hurtboxes", false));
+  Online::SetTrainingShape("ecb", on("ecb", false));
+  Online::SetHudNamesShown(on("names", true));
+  Online::SetTrainingShape("angles", on("angles", false));
+  s_overlay_saved = OverlayChoices();
+}
+
+void SaveOverlaySettingIfChanged()
+{
+  const int now = OverlayChoices();
+  if (s_overlay_saved.exchange(now) == now)
+    return;
+  File::WriteStringToFile(File::GetUserPath(D_CONFIG_IDX) + OVERLAY_SETTING,
+                          fmt::format("hitboxes={}\nhurtboxes={}\necb={}\nnames={}\nangles={}\n",
+                                      now & 1, (now >> 1) & 1, (now >> 2) & 1, (now >> 3) & 1,
+                                      (now >> 4) & 1));
+}
+
+void SaveClipSetting()
+{
+  File::WriteStringToFile(ClipSettingPath(),
+                          fmt::format("small={}\nlength={}\nresolution={}\nrender={}\n",
+                                      s_clip_small ? 1 : 0, s_clip_length.load(),
+                                      s_clip_resolution.load(), s_render_resolution.load()));
+}
+
+void WakeBar()
+{
+  std::lock_guard lock(s_bar_mutex);
+  s_pointer.woke_ms = BarClockMs();
+}
+
 Rollback::SnapshotRing& Ring()
 {
   static Rollback::SnapshotRing ring(KEYFRAME_SLOTS);
@@ -179,7 +463,8 @@ void SyncQuiet(Core::System& system, bool quiet)
 
 void SyncThrottle()
 {
-  const bool off = s_rushing || (s_fast && s_controls);
+  const bool off = s_rushing || s_rewinding || s_clip_stage == ClipStage::Record ||
+                   ((s_fast || SkipDrawTest() >= 0) && s_controls);
   if (off == s_throttle_off)
     return;
   s_throttle_off = off;
@@ -301,6 +586,146 @@ void WriteBytes(GuestMemory& m, u32 address, const u8* data, size_t size)
     m.Write8(address + static_cast<u32>(i), data[i]);
 }
 
+constexpr int CHECK_WINDOW = 2;
+constexpr int CHECKS_LOGGED = 5;
+std::map<int, u64> s_checks;
+std::map<int, u64> s_check_window;
+std::vector<u32> s_record_ends;
+int s_check_played = -1;
+int s_checks_matched = 0;
+int s_checks_differed = 0;
+bool s_checks_reported = false;
+
+void LoadChecks(const std::string& path)
+{
+  s_checks.clear();
+  s_check_window.clear();
+  s_record_ends.clear();
+  s_check_played = -1;
+  s_checks_matched = 0;
+  s_checks_differed = 0;
+  s_checks_reported = false;
+  const std::size_t stream_end = std::size_t{s_stream_offset} + s_stream_length;
+  for (std::size_t at = s_stream_offset; at < stream_end && at < s_body.size();)
+  {
+    at += ReplayCapture::RecordSize(s_body[at]);
+    if (at > stream_end)
+      break;
+    s_record_ends.push_back(static_cast<u32>(at - s_stream_offset));
+  }
+  std::string bytes;
+  if (!File::ReadFileToString(path, bytes) || bytes.size() < FILE_HEADER)
+    return;
+  const std::string_view file(bytes);
+  const auto word = [&file](std::size_t at) {
+    return u32{static_cast<u8>(file[at])} << 24 | u32{static_cast<u8>(file[at + 1])} << 16 |
+           u32{static_cast<u8>(file[at + 2])} << 8 | u32{static_cast<u8>(file[at + 3])};
+  };
+  std::size_t at = (FILE_HEADER + std::size_t{word(0x1C)} + 0x1F) & ~std::size_t{0x1F};
+  if (at >= file.size() || !file.substr(at).starts_with(NAMES_MAGIC))
+    return;
+  at += NAMES_MAGIC.size() + 1;
+  for (int i = 0; i < 4; ++i)
+  {
+    if (at >= file.size())
+      return;
+    at += 1 + std::size_t{static_cast<u8>(file[at])};
+  }
+  if (at < file.size() && file.substr(at).starts_with(RESULT_MAGIC))
+    at += RESULT_MAGIC.size() + 1 + RESULT_BYTES;
+  const std::size_t head = CHECKS_MAGIC.size() + 3;
+  if (at + head > file.size() || !file.substr(at).starts_with(CHECKS_MAGIC) ||
+      static_cast<u8>(file[at + CHECKS_MAGIC.size()]) != CHECKS_VERSION)
+  {
+    return;
+  }
+  const std::size_t count = std::size_t{static_cast<u8>(file[at + head - 2])} << 8 |
+                            std::size_t{static_cast<u8>(file[at + head - 1])};
+  at += head;
+  for (std::size_t i = 0; i < count && at + CHECK_BYTES <= file.size(); ++i, at += CHECK_BYTES)
+    s_checks[static_cast<int>(word(at))] = u64{word(at + 4)} << 32 | word(at + 8);
+}
+
+void JudgeCheck(int record, u64 recorded)
+{
+  const auto same = s_check_window.find(record);
+  if (same != s_check_window.end() && same->second == recorded)
+  {
+    if (++s_checks_matched == 1)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Replay check: record {} matches the recording (first of {})",
+                     record, s_checks.size());
+    }
+    return;
+  }
+  if (++s_checks_differed > CHECKS_LOGGED)
+    return;
+  for (const auto& [played, sum] : s_check_window)
+  {
+    if (sum == recorded)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Replay check: record {} differs from the recording, which matches "
+                     "playback {} record(s) {}",
+                     record, std::abs(played - record), played > record ? "later" : "earlier");
+      return;
+    }
+  }
+  NOTICE_LOG_FMT(ROLLBACK, "Replay check: record {} differs from the recording", record);
+}
+
+void CheckFrame(const Core::CPUThreadGuard& guard, const GuestMemory& m)
+{
+  if (s_checks.empty())
+    return;
+  const u32 pad = m.Read32(PAD_SYSTEM);
+  const u32 rec = Pointer(m, pad) ? m.Read32(pad + PAD_RECORDER) : 0;
+  if (!Pointer(m, rec) || m.Read32(rec + REC_STATE) != STATE_PLAYING ||
+      m.Read16(rec + REC_SECTION) != 0)
+  {
+    return;
+  }
+  const u32 start = m.Read32(rec + REC_BUFFER) + s_stream_offset;
+  const u32 cursor = m.Read32(rec + REC_CURSOR);
+  if (cursor < start)
+    return;
+  const u32 offset = s_chunk_base + (cursor - start);
+  int played = 0;
+  if (offset != 0)
+  {
+    const auto end = std::ranges::lower_bound(s_record_ends, offset);
+    if (end == s_record_ends.end() || *end != offset)
+      return;
+    played = static_cast<int>(end - s_record_ends.begin()) + 1;
+  }
+  if (played == s_check_played)
+    return;
+  s_check_played = played;
+  const auto around = s_checks.lower_bound(played - CHECK_WINDOW);
+  if (around != s_checks.end() && around->first <= played + CHECK_WINDOW)
+    s_check_window[played] = Rollback::Harness::GameplaySum(guard.GetSystem());
+  const auto due = s_checks.find(played - CHECK_WINDOW);
+  if (due == s_checks.end())
+    return;
+  JudgeCheck(due->first, due->second);
+  s_check_window.clear();
+}
+
+void ReportChecks()
+{
+  if (std::exchange(s_checks_reported, true))
+    return;
+  if (s_checks.empty())
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay check: this replay has no recorded gameplay checks");
+    return;
+  }
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Replay check: {} recorded gameplay checks; in playback {} matched and {} "
+                 "differed",
+                 s_checks.size(), s_checks_matched, s_checks_differed);
+}
+
 void Rush(bool on)
 {
   if (s_rushing == on)
@@ -313,6 +738,18 @@ void Rush(bool on)
 void CloseWindow(Core::System& system, int frame, std::string_view why)
 {
   NOTICE_LOG_FMT(ROLLBACK, "Replay playback: finished ({}), closing at frame {}", why, frame);
+  if (SkipDrawTest() >= 0 && s_test_steps > 0)
+  {
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - s_test_started).count();
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Replay skip-draw test: drawing {}, {} logic steps in {:.1f} s ({:.0f} per "
+                   "second), at the end {}",
+                   SkipDrawTest() == 1 ? "skipped" : "on", s_test_steps, seconds,
+                   seconds > 0 ? s_test_steps / seconds : 0.0,
+                   Rollback::Harness::GameplayLine(system));
+  }
+  Rollback::Diag::Crumb("closing the replay: ending the load cover");
   LoadCover::End(system, "the replay ended");
   Rush(false);
   s_phase = Phase::Done;
@@ -320,8 +757,27 @@ void CloseWindow(Core::System& system, int frame, std::string_view why)
   s_controls = false;
   s_paused = false;
   SyncThrottle();
+  Rollback::Diag::Crumb("closing the replay: turning the sound back on");
   SyncQuiet(system, false);
-  Core::QueueHostJob([](Core::System& host_system) { Core::Stop(host_system); });
+  Rollback::Diag::Crumb("closing the replay: queueing the stop");
+  Core::QueueHostJob([](Core::System& host_system) {
+    if (SkipDrawTest() >= 0)
+      NOTICE_LOG_FMT(ROLLBACK, "Replay skip-draw test: the stop request is running");
+    Core::Stop(host_system);
+  });
+}
+
+void ReachEnd(Core::System& system, int frame, std::string_view why)
+{
+  ReportChecks();
+  if (SkipDrawTest() >= 0)
+  {
+    ReplaySeekStats::Finish();
+    CloseWindow(system, frame, why);
+    return;
+  }
+  if (!s_ended.exchange(true))
+    NOTICE_LOG_FMT(ROLLBACK, "Replay playback: the end ({}), holding at frame {}", why, frame);
 }
 
 void Fail(std::string_view why)
@@ -502,20 +958,39 @@ bool SetPending(const std::string& path, std::string* error)
     *error = "the replay's sizes don't match";
     return false;
   }
+  ReplayVideoInfo::VideoInfo video_info;
+  video_info.match = ReplayInfo::Read(path);
+  video_info.mode = Orca::GetEnv("ORCA_REPLAY_MODE");
   std::lock_guard lock(s_mutex);
   s_body = std::move(*body);
   s_name = std::filesystem::path(path).filename().string();
+  s_clip_stem = PathToString(StringToPath(path).stem());
+  s_video_info = std::move(video_info);
+  LoadClipSetting();
+  RemoveLeftoverClipPart();
+  LoadOverlaySetting();
   s_port_names = ReadNames(path);
   NOTICE_LOG_FMT(ROLLBACK, "Replay playback: names [{}] [{}] [{}] [{}]", s_port_names[0],
                  s_port_names[1], s_port_names[2], s_port_names[3]);
   s_stream_offset = stream_offset;
   s_stream_length = stream_length;
+  LoadChecks(path);
   s_phase = Phase::Waiting;
   s_fight_seen = false;
   s_settled = 0;
   s_lifted_at = -1;
   s_unmute_at = -1;
   s_covered_frames = 0;
+  s_test_steps = -1;
+  s_ended = false;
+  s_end_held = false;
+  s_start = -1;
+  s_end = -1;
+  s_total = Get16(s_body, 0x06);
+  s_seek = -1;
+  s_jump = 0;
+  s_ui_start = -1;
+  s_start_image = {};
   s_pending = true;
   LoadCover::Begin(COVER_LINES[std::random_device{}() % COVER_LINES.size()], 0,
                    std::string(LoadCover::SPINNER) + "Loading replay...");
@@ -556,6 +1031,22 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
   const u32 manager = m.Read32(SCENE_MANAGER);
   if (!Pointer(m, manager) || !m.Valid(manager + MANAGER_SEQUENCE_ARG + 3))
     return;
+  {
+    bool menu_song_current = false;
+    const bool early = s_start < 0 || frame < s_start + MENU_SONG_HOLD_FRAMES;
+    if (early && m.Valid(FreshMove::MUSIC_MANAGER + 3))
+    {
+      const u32 music = m.Read32(FreshMove::MUSIC_MANAGER);
+      if (Pointer(m, music) && m.Valid(music + FreshMove::MUSIC_MENU_SONG + 3))
+      {
+        const bool same_song = m.Read32(music + FreshMove::MUSIC_CURRENT_SONG) ==
+                               m.Read32(music + FreshMove::MUSIC_MENU_SONG);
+        menu_song_current =
+            same_song && m.Read32(music + MUSIC_SONG_LIST) != MUSIC_DIRECT_SONG_LIST;
+      }
+    }
+    Music::SetMenuSongHold(menu_song_current);
+  }
   if (LoadCover::Active() && ++s_covered_frames > COVER_LIMIT_FRAMES)
   {
     Fail("the fight didn't start within a minute");
@@ -580,6 +1071,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
       s_seen = seen;
     }
   }
+  Music::NoteScene(NameAt(m, m.Read32(manager + MANAGER_SCENE)));
   {
     int percent = 0;
     switch (s_phase)
@@ -676,7 +1168,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
       s_fight_seen = true;
     if (s_fight_seen && (!in_fight || m.Read32(manager + MANAGER_STEP) == STEP_EXIT))
     {
-      CloseWindow(guard.GetSystem(), frame, in_fight ? "the fight is over" : "the fight left");
+      ReachEnd(guard.GetSystem(), frame, in_fight ? "the fight is over" : "the fight left");
       break;
     }
     if (LoadCover::Active() && in_fight)
@@ -695,11 +1187,12 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
       else if (s_lifted_at >= 0 && frame - s_lifted_at > UNMUTE_LIMIT_FRAMES)
         LoadCover::Unmute(guard.GetSystem(), "the replay's inputs never started");
     }
+    CheckFrame(guard, m);
     Refill(m);
     if (sequence_name == "sqReplay" && m.Read32(sequence + SEQ_STATE) == REPLAY_WAIT_MEMORY &&
         m.Read32(sequence + SEQ_NEXT) == REPLAY_SHOW_INFO)
     {
-      CloseWindow(guard.GetSystem(), frame, "the replay sequence moved on");
+      ReachEnd(guard.GetSystem(), frame, "the replay sequence moved on");
     }
     break;
   }
@@ -725,45 +1218,584 @@ void SaveKeyframe(Core::System& system, int frame)
   std::erase_if(s_keyframes, [](const auto& entry) { return !Ring().Has(entry.first); });
 }
 
-bool Rewind(Core::System& system, int target)
+void SaveStart(Core::System& system, int frame, bool testing)
 {
-  int best = -1;
-  int earliest = -1;
-  for (const auto& [frame, keyframe] : s_keyframes)
-  {
-    if (!Ring().Has(frame))
-      continue;
-    if (earliest < 0)
-      earliest = frame;
-    if (frame <= target - 1)
-      best = frame;
-  }
-  if (best < 0)
-  {
-    if (earliest < 0 || earliest + 1 >= s_clock)
-      return false;
-    best = earliest;
-    target = earliest + 1;
-  }
-  if (!Ring().Load(system, best))
+  s_start = frame;
+  s_ui_start = frame;
+  s_start_keyframe = Keyframe{s_chunk_base, s_chunk_length, s_unmute_at, s_fight_seen};
+  if (testing || !Rollback::SnapshotRing::Capture(system, &s_start_image, false))
+    s_start_image = {};
+}
+
+void StopRun()
+{
+  s_skip_draws = false;
+  s_target = -1;
+  if (std::exchange(s_rewinding, false))
+    Rollback::SetResimulating(false);
+  s_ui_seeking = false;
+}
+
+void ShowRun(int now)
+{
+  const int span = s_target - s_run_from;
+  if (span <= LONG_RUN_FRAMES)
+    return;
+  s_ui_seek_percent = (now - s_run_from) * 100 / span;
+  s_ui_seeking = true;
+  if (now % RUN_SHOWN_EVERY == 0)
+    RepresentForReplay();
+}
+
+int TakeRequest(int now)
+{
+  int target = s_seek.exchange(-1);
+  const int jump = s_jump.exchange(0);
+  if (jump != 0)
+    target = (target >= 0 ? target : s_target >= 0 ? s_target : now) + jump;
+  else if (target < 0)
+    return -1;
+  return std::max(target, 0);
+}
+
+bool Seek(Core::System& system, int target, int now)
+{
+  const int first = s_start + 1;
+  const int last = s_end >= 0 ? s_end - 1 : s_start + std::max(s_total - END_MARGIN_FRAMES, 1);
+  target = std::clamp(target, first, std::max(first, last));
+  if (target == now)
     return false;
-  const Keyframe& keyframe = s_keyframes[best];
+  int best = -1;
+  for (const auto& entry : s_keyframes)
+  {
+    if (entry.first <= target - 1 && Ring().Has(entry.first))
+      best = std::max(best, entry.first);
+  }
+  s_run_started = std::chrono::steady_clock::now();
+  s_run_drawn = 0;
+  s_run_load_ms = 0;
+  if (target > now && best <= now)
+  {
+    s_run_source = "where it was";
+    s_target = target;
+    s_run_from = now;
+    s_rewinding = now + 1 < target;
+    Rollback::SetResimulating(s_rewinding);
+    ++s_clock;
+    return true;
+  }
+  Keyframe keyframe;
+  if (best >= 0)
+  {
+    if (!Ring().Load(system, best))
+      return false;
+    s_run_source = "a rewind keyframe";
+    keyframe = s_keyframes[best];
+  }
+  else
+  {
+    if (s_start_image.state.empty())
+      return false;
+    Rollback::MachineImage image = s_start_image;
+    if (!Ring().LoadMachineImage(system, std::move(image), s_start))
+      return false;
+    best = s_start;
+    s_run_source = "the 0:00 image";
+    keyframe = s_start_keyframe;
+    s_keyframes[best] = keyframe;
+  }
+  s_run_load_ms = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - s_run_started)
+                      .count();
   s_chunk_base = keyframe.chunk_base;
   s_chunk_length = keyframe.chunk_length;
   s_unmute_at = keyframe.unmute_at;
   s_fight_seen = keyframe.fight_seen;
+  s_ended = false;
+  s_end_held = false;
   s_clock = best + 1;
   s_target = target;
+  s_run_from = best;
   s_rewinding = best + 1 < target;
   Rollback::SetResimulating(s_rewinding);
   return true;
 }
 
+void ClipNote(std::string text)
+{
+  NOTICE_LOG_FMT(ROLLBACK, "Replay clip: {}", text);
+  std::lock_guard lock(s_bar_mutex);
+  s_clip_note = std::move(text);
+  s_clip_note_ms = BarClockMs();
+  s_pointer.woke_ms = s_clip_note_ms;
+}
+
+void ClipRestoreScale()
+{
+  if (s_clip_scale_before == CLIP_SCALE_UNCHANGED)
+    return;
+  Config::SetCurrent(Config::GFX_EFB_SCALE, s_clip_scale_before);
+  NOTICE_LOG_FMT(ROLLBACK, "Replay clip: internal resolution back to {}", s_clip_scale_before);
+  s_clip_scale_before = CLIP_SCALE_UNCHANGED;
+}
+
+void ClipRaiseScale(int height)
+{
+  const int wanted = (height + CLIP_NATIVE_HEIGHT - 1) / CLIP_NATIVE_HEIGHT;
+  const int setting = Config::Get(Config::GFX_EFB_SCALE);
+  const int running =
+      g_framebuffer_manager ? static_cast<int>(g_framebuffer_manager->GetEFBScale()) : setting;
+  if (running >= wanted)
+    return;
+  s_clip_scale_before = setting;
+  Config::SetCurrent(Config::GFX_EFB_SCALE, wanted);
+  NOTICE_LOG_FMT(ROLLBACK, "Replay clip: internal resolution {}x for {}p (was {}x)", wanted,
+                 height, running);
+}
+
+std::string RenderWording(std::string note)
+{
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 3> words{
+      {{"Clip failed", "Render failed"},
+       {"Clipping canceled", "Rendering canceled"},
+       {"Saved clip", "Saved render"}}};
+  for (const auto& [clip_words, render_words] : words)
+  {
+    if (note.starts_with(clip_words))
+      note.replace(0, clip_words.size(), render_words);
+  }
+  return note;
+}
+
+void ClipEnd(std::string note)
+{
+  if (s_clip_render.exchange(false))
+    note = RenderWording(std::move(note));
+  ForgetClipPart();
+  ClipRestoreScale();
+  s_clip_stage = ClipStage::Idle;
+  s_clip_busy = false;
+  s_clip_naming = false;
+  s_clip_cancel = false;
+  ClipNote(std::move(note));
+}
+
+void ClipAbort()
+{
+  if (s_clip_stage == ClipStage::Idle)
+    return;
+  ReplayClip::Drop();
+  SaveName::Forget();
+  ForgetClipPart();
+  ClipRestoreScale();
+  s_clip_render = false;
+  s_clip_stage = ClipStage::Idle;
+  s_clip_busy = false;
+  s_clip_naming = false;
+  s_clip_cancel = false;
+  s_clip_request = 0;
+}
+
+bool ClipQuiet()
+{
+  return s_clip_stage == ClipStage::Rewind || s_clip_stage == ClipStage::Record;
+}
+
+std::string ClipTime(int frames)
+{
+  const int seconds = std::max(frames, 0) / 60;
+  return fmt::format("{}{:02}", seconds / 60, seconds % 60);
+}
+
+void ClipFileIn(const char* folder, const std::string& base)
+{
+  const std::filesystem::path dir = StringToPath(File::GetExeDirectory()) / "Replays" / folder;
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  std::string file = base + ".mp4";
+  for (int n = 2; std::filesystem::exists(dir / StringToPath(file), ec) && n < 1000; ++n)
+    file = fmt::format("{}-{}.mp4", base, n);
+  s_clip_file = file;
+  s_clip_folder = PathToString(dir);
+  s_clip_path = PathToString(dir / StringToPath(file));
+}
+
+void ClipName(int from, int to)
+{
+  const std::string stem = s_clip_stem.empty() ? "replay" : s_clip_stem;
+  ClipFileIn("Clips", fmt::format("{}_clip{}-{}", stem, ClipTime(from), ClipTime(to)));
+}
+
+void RenderName()
+{
+  ClipFileIn("Renders", fmt::format("{}_render", s_clip_stem.empty() ? "replay" : s_clip_stem));
+}
+
+int ClipKbps(int frames, double budget)
+{
+  const double seconds = std::max(frames, 1) / 60.0;
+  const double total = budget * 8.0 / seconds / 1000.0;
+  return std::max(static_cast<int>((total - CLIP_SOUND_KBPS) * CLIP_SMALL_SHARE), CLIP_MIN_KBPS);
+}
+
+bool ClipRewind(Core::System& system, int now)
+{
+  StopRun();
+  if (!Seek(system, s_clip_from, now))
+    return false;
+  s_clip_stage = ClipStage::Rewind;
+  return true;
+}
+
+void ClipLeaveNaming()
+{
+  SaveName::Forget();
+  s_clip_stage = ClipStage::Idle;
+  s_clip_busy = false;
+  s_clip_naming = false;
+  s_clip_cancel = false;
+  s_clip_render = false;
+  s_paused = s_clip_was_paused;
+}
+
+bool ClipAsk(int now, bool render)
+{
+  if (s_clip_stage != ClipStage::Idle)
+    return false;
+  if (!ReplayClip::Available())
+  {
+    ClipNote("Clips aren't part of this build");
+    return false;
+  }
+  const int last = s_end >= 0 ? s_end : s_start + s_total;
+  const int from = render ? s_start + 1 : std::max(s_start + 1, now - s_clip_length * 60);
+  const int to = render ? last : now;
+  if (to - from < CLIP_MIN_FRAMES)
+  {
+    ClipNote(render ? "This replay is too short to render" : "Too close to the start for a clip");
+    return false;
+  }
+  s_clip_from = from;
+  s_clip_to = to;
+  s_clip_return = now;
+  if (render)
+    RenderName();
+  else
+    ClipName(from - s_start, to - s_start);
+  if (!SaveName::Ask("Render As", s_clip_folder, s_clip_file))
+  {
+    ClipNote("The save window couldn't be opened");
+    return false;
+  }
+  s_steps = 0;
+  s_backs = 0;
+  s_seek = -1;
+  s_jump = 0;
+  s_fast = false;
+  s_clip_cancel = false;
+  s_clip_percent = 0;
+  s_clip_busy = true;
+  s_clip_naming = true;
+  s_clip_render = render;
+  s_clip_was_paused = s_paused;
+  s_paused = true;
+  s_clip_stage = ClipStage::Name;
+  return true;
+}
+
+bool ClipNameStep()
+{
+  if (s_clip_stage != ClipStage::Name)
+    return false;
+  if (s_clip_cancel.exchange(false))
+  {
+    ClipLeaveNaming();
+    return false;
+  }
+  std::string chosen;
+  const SaveName::Answer answer = SaveName::Poll(&chosen);
+  if (answer == SaveName::Answer::Waiting)
+    return false;
+  if (answer == SaveName::Answer::Cancelled)
+  {
+    ClipLeaveNaming();
+    return false;
+  }
+  s_clip_path = chosen;
+  s_clip_file = PathToString(StringToPath(chosen).filename());
+  s_clip_naming = false;
+  s_clip_stage = ClipStage::Named;
+  return true;
+}
+
+bool ClipStart(Core::System& system, int now)
+{
+  if (s_clip_stage != ClipStage::Named)
+    return false;
+  s_clip_try = 0;
+  s_clip_kbps = 0;
+  const bool render = s_clip_render;
+  s_clip_height = render ? s_render_resolution.load() : s_clip_resolution.load();
+  s_clip_stepped = false;
+  if (render)
+  {
+    std::error_code ec;
+    const auto space = std::filesystem::space(StringToPath(s_clip_path).parent_path(), ec);
+    if (!ec && space.available < RENDER_FREE_BYTES)
+    {
+      ClipEnd("Clip failed: less than 1 GB is free on that disk");
+      return false;
+    }
+  }
+  ClipRaiseScale(s_clip_height);
+  NOTICE_LOG_FMT(ROLLBACK, "Replay {}: {} s ending at frame {}, {}p, {}, to {}",
+                 render ? "render" : "clip", (s_clip_to - s_clip_from) / 60, s_clip_to - s_start,
+                 s_clip_height, s_clip_small && !render ? "kept under 10 MB" : "any size",
+                 s_clip_file);
+  if (ClipRewind(system, now))
+    return true;
+  ClipEnd("Clip failed: the replay couldn't be rewound");
+  return false;
+}
+
+void ClipRecord(Core::System& system, int now)
+{
+  ReplayClip::Job job;
+  job.path = s_clip_path;
+  job.frames = s_clip_to - now;
+  job.rate_num = static_cast<int>(system.GetVideoInterface().GetTargetRefreshRateNumerator());
+  job.rate_den = static_cast<int>(system.GetVideoInterface().GetTargetRefreshRateDenominator());
+  job.ticks_per_second = system.GetSystemTimers().GetTicksPerSecond();
+  job.video_kbps = s_clip_kbps;
+  job.height = s_clip_height;
+  job.sound_kbps = CLIP_SOUND_KBPS;
+  if (s_video_info.match.readable)
+  {
+    s_video_info.render = s_clip_render;
+    s_video_info.from_frame = std::max(s_clip_from - s_start, 0);
+    s_video_info.to_frame = std::max(s_clip_to - s_start, s_video_info.from_frame);
+    job.info = ReplayVideoInfo::Build(s_video_info);
+  }
+  if (job.frames < 1 || !ReplayClip::Begin(job))
+  {
+    s_paused = true;
+    s_seek = s_clip_return;
+    ClipEnd("Clip failed: the recorder couldn't start");
+    return;
+  }
+  NoteClipPart(s_clip_path);
+  s_clip_frames = job.frames;
+  s_clip_stage = ClipStage::Record;
+  s_paused = false;
+}
+
+void ClipRecordStep(int now)
+{
+  const int span = std::max(s_clip_frames, 1);
+  s_clip_percent = std::clamp((span - (s_clip_to - now)) * 100 / span, 0, 99);
+  if (s_clip_cancel.exchange(false))
+  {
+    ReplayClip::Drop();
+    s_paused = true;
+    s_seek = s_clip_return;
+    ClipEnd("Clipping canceled");
+    return;
+  }
+  if (ReplayClip::Failing())
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay clip: the writer failed, stopping early");
+    ReplayClip::Finish();
+    s_clip_percent = 100;
+    s_clip_stage = ClipStage::Save;
+    s_paused = true;
+    s_seek = s_clip_return;
+    return;
+  }
+  if (now < s_clip_to && !s_ended)
+    return;
+  using Clock = std::chrono::steady_clock;
+  const auto started = Clock::now();
+  auto changed = started;
+  auto flushed = started - std::chrono::milliseconds(CLIP_FLUSH_EVERY_MS);
+  int seen = ReplayClip::FramesTaken();
+  while (seen < s_clip_frames)
+  {
+    const auto at = Clock::now();
+    if (at - flushed >= std::chrono::milliseconds(CLIP_FLUSH_EVERY_MS))
+    {
+      ReplayClip::FlushFrames();
+      flushed = at;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const int taken = ReplayClip::FramesTaken();
+    if (taken != seen)
+    {
+      seen = taken;
+      changed = Clock::now();
+    }
+    if (Clock::now() - changed > std::chrono::milliseconds(CLIP_QUIET_MS) ||
+        Clock::now() - started > std::chrono::milliseconds(CLIP_LAST_WAIT_MS))
+    {
+      break;
+    }
+  }
+  const int played = s_clip_frames - std::max(s_clip_to - now, 0);
+  NOTICE_LOG_FMT(ROLLBACK, "Replay clip: captured {} of {} frames, {} played, saving", seen,
+                 s_clip_frames, played);
+  ReplayClip::Finish(played < s_clip_frames ? std::max(played, 1) : 0);
+  s_clip_percent = 100;
+  s_clip_stage = ClipStage::Save;
+  s_paused = true;
+  if (s_clip_render)
+    s_seek = s_clip_return;
+}
+
+bool ClipSaveStep()
+{
+  if (s_clip_stage != ClipStage::Save)
+    return false;
+  const ReplayClip::State state = ReplayClip::Poll();
+  if (state == ReplayClip::State::Working)
+    return false;
+  if (state != ReplayClip::State::Done)
+  {
+    const std::string error = ReplayClip::Error();
+    ReplayClip::Reset();
+    ClipEnd("Clip failed: " + (error.empty() ? std::string("unknown error") : error));
+    return false;
+  }
+  const u64 bytes = ReplayClip::Bytes();
+  const int height = ReplayClip::PictureHeight();
+  ReplayClip::Reset();
+  const bool small = s_clip_small && !s_clip_render;
+  if (small && bytes > CLIP_SMALL_LIMIT && s_clip_try + 1 < CLIP_TRIES)
+  {
+    std::error_code ec;
+    std::filesystem::remove(StringToPath(s_clip_path), ec);
+    ++s_clip_try;
+    const double share = CLIP_SMALL_BUDGET / static_cast<double>(bytes) * CLIP_RETRY_SHARE;
+    if (s_clip_kbps == 0)
+    {
+      s_clip_kbps = ClipKbps(s_clip_to - s_clip_from, CLIP_SMALL_BUDGET);
+      if (share < CLIP_SMALLER_BELOW && height > 0)
+      {
+        for (const int smaller : CLIP_HEIGHTS)
+        {
+          if (smaller >= height)
+            continue;
+          s_clip_height = smaller;
+          s_clip_stepped = true;
+          const double scale = static_cast<double>(smaller) / height;
+          if (share / std::pow(scale, CLIP_SIZE_POWER) >= CLIP_SMALLER_BELOW)
+            break;
+        }
+      }
+    }
+    else
+    {
+      s_clip_kbps = std::max(static_cast<int>(s_clip_kbps * share), CLIP_MIN_KBPS);
+    }
+    NOTICE_LOG_FMT(ROLLBACK, "Replay clip: {} bytes is over the limit, again at {} kbps, {}",
+                   bytes, s_clip_kbps,
+                   s_clip_stepped ? fmt::format("{}p", s_clip_height) :
+                                    std::string("same size"));
+    s_clip_percent = 0;
+    s_clip_stage = ClipStage::Again;
+    return true;
+  }
+  if (small && bytes > CLIP_SMALL_LIMIT)
+  {
+    ClipEnd(fmt::format("Couldn't get this clip under 10mb. Saved clip: {} ({:.1f} MB{})",
+                        s_clip_file, static_cast<double>(bytes) / 1'000'000.0,
+                        s_clip_stepped ? fmt::format(", {}p", s_clip_height) :
+                                                std::string()));
+    return false;
+  }
+  ClipEnd(fmt::format("Saved clip: {} ({:.1f} MB{})", s_clip_file,
+                      static_cast<double>(bytes) / 1'000'000.0,
+                      s_clip_stepped ? fmt::format(", {}p", s_clip_height) :
+                                              std::string()));
+  return false;
+}
+
 void WaitWhilePaused(Core::System& system)
 {
   auto& cpu = system.GetCPU();
-  while (s_paused && s_steps == 0 && s_backs == 0 && cpu.GetState() == CPU::State::Running)
+  while ((s_paused || s_ended) && s_steps == 0 && s_backs == 0 && s_seek < 0 && s_jump == 0 &&
+         s_clip_request == 0 && !ClipSaveStep() && !ClipNameStep() &&
+         cpu.GetState() == CPU::State::Running)
+  {
+    RepresentForReplay();
     std::this_thread::sleep_for(std::chrono::milliseconds(4));
+  }
+}
+
+BarItem ItemAt(const BarLayout& layout, float x, float y, bool menu, bool overlay_menu,
+               bool render_menu)
+{
+  if (render_menu)
+  {
+    for (const BarItem item : RENDER_MENU_ITEMS)
+    {
+      if (layout.items[static_cast<std::size_t>(item)].Has(x, y))
+        return item;
+    }
+    if (layout.render_menu.Has(x, y))
+      return BarItem::None;
+  }
+  if (menu)
+  {
+    for (const BarItem item : CLIP_MENU_ITEMS)
+    {
+      if (layout.items[static_cast<std::size_t>(item)].Has(x, y))
+        return item;
+    }
+    if (layout.menu.Has(x, y))
+      return BarItem::None;
+  }
+  if (overlay_menu)
+  {
+    for (const BarItem item : OVERLAY_MENU_ITEMS)
+    {
+      if (layout.items[static_cast<std::size_t>(item)].Has(x, y))
+        return item;
+    }
+    if (layout.overlay_menu.Has(x, y))
+      return BarItem::None;
+  }
+  for (std::size_t i = 1; i < layout.items.size(); ++i)
+  {
+    const BarItem item = static_cast<BarItem>(i);
+    if (std::find(CLIP_MENU_ITEMS.begin(), CLIP_MENU_ITEMS.end(), item) != CLIP_MENU_ITEMS.end())
+      continue;
+    if (std::find(OVERLAY_MENU_ITEMS.begin(), OVERLAY_MENU_ITEMS.end(), item) !=
+        OVERLAY_MENU_ITEMS.end())
+    {
+      continue;
+    }
+    if (std::ranges::find(RENDER_MENU_ITEMS, item) != RENDER_MENU_ITEMS.end())
+      continue;
+    if ((item == BarItem::Clip || item == BarItem::Render) && !ReplayClip::Available())
+      continue;
+    if (layout.items[i].Has(x, y))
+      return item;
+  }
+  return BarItem::None;
+}
+
+float TrackFraction(const BarLayout& layout, float x)
+{
+  const float length = layout.track.x1 - layout.track.x0;
+  return length > 0 ? std::clamp((x - layout.track.x0) / length, 0.0f, 1.0f) : 0.0f;
+}
+
+void FinishDrag()
+{
+  s_pointer.dragging = false;
+  s_pointer.pressed = BarItem::None;
+  const int start = s_ui_start;
+  if (start >= 0)
+    s_seek = start + 1 + static_cast<int>(std::lround(s_pointer.drag * s_ui_total));
 }
 }
 
@@ -773,13 +1805,26 @@ bool Press(Control control)
     return s_fast.exchange(false);
   if (!s_controls)
     return false;
+  WakeBar();
+  if (s_clip_busy)
+    return true;
   switch (control)
   {
   case Control::PlayPause:
     s_steps = 0;
-    s_paused = !s_paused;
+    if (s_ended)
+    {
+      s_seek = s_ui_start + 1;
+      s_paused = false;
+    }
+    else
+    {
+      s_paused = !s_paused;
+    }
     break;
   case Control::Forward:
+    if (s_ended)
+      break;
     if (s_paused)
       ++s_steps;
     s_paused = true;
@@ -787,6 +1832,13 @@ bool Press(Control control)
   case Control::Back:
     s_paused = true;
     ++s_backs;
+    break;
+  case Control::Back10:
+    s_jump -= JUMP_FRAMES;
+    break;
+  case Control::Ahead10:
+    if (!s_ended)
+      s_jump += JUMP_FRAMES;
     break;
   case Control::FastOn:
     s_fast = true;
@@ -802,36 +1854,478 @@ int Clock()
   return s_clock;
 }
 
+int SkipDrawTest()
+{
+  static const int s_mode = [] {
+    const char* v = std::getenv("ORCA_TEST_REPLAY_SKIP_DRAW");
+    return v ? static_cast<int>(std::strtol(v, nullptr, 0)) : -1;
+  }();
+  return s_mode;
+}
+
+bool DrawSkipped()
+{
+  return s_skip_draws || (SkipDrawTest() == 1 && s_controls);
+}
+
+bool Requested()
+{
+  static const bool requested = [] {
+    const char* v = std::getenv("ORCA_REPLAY_PLAY");
+    return v && *v;
+  }();
+  return requested;
+}
+
+void PrepareStop()
+{
+  if (!Requested())
+    return;
+  if (s_clip_busy)
+    s_clip_cancel = true;
+  s_stop_coming = true;
+  s_skip_draws = false;
+  const int from = s_boundaries;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(STOP_WAIT_MS);
+  while (s_boundaries - from < STOP_DRAWN_BOUNDARIES && std::chrono::steady_clock::now() < until)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+}
+
+void TraceAfterEnd(AfterEnd kind)
+{
+  if (SkipDrawTest() < 0 || s_phase != Phase::Done)
+    return;
+  constexpr int FIRST_LOGGED = 3;
+  constexpr int THEN_EVERY = 600;
+  constexpr std::array<const char*, static_cast<std::size_t>(AfterEnd::Count)> names{
+      "boundary", "logic step", "draw call"};
+  static std::array<int, static_cast<std::size_t>(AfterEnd::Count)> s_counts{};
+  const std::size_t index = static_cast<std::size_t>(kind);
+  const int count = ++s_counts[index];
+  if (count <= FIRST_LOGGED || count % THEN_EVERY == 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay skip-draw test: after the end: {} {}", names[index],
+                   count);
+  }
+}
+
+void LogicStep(const Core::CPUThreadGuard& guard)
+{
+  TraceAfterEnd(AfterEnd::LogicStep);
+  if (SkipDrawTest() < 0 || !s_pending || s_phase != Phase::Playing)
+    return;
+  if (s_test_steps < 0)
+  {
+    GuardMemory m(guard);
+    if (RecorderState(m) != static_cast<int>(STATE_PLAYING))
+      return;
+    s_test_steps = 0;
+    s_test_started = std::chrono::steady_clock::now();
+  }
+  if (s_test_steps % GAMEPLAY_LOG_STEPS == 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay gameplay: step {} {}", s_test_steps,
+                   Rollback::Harness::GameplayLine(guard.GetSystem()));
+  }
+  ++s_test_steps;
+}
+
+BarLayout LayoutBar(float width, float height)
+{
+  BarLayout layout;
+  const float one_row = std::min(height / 720.0f, width / BAR_FULL_WIDTH);
+  const float stacked = std::min(height / 720.0f, width / BAR_STACKED_WIDTH);
+  layout.two_rows = one_row < BAR_READABLE;
+  layout.short_labels = layout.two_rows && stacked < BAR_READABLE;
+  const float k = std::clamp(layout.two_rows ? stacked : one_row, 0.45f, 3.0f);
+  layout.scale = k;
+  const float lift = layout.two_rows ? BAR_SECOND_ROW * k : 0.0f;
+  layout.panel = {0, height - 92 * k - lift, width, height};
+  const float track_y = height - 66 * k - lift;
+  layout.track = {24 * k, track_y - 3 * k, width - 24 * k, track_y + 3 * k};
+  const auto place = [&layout](BarItem item, BarRect rect) {
+    layout.items[static_cast<std::size_t>(item)] = rect;
+  };
+  place(BarItem::Scrubber,
+        {layout.track.x0 - 8 * k, track_y - 12 * k, layout.track.x1 + 8 * k, track_y + 12 * k});
+  const float row = height - 30 * k - lift;
+  constexpr std::array<std::pair<BarItem, float>, 5> middle{{{BarItem::Back10, 56.0f},
+                                                             {BarItem::StepBack, 40.0f},
+                                                             {BarItem::Play, 44.0f},
+                                                             {BarItem::StepForward, 40.0f},
+                                                             {BarItem::Ahead10, 56.0f}}};
+  float left = width / 2 - 142 * k;
+  for (const auto& button : middle)
+  {
+    place(button.first, {left, row - 18 * k, left + button.second * k, row + 18 * k});
+    left += (button.second + 12) * k;
+  }
+  const float toggle_row = layout.two_rows ? height - 24 * k : row;
+  const float right = width - 24 * k;
+  place(BarItem::Overlays, {right - 104 * k, toggle_row - 17 * k, right, toggle_row + 17 * k});
+  const float overlay_row = 32 * k;
+  const float overlay_bottom = toggle_row - 23 * k;
+  const float overlay_height =
+      8 * k + overlay_row * static_cast<float>(OVERLAY_MENU_ITEMS.size());
+  layout.overlay_menu = {right - 196 * k, overlay_bottom - overlay_height, right,
+                         overlay_bottom};
+  for (std::size_t i = 0; i < OVERLAY_MENU_ITEMS.size(); ++i)
+  {
+    const float top = layout.overlay_menu.y0 + 4 * k + overlay_row * static_cast<float>(i);
+    place(OVERLAY_MENU_ITEMS[i],
+          {layout.overlay_menu.x0, top, layout.overlay_menu.x1, top + overlay_row});
+  }
+  const float clip_row = layout.two_rows ? toggle_row : row;
+  const float render_left = (layout.two_rows ? 24.0f : 174.0f) * k;
+  const float clip_left = render_left + 52 * k;
+  place(BarItem::Render,
+        {render_left, clip_row - 17 * k, render_left + 44 * k, clip_row + 17 * k});
+  place(BarItem::Clip, {clip_left, clip_row - 17 * k, clip_left + 44 * k, clip_row + 17 * k});
+  const float menu_row = 32 * k;
+  const float menu_bottom = clip_row - 23 * k;
+  constexpr float MENU_WIDTH = 364.0f, MENU_LABEL = 104.0f, MENU_CELL = 62.0f;
+  const float menu_left =
+      std::max(8 * k, std::min(clip_left, width - 8 * k - MENU_WIDTH * k));
+  layout.menu = {menu_left, menu_bottom - 8 * k - 4 * menu_row, menu_left + MENU_WIDTH * k,
+                 menu_bottom};
+  const float menu_top = layout.menu.y0 + 4 * k;
+  const auto cell = [&](BarItem item, int line, int column) {
+    const float x = layout.menu.x0 + (MENU_LABEL + MENU_CELL * static_cast<float>(column)) * k;
+    const float y = menu_top + menu_row * static_cast<float>(line);
+    place(item, {x, y, x + MENU_CELL * k, y + menu_row});
+  };
+  cell(BarItem::Clip10, 0, 0);
+  cell(BarItem::Clip20, 0, 1);
+  cell(BarItem::Clip30, 0, 2);
+  cell(BarItem::ClipQ360, 1, 0);
+  cell(BarItem::ClipQ480, 1, 1);
+  cell(BarItem::ClipQ720, 1, 2);
+  cell(BarItem::ClipQ1080, 1, 3);
+  place(BarItem::ClipSmall,
+        {layout.menu.x0, menu_top + 2 * menu_row, layout.menu.x1, menu_top + 3 * menu_row});
+  place(BarItem::ClipRenderAs, {layout.menu.x0 + 10 * k, menu_top + 3 * menu_row + 3 * k,
+                                layout.menu.x1 - 10 * k, menu_top + 4 * menu_row - 3 * k});
+  const float render_menu_left =
+      std::max(8 * k, std::min(render_left, width - 8 * k - MENU_WIDTH * k));
+  layout.render_menu = {render_menu_left, menu_bottom - 8 * k - 2 * menu_row,
+                        render_menu_left + MENU_WIDTH * k, menu_bottom};
+  const float render_top = layout.render_menu.y0 + 4 * k;
+  constexpr std::array<BarItem, 4> render_cells{BarItem::RenderQ360, BarItem::RenderQ480,
+                                                BarItem::RenderQ720, BarItem::RenderQ1080};
+  for (std::size_t i = 0; i < render_cells.size(); ++i)
+  {
+    const float x =
+        layout.render_menu.x0 + (MENU_LABEL + MENU_CELL * static_cast<float>(i)) * k;
+    place(render_cells[i], {x, render_top, x + MENU_CELL * k, render_top + menu_row});
+  }
+  place(BarItem::RenderAs,
+        {layout.render_menu.x0 + 10 * k, render_top + menu_row + 3 * k,
+         layout.render_menu.x1 - 10 * k, render_top + 2 * menu_row - 3 * k});
+  return layout;
+}
+
+BarView Bar()
+{
+  BarView view;
+  if (!s_controls || SkipDrawTest() >= 0)
+    return view;
+  SaveOverlaySettingIfChanged();
+  PointerState pointer;
+  std::string note;
+  double note_ms = 0;
+  {
+    std::lock_guard lock(s_bar_mutex);
+    pointer = s_pointer;
+    note = s_clip_note;
+    note_ms = s_clip_note_ms;
+  }
+  view.ended = s_ended;
+  view.seeking = s_ui_seeking;
+  view.seek_percent = s_ui_seek_percent;
+  view.clip_shown = ReplayClip::Available();
+  view.clip_menu = pointer.clip_menu;
+  view.overlay_menu = pointer.overlay_menu;
+  view.render_menu = pointer.render_menu;
+  view.clip_render = s_clip_render;
+  view.render_resolution = s_render_resolution;
+  view.clip_small = s_clip_small;
+  view.clip_naming = s_clip_naming;
+  view.clip_length = s_clip_length;
+  view.clip_resolution = s_clip_resolution;
+  view.clip_busy = s_clip_busy;
+  view.clip_percent = s_clip_percent;
+  if (BarClockMs() - note_ms < CLIP_NOTE_MS)
+    view.clip_note = std::move(note);
+  const bool kept = pointer.dragging || pointer.over_panel || view.ended || view.seeking ||
+                    view.clip_menu || view.overlay_menu || view.render_menu || view.clip_busy ||
+                    !view.clip_note.empty();
+  const double idle = BarClockMs() - pointer.woke_ms;
+  view.alpha = kept || idle < BAR_SHOWN_MS ?
+                   1.0f :
+                   static_cast<float>(std::clamp(1.0 - (idle - BAR_SHOWN_MS) / BAR_FADE_MS, 0.0,
+                                                 1.0));
+  view.on = view.alpha > 0;
+  view.position = s_ui_position;
+  view.total = s_ui_total;
+  view.paused = s_paused;
+  view.hover = pointer.hover;
+  view.pressed = pointer.pressed;
+  view.dragging = pointer.dragging;
+  view.drag = pointer.drag;
+  view.pointer_x = pointer.x;
+  view.pointer_y = pointer.y;
+  view.hover_ms = BarClockMs() - pointer.hover_since_ms;
+  return view;
+}
+
+void PointerAt(float x, float y, float width, float height, bool over, bool down)
+{
+  if (!s_controls || width <= 0 || height <= 0)
+    return;
+  const BarLayout layout = LayoutBar(width, height);
+  std::lock_guard lock(s_bar_mutex);
+  const bool inside = over && x >= 0 && y >= 0 && x < width && y < height;
+  const float fx = x / width, fy = y / height;
+  const bool moved =
+      inside && (std::abs(fx - s_pointer.x) > BAR_MOVE || std::abs(fy - s_pointer.y) > BAR_MOVE);
+  if (moved)
+    s_pointer.woke_ms = BarClockMs();
+  if (inside || s_pointer.dragging)
+  {
+    s_pointer.x = fx;
+    s_pointer.y = fy;
+  }
+  else
+  {
+    s_pointer.x = -1;
+    s_pointer.y = -1;
+  }
+  s_pointer.over_panel =
+      inside && (layout.panel.Has(x, y) || (s_pointer.clip_menu && layout.menu.Has(x, y)) ||
+                 (s_pointer.overlay_menu && layout.overlay_menu.Has(x, y)) ||
+                 (s_pointer.render_menu && layout.render_menu.Has(x, y)));
+  const BarItem hover = inside ? ItemAt(layout, x, y, s_pointer.clip_menu, s_pointer.overlay_menu,
+                                        s_pointer.render_menu) :
+                                 BarItem::None;
+  if (hover != s_pointer.hover || moved)
+    s_pointer.hover_since_ms = BarClockMs();
+  s_pointer.hover = hover;
+  if (!s_pointer.dragging)
+    return;
+  s_pointer.drag = TrackFraction(layout, x);
+  s_pointer.woke_ms = BarClockMs();
+  if (!down)
+    FinishDrag();
+}
+
+BarItem PointerDown(float x, float y, float width, float height)
+{
+  if (!s_controls || SkipDrawTest() >= 0 || width <= 0 || height <= 0)
+    return BarItem::None;
+  const BarLayout layout = LayoutBar(width, height);
+  const bool busy = s_clip_busy;
+  BarItem item = BarItem::None;
+  bool save_setting = false;
+  {
+    std::lock_guard lock(s_bar_mutex);
+    const bool menu = s_pointer.clip_menu;
+    const bool overlays = s_pointer.overlay_menu;
+    const bool renders = s_pointer.render_menu;
+    item = ItemAt(layout, x, y, menu, overlays, renders);
+    s_pointer.woke_ms = BarClockMs();
+    s_pointer.hover_since_ms = HOVER_SPENT_MS;
+    s_pointer.clip_menu = false;
+    s_pointer.overlay_menu = false;
+    s_pointer.render_menu = false;
+    if (busy)
+    {
+      if (item == (s_clip_render ? BarItem::Render : BarItem::Clip))
+        s_clip_cancel = true;
+      return item == BarItem::None ? BarItem::None : BarItem::Clip;
+    }
+    s_pointer.pressed = item;
+    switch (item)
+    {
+    case BarItem::Scrubber:
+      s_pointer.dragging = true;
+      s_pointer.drag = TrackFraction(layout, x);
+      break;
+    case BarItem::Clip:
+      s_pointer.clip_menu = !menu;
+      break;
+    case BarItem::Overlays:
+      s_pointer.overlay_menu = !overlays;
+      break;
+    case BarItem::Hitboxes:
+    case BarItem::Hurtboxes:
+    case BarItem::Ecb:
+    case BarItem::Names:
+    case BarItem::Angles:
+      s_pointer.overlay_menu = true;
+      break;
+    case BarItem::ClipSmall:
+      s_clip_small = !s_clip_small;
+      s_pointer.clip_menu = true;
+      save_setting = true;
+      break;
+    case BarItem::Clip10:
+    case BarItem::Clip20:
+    case BarItem::Clip30:
+      s_clip_length = item == BarItem::Clip10 ? 10 : item == BarItem::Clip20 ? 20 : 30;
+      s_pointer.clip_menu = true;
+      save_setting = true;
+      break;
+    case BarItem::ClipQ360:
+    case BarItem::ClipQ480:
+    case BarItem::ClipQ720:
+    case BarItem::ClipQ1080:
+      s_clip_resolution = item == BarItem::ClipQ360 ? 360 :
+                       item == BarItem::ClipQ480 ? 480 :
+                       item == BarItem::ClipQ720 ? 720 :
+                                                   1080;
+      s_pointer.clip_menu = true;
+      save_setting = true;
+      break;
+    case BarItem::ClipRenderAs:
+      s_clip_request = CLIP_REQUEST_CLIP;
+      break;
+    case BarItem::Render:
+      s_pointer.render_menu = !renders;
+      break;
+    case BarItem::RenderQ360:
+    case BarItem::RenderQ480:
+    case BarItem::RenderQ720:
+    case BarItem::RenderQ1080:
+      s_render_resolution = item == BarItem::RenderQ360 ? 360 :
+                            item == BarItem::RenderQ480 ? 480 :
+                            item == BarItem::RenderQ720 ? 720 :
+                                                          1080;
+      s_pointer.render_menu = true;
+      save_setting = true;
+      break;
+    case BarItem::RenderAs:
+      s_clip_request = CLIP_REQUEST_RENDER;
+      break;
+    default:
+      break;
+    }
+  }
+  if (save_setting)
+    SaveClipSetting();
+  if (item == BarItem::Names)
+    Online::ToggleHudNames();
+  switch (item)
+  {
+  case BarItem::Back10:
+    Press(Control::Back10);
+    break;
+  case BarItem::StepBack:
+    Press(Control::Back);
+    break;
+  case BarItem::Play:
+    Press(Control::PlayPause);
+    break;
+  case BarItem::StepForward:
+    Press(Control::Forward);
+    break;
+  case BarItem::Ahead10:
+    Press(Control::Ahead10);
+    break;
+  default:
+    break;
+  }
+  return item;
+}
+
+void PointerUp(float x, float width, float height)
+{
+  if (width <= 0 || height <= 0)
+    return;
+  const BarLayout layout = LayoutBar(width, height);
+  std::lock_guard lock(s_bar_mutex);
+  if (s_pointer.dragging)
+  {
+    s_pointer.drag = TrackFraction(layout, x);
+    FinishDrag();
+  }
+  s_pointer.pressed = BarItem::None;
+}
+
 void Hold(const Core::CPUThreadGuard& guard)
 {
   Core::System& system = guard.GetSystem();
   const int now = s_clock;
+  ++s_boundaries;
   const bool live = s_pending && s_phase == Phase::Playing && s_lifted_at >= 0 &&
                     !LoadCover::Active();
   s_controls = live;
   if (!live)
   {
+    TraceAfterEnd(AfterEnd::Boundary);
     s_paused = false;
     s_steps = 0;
     s_backs = 0;
-    s_target = -1;
-    if (std::exchange(s_rewinding, false))
-      Rollback::SetResimulating(false);
+    s_seek = -1;
+    s_jump = 0;
+    ClipAbort();
+    StopRun();
     SyncThrottle();
     SyncQuiet(system, false);
     ++s_clock;
     return;
   }
-  SyncQuiet(system, s_paused || s_rewinding || s_backs > 0);
-  if (now % KEYFRAME_EVERY == 0)
+  const bool testing = SkipDrawTest() >= 0;
+  const bool starting = s_start < 0;
+  if (starting)
+    SaveStart(system, now, testing);
+  if (testing)
+    ReplaySeekStats::Mark(system, now - s_start);
+  SyncQuiet(system, testing || s_paused || s_rewinding || s_backs > 0 || ClipQuiet());
+  if (starting || now % KEYFRAME_EVERY == 0)
     SaveKeyframe(system, now);
+  if (s_ended && !s_end_held)
+  {
+    s_end = now;
+    if (s_target >= 0)
+    {
+      StopRun();
+      s_seek = now - 1;
+      s_paused = false;
+    }
+    else
+    {
+      s_end_held = true;
+      s_paused = true;
+    }
+  }
+  s_ui_position = std::max(now - s_start, 0);
+  s_ui_total = s_end >= 0 ? s_end - s_start : std::max(s_total, now - s_start);
+  if (s_clip_stage == ClipStage::Rewind && s_clip_cancel.exchange(false))
+  {
+    s_paused = true;
+    s_seek = s_clip_return;
+    ClipEnd("Clipping canceled");
+  }
+  if (const int request = TakeRequest(now); request >= 0)
+  {
+    StopRun();
+    if (Seek(system, request, now))
+    {
+      SyncThrottle();
+      return;
+    }
+  }
   if (s_target >= 0)
   {
     if (now + 1 < s_target)
     {
+      s_skip_draws = s_target - now > DRAWN_TAIL_FRAMES && !s_stop_coming;
+      s_run_drawn += s_skip_draws ? 0 : 1;
+      ShowRun(now);
       ++s_clock;
       return;
     }
+    s_skip_draws = false;
     if (now + 1 == s_target)
     {
       s_rewinding = false;
@@ -839,20 +2333,64 @@ void Hold(const Core::CPUThreadGuard& guard)
       ++s_clock;
       return;
     }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Replay seek: frame {} reached from {} at frame {}: {} frames ({} with "
+                   "drawing), load {:.1f} ms, {:.0f} ms in all",
+                   s_target - s_start, s_run_source, s_run_from - s_start, s_target - s_run_from,
+                   s_run_drawn + 1, s_run_load_ms,
+                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                             s_run_started)
+                       .count());
     s_target = -1;
+    if (s_paused)
+      Brawl::HitboxView::Refresh(GuardMemory(guard));
   }
+  s_ui_seeking = false;
+  if (s_clip_stage == ClipStage::Rewind)
+    ClipRecord(system, now);
+  if (s_clip_stage == ClipStage::Record)
+    ClipRecordStep(now);
   SyncThrottle();
-  WaitWhilePaused(system);
-  SyncQuiet(system, s_paused || s_backs > 0);
-  if (const int backs = s_backs.exchange(0); backs > 0)
+  for (;;)
   {
-    if (Rewind(system, now - backs))
-      return;
+    WaitWhilePaused(system);
+    if (s_clip_stage == ClipStage::Again)
+    {
+      if (ClipRewind(system, now))
+      {
+        SyncThrottle();
+        return;
+      }
+      ClipEnd("Clip failed: the replay couldn't be rewound");
+      continue;
+    }
+    if (s_clip_stage == ClipStage::Named)
+    {
+      if (ClipStart(system, now))
+      {
+        SyncThrottle();
+        return;
+      }
+      continue;
+    }
+    const int clip_request = s_clip_request.exchange(0);
+    if (clip_request <= 0)
+      break;
+    ClipAsk(now, clip_request == CLIP_REQUEST_RENDER);
   }
-  else if (s_steps > 0)
+  SyncQuiet(system, testing || s_paused || s_backs > 0 || ClipQuiet());
+  int wanted = TakeRequest(now);
+  if (const int backs = s_backs.exchange(0); backs > 0 && wanted < 0)
+    wanted = std::max(now - backs, 0);
+  if (wanted >= 0 && Seek(system, wanted, now))
   {
+    SyncThrottle();
+    return;
+  }
+  if (s_ended)
+    return;
+  if (s_steps > 0)
     --s_steps;
-  }
   ++s_clock;
 }
 }

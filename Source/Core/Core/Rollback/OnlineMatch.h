@@ -49,6 +49,7 @@ void OnScreenRefresh(const std::function<Orca::Net::Pad(int local_seat)>& local_
 void OnEarlyRead(const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
                  double ms_after_boundary);
 bool EarlyReadWanted();
+int IdleDepth();
 
 constexpr int KEYFRAME_FRESH_FRAMES = 30 * 60;
 

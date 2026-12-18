@@ -470,13 +470,34 @@ bool ResultsVerified()
   return Builtin().Active() && Builtin().Describe().results;
 }
 
-void ReadResultsFrame(const Core::CPUThreadGuard& guard, int frame)
+namespace
+{
+void NoteFightEdge(const GuestMemory& memory, const Reading& reading, int frame,
+                   bool resimulating)
+{
+  constexpr int MOST_FIGHT_EDGE_NOTES = 400;
+  static Reading::Scene s_scene_before = Reading::Scene::Other;
+  static int s_notes = 0;
+  const bool fight = reading.scene == Reading::Scene::Fight;
+  const bool fight_before = s_scene_before == Reading::Scene::Fight;
+  s_scene_before = reading.scene;
+  if (fight == fight_before || s_notes >= MOST_FIGHT_EDGE_NOTES)
+    return;
+  ++s_notes;
+  NOTICE_LOG_FMT(ROLLBACK, "Results: {} the fight at frame {}{}: {}",
+                 fight ? "entered" : "left", frame, resimulating ? " (re-run)" : "",
+                 DescribeSceneRead(memory));
+}
+}
+
+void ReadResultsFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
 {
   if (!ResultsVerified())
     return;
   GuardMemory memory(guard);
   const Orca::Mod::ModInfo* mod = Orca::Mod::ActiveMod();
   Reading reading = ReadResults(memory, mod ? mod->manifest.ranked_rules : std::nullopt);
+  NoteFightEdge(memory, reading, frame, resimulating);
   if (Builtin().Describe().ruleset != Orca::Engine::Ruleset::None)
   {
     if (const auto header = SetBlock::ReadHeader(memory);

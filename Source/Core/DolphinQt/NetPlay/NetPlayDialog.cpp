@@ -31,8 +31,11 @@
 #include <QTableWidget>
 #include <QTextBrowser>
 #include <QTimer>
+#include <QUrl>
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <set>
 #include <utility>
 
@@ -42,6 +45,7 @@
 
 #include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
+#include "Core/Orca/Session/Online.h"
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
 #include "Common/TraversalClient.h"
@@ -155,7 +159,7 @@ void NetPlayDialog::CreateMainLayout()
   m_rollback_box = new QSpinBox;
   m_rollback_box->setMinimum(1);
   m_rollback_box->setMaximum(10);
-  m_rollback_box->setValue(5);
+  m_rollback_box->setValue(7);
   m_rollback_box->setToolTip(
       tr("How many frames the game may guess ahead of the other players' inputs before it pauses "
          "to wait for them.\nLower: The game pauses during ping spikes to ensure "
@@ -170,12 +174,13 @@ void NetPlayDialog::CreateMainLayout()
       tr("The lowest input delay that anyone in the room plays at. Set by the host."));
   m_buffer_label = new QLabel(tr("Min Buffer Frames:"));
   m_buffer_label->setToolTip(m_buffer_size_box->toolTip());
+  m_buffer_size_box->setHidden(true);
+  m_buffer_label->setHidden(true);
   m_own_buffer_box = new QSpinBox;
   m_own_buffer_box->setMinimum(1);
   m_own_buffer_box->setMaximum(12);
   m_own_buffer_box->setToolTip(
-      tr("Your own input delay. You play at this or the room's Min Buffer Frames, whichever is "
-         "higher. A higher buffer means fewer rollbacks, but more delay."));
+      tr("Your own input delay. A higher buffer means fewer rollbacks, but more delay."));
   m_own_buffer_label = new QLabel(tr("My Buffer Frames:"));
   m_own_buffer_label->setToolTip(m_own_buffer_box->toolTip());
   m_overrides_button = new QPushButton(tr("Overrides"));
@@ -183,9 +188,9 @@ void NetPlayDialog::CreateMainLayout()
   m_overrides_dialog->setWindowTitle(tr("Overrides"));
   m_overrides_check = new QCheckBox(tr("Override automatic settings"));
   m_overrides_check->setToolTip(
-      tr("Off: Rollback Frames starts at 5, and each player's buffer is calculated from their ping "
-         "when the game starts.\nOn: The numbers below are used.\nRollback Frames and Min Buffer "
-         "Frames are set by the host."));
+      tr("Off: Rollback Frames starts at 7, and each player's buffer is calculated from their ping "
+         "when the game starts.\nOn: The numbers below are used.\nRollback Frames is set by the "
+         "host."));
   m_auto_mode_label = new QLabel(tr("Auto Buffer Frames:"));
   m_auto_mode_box = new QComboBox;
   m_auto_mode_box->addItem(tr("High"));
@@ -197,15 +202,15 @@ void NetPlayDialog::CreateMainLayout()
          "124-173ms, 5 / 174-233ms, 6. The fewest rollbacks; best for weaker PCs.\nAverage: "
          "<74ms, 2 / 74-123ms, 3 / 124-173ms, 4 / 174-233ms, 5.\nLow: <134ms, 2 / 134-166ms, "
          "3 / 167-200ms, 4 / 201-233ms, 5. The least delay and the most rollbacks; strong PC "
-         "recommended.\n234ms+: Add 1 frame per 33ms."
-         "\nNever goes below the room's Min Buffer Frames."));
+         "recommended.\n234ms+: Add 1 frame per 33ms."));
   m_auto_mode_label->setToolTip(m_auto_mode_box->toolTip());
   {
     auto* form = new QFormLayout;
     form->addRow(m_overrides_check);
     form->addRow(m_auto_mode_label, m_auto_mode_box);
     form->addRow(m_rollback_label, m_rollback_box);
-    form->addRow(m_buffer_label, m_buffer_size_box);
+    m_buffer_size_box->setParent(m_overrides_dialog);
+    m_buffer_label->setParent(m_overrides_dialog);
     form->addRow(m_own_buffer_label, m_own_buffer_box);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
     connect(buttons, &QDialogButtonBox::rejected, m_overrides_dialog, &QDialog::reject);
@@ -573,6 +578,45 @@ void NetPlayDialog::OnIndexAdded(bool success, const std::string error)
 void NetPlayDialog::OnIndexRefreshFailed(const std::string error)
 {
   DisplayMessage(QString::fromStdString(error), "red");
+}
+
+static QString WatchNames()
+{
+  constexpr qsizetype MAX_NAME_POINTS = 24;
+  const auto client = Settings::Instance().GetNetPlayClient();
+  if (!client)
+    return {};
+  std::map<NetPlay::PlayerId, std::string> names;
+  for (const NetPlay::Player* player : client->GetPlayers())
+    names[player->pid] = player->name;
+  const NetPlay::PadMappingArray& pads = client->GetPadMapping();
+  int host_port = -1;
+  for (size_t port = 0; port < pads.size() && host_port < 0; ++port)
+  {
+    if (pads[port] == 1)
+      host_port = static_cast<int>(port);
+  }
+  for (size_t port = 0; port < pads.size() && host_port < 0; ++port)
+  {
+    if (pads[port] == 0 || !names.contains(pads[port]))
+      host_port = static_cast<int>(port);
+  }
+  std::set<NetPlay::PlayerId> placed;
+  QStringList fields;
+  for (size_t port = 0; port < pads.size(); ++port)
+  {
+    const NetPlay::PlayerId pid = static_cast<int>(port) == host_port ? 1 : pads[port];
+    const auto name = names.find(pid);
+    if (pid == 0 || name == names.end() || name->second.empty() || !placed.insert(pid).second)
+      continue;
+    QList<uint> points = QString::fromStdString(name->second).toUcs4();
+    if (points.size() > MAX_NAME_POINTS)
+      points.resize(MAX_NAME_POINTS);
+    const QString shown =
+        QString::fromUcs4(reinterpret_cast<const char32_t*>(points.constData()), points.size());
+    fields << QString::number(port) << QString::fromLatin1(QUrl::toPercentEncoding(shown));
+  }
+  return fields.join(QLatin1Char(' '));
 }
 
 static int PlayersWithPorts()
@@ -1000,8 +1044,36 @@ void NetPlayDialog::DisplayMessage(const QString& msg, const std::string& color,
   });
 }
 
+static const std::string TRAINING_SHARE_MARK = "#subspace-training# ";
+
+void NetPlayDialog::ShareTrainingShapes()
+{
+}
+
 void NetPlayDialog::AppendChat(const std::string& msg)
 {
+  if (const std::size_t mark_at = msg.find(TRAINING_SHARE_MARK); mark_at != std::string::npos)
+  {
+    const QStringList words =
+        QString::fromStdString(msg.substr(mark_at + TRAINING_SHARE_MARK.size()))
+            .trimmed()
+            .split(QLatin1Char(' '));
+    static const QStringList SHAPES{QStringLiteral("hitboxes"), QStringLiteral("hurtboxes"),
+                                    QStringLiteral("ecb"), QStringLiteral("angles")};
+    const bool known = words.size() == 2 && SHAPES.contains(words[0]) &&
+                       (words[1] == QStringLiteral("0") || words[1] == QStringLiteral("1"));
+    if (words.size() == 1 && words[0] == QStringLiteral("sync"))
+      QueueOnObject(this, [this] { ShareTrainingShapes(); });
+    if (known)
+    {
+      const QByteArray command = QStringLiteral("%1 %2\n").arg(words[0], words[1]).toUtf8();
+      QueueOnObject(this, [this, command] {
+        if (m_orca_process && m_orca_process->state() == QProcess::Running)
+          m_orca_process->write(command);
+      });
+    }
+    return;
+  }
   DisplayMessage(QString::fromStdString(msg), "");
   QApplication::alert(this);
 }
@@ -1171,13 +1243,6 @@ void NetPlayDialog::OnPadBufferChanged(u32 buffer)
     const QSignalBlocker blocker(m_buffer_size_box);
     m_buffer_size_box->setValue(buffer);
   });
-  if (static_cast<int>(buffer) != m_buffer_size)
-  {
-    DisplayMessage(m_host_input_authority ? tr("Max buffer size changed to %1").arg(buffer) :
-                                            tr("Minimum buffer changed to %1").arg(buffer),
-                   "darkcyan");
-  }
-
   m_buffer_size = static_cast<int>(buffer);
 
   QueueOnObject(this, [this] {
@@ -1193,7 +1258,7 @@ int NetPlayDialog::AutoReduction() const
 
 int NetPlayDialog::AutoFloor() const
 {
-  return m_host_input_authority ? 1 : std::clamp(m_buffer_size, 1, 12);
+  return 1;
 }
 
 void NetPlayDialog::ApplyOverrides()
@@ -1202,13 +1267,12 @@ void NetPlayDialog::ApplyOverrides()
   if (const auto server = Settings::Instance().GetNetPlayServer())
   {
     const int frames =
-        overrides ? std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_ROLLBACK), 1, 10) : 5;
+        overrides ? std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_ROLLBACK), 1, 10) : 7;
     ShowRollback(frames, overrides);
     server->AdjustRollbackFrames(static_cast<unsigned int>(frames), overrides);
     if (!m_host_input_authority)
     {
-      const int min_buffer =
-          overrides ? std::clamp(static_cast<int>(Config::Get(Config::NETPLAY_BUFFER_SIZE)), 1, 12) : 1;
+      const int min_buffer = 1;
       {
         const QSignalBlocker blocker(m_buffer_size_box);
         m_buffer_size_box->setValue(min_buffer);
@@ -1300,7 +1364,7 @@ void NetPlayDialog::SendOrcaRollback()
 
 int NetPlayDialog::OwnBuffer() const
 {
-  return std::clamp(std::max(m_own_buffer_box->value(), m_buffer_size), 1, 12);
+  return std::clamp(m_own_buffer_box->value(), 1, 12);
 }
 
 void NetPlayDialog::SendOrcaBuffer()
@@ -1328,7 +1392,8 @@ void NetPlayDialog::SendOrcaShowPing(bool force)
     *sent = value;
     m_orca_process->write(QStringLiteral("%1 %2\n").arg(QLatin1String(command)).arg(value).toUtf8());
   };
-  send("ping", Config::Get(Config::NETPLAY_SUBSPACE_PING_DISPLAY) == 1 ? 1 : 0, &m_orca_ping_sent);
+  send("ping", std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_PING_DISPLAY), 0, 2),
+       &m_orca_ping_sent);
   send("names", std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4),
        &m_orca_names_sent);
   send("cornersprite", Config::Get(Config::NETPLAY_SUBSPACE_CORNER_SPRITE) ? 1 : 0,
@@ -1340,6 +1405,28 @@ void NetPlayDialog::SendOrcaShowPing(bool force)
        &m_orca_corner_ping_sent);
   send("stallraise", Config::Get(Config::NETPLAY_SUBSPACE_STALL_RAISE) ? 1 : 0,
        &m_orca_stall_raise_sent);
+  const auto room_client = Settings::Instance().GetNetPlayClient();
+  const auto share = [&](const char* shape, const Config::Info<bool>& setting, int* sent) {
+    const int value = Config::Get(setting) ? 1 : 0;
+    const bool changed = value != *sent;
+    send(shape, value, sent);
+    if (room_client && m_orca_training_owner && !force && changed)
+    {
+      room_client->SendChatMessage(TRAINING_SHARE_MARK + std::string(shape) +
+                                   (value == 1 ? " 1" : " 0"));
+    }
+  };
+  share("hitboxes", Config::NETPLAY_SUBSPACE_SHOW_HITBOXES, &m_orca_hitboxes_sent);
+  share("hurtboxes", Config::NETPLAY_SUBSPACE_SHOW_HURTBOXES, &m_orca_hurtboxes_sent);
+  share("ecb", Config::NETPLAY_SUBSPACE_SHOW_ECB, &m_orca_ecb_sent);
+  share("angles", Config::NETPLAY_SUBSPACE_SHOW_HITBOX_ANGLES, &m_orca_angles_sent);
+  send("hitboxopacity", std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HITBOX_OPACITY), 0, 100),
+       &m_orca_hitbox_opacity_sent);
+  send("hurtboxopacity",
+       std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HURTBOX_OPACITY), 0, 100),
+       &m_orca_hurtbox_opacity_sent);
+  send("ecbopacity", std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_ECB_OPACITY), 0, 100),
+       &m_orca_ecb_opacity_sent);
 }
 
 void NetPlayDialog::SendOrcaVolume(bool force)
@@ -1396,15 +1483,15 @@ void NetPlayDialog::OnHostInputAuthorityChanged(bool enabled)
     {
       m_buffer_size_box->setEnabled(enable_buffer);
       m_buffer_label->setEnabled(enable_buffer);
-      m_buffer_size_box->setHidden(false);
-      m_buffer_label->setHidden(false);
+      m_buffer_size_box->setHidden(true);
+      m_buffer_label->setHidden(true);
     }
     else
     {
       m_buffer_size_box->setEnabled(true);
       m_buffer_label->setEnabled(true);
-      m_buffer_size_box->setHidden(!enable_buffer);
-      m_buffer_label->setHidden(!enable_buffer);
+      m_buffer_size_box->setHidden(true);
+      m_buffer_label->setHidden(true);
     }
 
     m_buffer_label->setText(enabled ? tr("Max Buffer:") : tr("Min Buffer Frames:"));
@@ -1835,6 +1922,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     env.insert(QStringLiteral("ORCA_FRIENDS_HOST"), QStringLiteral("1"));
   env.remove(QStringLiteral("ORCA_REPLAY_SOURCE"));
   env.remove(QStringLiteral("ORCA_REPLAY_ROOMS_ORIGIN"));
+  env.remove(QStringLiteral("ORCA_WATCH_NAMES"));
   if (launch.watching)
   {
     QString watch_url = QString::fromStdString(launch.site);
@@ -1844,6 +1932,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
                           QString::fromStdString(launch.ticket));
     env.insert(QStringLiteral("ORCA_REPLAY_SOURCE"), watch_url);
     env.insert(QStringLiteral("ORCA_REPLAY_ROOMS_ORIGIN"), QString::fromStdString(launch.site));
+    env.insert(QStringLiteral("ORCA_WATCH_NAMES"), WatchNames());
   }
   env.insert(QStringLiteral("ORCA_NAME"), QString::fromStdString(launch.name).left(32));
   // The host's GameCube port: every game in the room maps seats to ports with it.
@@ -1888,7 +1977,8 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
 
   // The engine's output goes to Logs/orca-engine.log, and its "orca error <code> <sentence>" line,
   // if any, becomes the lobby's message when the game closes.
-  m_orca_log = std::make_unique<QFile>(OrcaEngine::NextLogPath());
+  m_orca_log_name = launch.watching ? OrcaEngine::PLAYBACK_LOG : OrcaEngine::GAME_LOG;
+  m_orca_log = std::make_unique<QFile>(OrcaEngine::NextLogPath(m_orca_log_name));
   if (!m_orca_log->open(QIODevice::WriteOnly | QIODevice::Append))
     m_orca_log.reset();
   m_orca_output.clear();
@@ -1917,6 +2007,38 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     {
       const QString line = QString::fromUtf8(m_orca_output.left(end)).trimmed();
       m_orca_output.remove(0, end + 1);
+      if (line.startsWith(QStringLiteral("orca training-owner ")))
+      {
+        m_orca_training_owner = line.endsWith(QLatin1Char('1'));
+        ShareTrainingShapes();
+        continue;
+      }
+      if (line.startsWith(QStringLiteral("orca training-pad ")))
+      {
+        const QStringList words = line.split(QLatin1Char(' '));
+        const int value = words.size() == 4 ? words[3].toInt() : -1;
+        int* const sent = words.size() != 4                       ? nullptr :
+                          words[2] == QStringLiteral("hitboxes")  ? &m_orca_hitboxes_sent :
+                          words[2] == QStringLiteral("hurtboxes") ? &m_orca_hurtboxes_sent :
+                          words[2] == QStringLiteral("ecb")       ? &m_orca_ecb_sent :
+                          words[2] == QStringLiteral("angles")    ? &m_orca_angles_sent :
+                                                                    nullptr;
+        if (sent && (value == 0 || value == 1))
+        {
+          *sent = value;
+          Orca::Online::SaveTrainingLine(
+              QStringLiteral("orca training %1 %2").arg(words[2]).arg(value).toStdString());
+        }
+        continue;
+      }
+      if (Orca::Online::SaveTrainingLine(line.toStdString()))
+      {
+        const QString shared = line.mid(QStringLiteral("orca training ").size());
+        const auto client = Settings::Instance().GetNetPlayClient();
+        if (client && m_orca_training_owner)
+          client->SendChatMessage(TRAINING_SHARE_MARK + shared.toStdString());
+        continue;
+      }
       // "orca error <code> <sentence>"
       if (line.startsWith(QStringLiteral("orca error ")))
       {
@@ -1958,9 +2080,10 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     else if (!m_orca_error.isEmpty())
       DisplayMessage(tr("Game window closed."), "");
     else if (code != 0)
-      DisplayMessage(tr("Your game closed (exit code %1). Details: User\\Logs\\orca-engine.log in "
-                        "your Subspace folder.")
-                         .arg(code),
+      DisplayMessage(tr("Your game closed (exit code %1). Details: User\\Logs\\%2.log in your "
+                        "Subspace folder.")
+                         .arg(code)
+                         .arg(m_orca_log_name),
                      "red");
     else
       DisplayMessage(tr("Game window closed."), "");
@@ -1985,6 +2108,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   // Dolphin's volume once the game starts, then whenever it changes (Options > Configuration >
   // Audio, the volume hotkeys): the copied Dolphin.ini may not have the newest yet.
   connect(m_orca_process, &QProcess::started, this, [this] {
+    m_orca_training_owner = false;
     SendOrcaVolume(true);
     SendOrcaMusic(true);
     SendOrcaVoices(true);

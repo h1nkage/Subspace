@@ -122,6 +122,7 @@
 #include "DolphinQt/QtUtils/RunOnObject.h"
 #include "DolphinQt/QtUtils/WindowActivationEventFilter.h"
 #include "DolphinQt/RenderWidget.h"
+#include "DolphinQt/ReplayBrowser.h"
 #include "DolphinQt/ResourcePackManager.h"
 #include "DolphinQt/Resources.h"
 #include "DolphinQt/RiivolutionBootWidget.h"
@@ -714,7 +715,18 @@ void MainWindow::ConnectToolBar()
 {
   addToolBar(m_tool_bar);
 
-  connect(m_tool_bar, &ToolBar::OpenPressed, this, &MainWindow::Open);
+  connect(m_tool_bar, &ToolBar::OpenPressed, this, [this] {
+    if (m_replay_browser && m_stack->currentWidget() == m_replay_browser)
+      m_stack->setCurrentWidget(m_game_page);
+    else
+      Open();
+  });
+  connect(m_tool_bar, &ToolBar::ReplaysPressed, this, [this] {
+    if (m_rendering_to_main || !m_replay_browser)
+      return;
+    m_stack->setCurrentWidget(m_replay_browser);
+    m_replay_browser->Refresh();
+  });
   connect(m_tool_bar, &ToolBar::NetPlayPressed, this, &MainWindow::ShowNetPlaySetupDialog);
   connect(m_tool_bar, &ToolBar::FindMatchPressed, this, &MainWindow::ShowMatchDialog);
 
@@ -796,6 +808,14 @@ void MainWindow::ConnectStack()
   connect(&Settings::Instance(), &Settings::GameCountVisibilityChanged, update_spacing);
 
   m_stack->addWidget(widget);
+  m_game_page = widget;
+  m_replay_browser = new ReplayBrowser;
+  m_replay_browser->SetPlayAllowed([this] {
+    return Core::GetState(m_system) == Core::State::Uninitialized &&
+           !Settings::Instance().GetNetPlayClient() && !Settings::Instance().GetNetPlayServer() &&
+           !(m_match_dialog && m_match_dialog->isVisible());
+  });
+  m_stack->addWidget(m_replay_browser);
 
   setCentralWidget(m_stack);
 
@@ -1302,6 +1322,7 @@ void MainWindow::ShowRenderWidget()
     // If we're rendering to main, add it to the stack and update our title when necessary.
     m_rendering_to_main = true;
 
+    m_page_before_render = m_stack->currentWidget();
     m_stack->setCurrentIndex(m_stack->addWidget(m_render_widget));
     connect(Host::GetInstance(), &Host::RequestTitle, this, &MainWindow::setWindowTitle);
     m_stack->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
@@ -1326,6 +1347,8 @@ void MainWindow::HideRenderWidget(bool reinit, bool is_exit)
     // Remove the widget from the stack and reparent it to nullptr, so that it can draw
     // itself in a new window if it wants. Disconnect the title updates.
     m_stack->removeWidget(m_render_widget);
+    if (m_page_before_render)
+      m_stack->setCurrentWidget(m_page_before_render);
     m_render_widget->setParent(nullptr);
     m_rendering_to_main = false;
     m_stack->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);

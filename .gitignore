@@ -56,3 +56,4 @@ CMakeUserPresets.json
 /vs-installer-logs/
 /Games/*
 !/Games/*.txt
+/Externals/FFmpeg-x264/

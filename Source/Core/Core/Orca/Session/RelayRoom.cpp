@@ -40,6 +40,7 @@
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/Session/Replay.h"
 #include "Core/Orca/Session/RoomResilience.h"
+#include "Core/Orca/Session/WifiStreaming.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Orca/UX/Probe.h"
@@ -1105,6 +1106,7 @@ bool DecodeDirectPacket(const std::string& payload, int slot, Packet* packet)
 struct RelayRoom::Impl
 {
   RoomOptions options;
+  std::optional<WifiStreaming> wifi;
   std::thread thread;
   std::atomic<bool> stop{false};
 
@@ -1536,7 +1538,10 @@ struct RelayRoom::Impl
     while (site.ends_with("/"))
       site.pop_back();
     if (start_thread)
+    {
+      wifi.emplace();
       thread = std::thread([this] { Run(); });
+    }
   }
 
   ~Impl()

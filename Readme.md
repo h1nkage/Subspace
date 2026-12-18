@@ -15,7 +15,9 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - [Zadig](https://zadig.akeo.ie/)
 - [Tutorial](https://dolphin-emu.org/docs/guides/how-use-official-gc-controller-adapter-wii-u/)
 
-**To build it yourself:** Download this source, then run `build-subspace.bat` to create the .exe (make sure you have Visual Studio 2026 with the "Desktop development with C++" workload).
+**To build it yourself:** Download this source, then run `build-subspace.bat` to create the .exe (make sure you have Visual Studio 2026 with the "Desktop development with C++" workload). See "Optional" section near end for instructions on incorporating ffmpeg.
+
+
 
 
 
@@ -30,17 +32,15 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - Moves stale in Training Mode [offline only]
 - Spectate rooms
 - With Friends Tournament Mode for 2/3 and 3/5 matches with built-in striking/bans/MK clause
+- View hitboxes/hurtboxes/angles/ECB anywhere offline, in Training Mode online (they're displayed to everyone in the room too); adjustable using in-game controls or hotkeys, and can be displayed in replays
 
 ### Replays
 - All games are automatically recorded and saved as .sse files and use an organized file system so you can easily find any game provided you have some idea of the month/day/year you played it, or even just who you played with
 - Easy to use: Simply double-click the .sse file to watch a replay--Subspace links itself to .sse files automatically
 - Replays are stored using the same method the Wii does, so they're extremely light on memory--meaning you won't run out of space for millions of years
-- Replays preserve your NetPlay Display Name
-- Controls:
-  - Frame advance: Right Arrow
-  - Frame rewind: Left Arrow
-  - Pause/resume: Spacebar
-  - Speed up: Tab
+- Replays preserve your NetPlay Display Name, in-game tag, game winner(s), stage, character colors, IRL date/time, in-game time, and stock counts
+- Full controls: +/-10 second skips, frame by frame, rendering to videos, clipping
+- See "Changes from Dolphin" for more info on replay storage
 
 ### QoL 
 - Custom controls on CSS (press Y), edit existing tags (Z), and toggle rumble (X) [NetPlay only]
@@ -68,14 +68,14 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 
 
 ## Changes From Dolphin
-- Simply drag your Brawl disc image into Subspace and you're ready to play--so easy! (You can still double-click to choose the file directory yourself if you'd like)
+- Simply drag your Brawl disc image into Subspace and you're ready to play--so easy! (You can still double-click to choose the file directory yourself if you'd like, or choose the filepath in Settings->Paths)
 - GameCube Controller Adapter is now the default option in Controller Settings
 - NetPlay button is now on the main menu
 - "Connection Type" now defaults to "Traversal Server"
 - "NetPlay" tab in Settings that lets you adjust all the new NetPlay displays/options
 - NetPlay Display Names/opponent connection indicators are now shown in-game; by default they are displayed below the damage HUD, but there are a few other cool options you can try. You can also turn them off entirely--they fade when the damage HUD fades and disappear when paused so they never get in the way
 - A player whose connection has been lost may rejoin if the host clicks "Start" again--no need to close the game window and restart (does not currently work mid-game)
-- Streamlined menu icons, including buttons linking to your Replays folder and NetPlay rooms
+- Full Replays/Renders/Clips submenus with lots of filter/organization options
 
 
 ## NetPlay/Rollback Limitations
@@ -84,7 +84,7 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 
 
 ## Future Plans
-- Linux support
+- Linux/Mac support
 - Wiimote + Nunchuk support
 - Allow disconnected player(s) to rejoin mid-game and not just on menus 
 - Fix bugs
@@ -97,12 +97,24 @@ Note: If you've never used a GameCube Controller USB Adapter on your computer, y
 - "Solo" modes (Classic, All-Star, etc.) only accept A presses on the CSS if there are 2 players (therefore, Training mode does not work); this glitch is NOT present for offline play--so you can still use Training Mode, or play Boss Battles by yourself if you really want to
 
 
+## Optional
+**For replay clips (FFmpeg + x264):** the build uses the folder `Externals\FFmpeg-x264\x64` when it exists. It is not part of this source (about 50 MB); without it the build still works, without the Clip button in replays. To create it:
+1. Get vcpkg into a folder whose path does not hold your Windows user name, since the libraries record the path they were built in: `git clone https://github.com/microsoft/vcpkg C:\vcpkg`, then run `C:\vcpkg\bootstrap-vcpkg.bat`.
+2. Create `C:\vcpkg\triplets\x64-windows-static-md-rel.cmake` with these four lines: `set(VCPKG_TARGET_ARCHITECTURE x64)`, `set(VCPKG_CRT_LINKAGE dynamic)`, `set(VCPKG_LIBRARY_LINKAGE static)`, `set(VCPKG_BUILD_TYPE release)`.
+3. Make a cut-down FFmpeg recipe, so only what clips use is built (the x264 and AAC encoders, the mp4 writer, file output): copy `C:\vcpkg\ports\ffmpeg` to `C:\vcpkg-overlay\ffmpeg`, and in its `portfile.cmake` add ` --disable-everything --enable-encoder=libx264 --enable-encoder=aac --enable-muxer=mp4 --enable-protocol=file` to the end of the first `set(OPTIONS "...")` line, inside the quotes. Without this step the build also works, with every codec included and `SubspaceNoGUI.exe` about 20 MB larger.
+4. In `C:\vcpkg` run `vcpkg install "ffmpeg[core,avcodec,avformat,swscale,swresample,x264,gpl]:x64-windows-static-md-rel" --overlay-ports=C:\vcpkg-overlay --no-binarycaching` (one time, a few minutes).
+5. Copy `include` and `lib` (without `lib\pkgconfig`) from `C:\vcpkg\installed\x64-windows-static-md-rel` into `Externals\FFmpeg-x264\x64`.
+6. Build Subspace, make a clip in a replay and check it plays: a piece missing from the cut-down build shows up when a clip is made, not when building.
+Last made on 2026-12-17 with FFmpeg 9.1 and x264 build 165.
+
+
 ## Credits/Licenses
 - **[Dolphin](https://github.com/dolphin-emu/dolphin)**: the emulator Subspace is built on.
 - **YouGame's Orca**: the rollback netcode Subspace is a fork of.
 - **[Brawlback](https://github.com/Brawlback-Team)**: Orca's first prototype was a fork of Brawlback's Dolphin rollback branch. Orca uses its Brawl memory addresses and findings, and one block in `Source/Core/Core/HW/Memmap.cpp` follows its code (credited there). Additional code built upon: Dual-core graphics FIFO, skipping-render register loads, texture memory (TMEM) rollback, EFB copying into game RAM, VI timing guard, snapshot memory skipping.
 - **[Brawlonline.net](https://github.com/sarahkittyy/brawlonline.net)**: Parts of the frame-end present code adapted, test code for TextureCacheBase::CopyEFBForPresent (unused for gameplay), ping ranges for auto buffer.
 - **Fonts:** [Liberation Serif](https://github.com/liberationfonts/liberation-fonts) (SIL Open Font License 1.1) and Roboto (Apache License 2.0); license files are in `Sys/Subspace/Fonts`.
+- **[FFmpeg](https://ffmpeg.org)** and **[x264](https://www.videolan.org/developers/x264.html)**: replay clips (mp4), when Subspace is built with `Externals\FFmpeg-x264`. FFmpeg (9.1, built with its GPL parts enabled) and x264 (build 165) are both used under the GNU General Public License, version 2 or later. The full license text is [LICENSES/GPL-2.0-or-later.txt](LICENSES/GPL-2.0-or-later.txt), which ships in the `Licenses` folder. Their source code: [ffmpeg.org](https://ffmpeg.org) (release 9.1) and [x264](https://www.videolan.org/developers/x264.html).
 - **License:** like Dolphin, GPL-2.0-or-later, with per-file SPDX tags; in aggregate the repository is GPLv3-compatible ([COPYING](COPYING), [LICENSES/](LICENSES)).
 
 Subspace is not affiliated with or endorsed by the Dolphin project, YouGame, Brawl Online (Project+ / Project Melee / P+ / PM), Brawlback, or Nintendo.

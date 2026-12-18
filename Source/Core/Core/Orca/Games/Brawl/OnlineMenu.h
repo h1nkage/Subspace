@@ -41,6 +41,7 @@ MenuState ReadMenuState(const GuestMemory& memory);
 std::optional<OnlinePick> PickForExitCode(u32 exit_code);
 
 std::string ReadSceneName(const GuestMemory& memory);
+std::string DescribeSceneRead(const GuestMemory& memory);
 
 class OnlineMenuReader
 {
@@ -90,6 +91,7 @@ private:
 void ResetFightHold();
 bool FightInProgress();
 bool InTraining();
+bool ReadTraining(const GuestMemory& memory);
 
 namespace FriendsMove
 {

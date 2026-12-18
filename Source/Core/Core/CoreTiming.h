@@ -173,6 +173,7 @@ public:
   void Throttle(const s64 target_cycle);
   void ThrottleForBoundary(const s64 target_cycle);
   double ThrottleSleptMs() const { return m_throttle_slept_ms; }
+  bool BoundaryPacing(TimePoint now) const;
 
   // May be used from CPU or GPU thread.
   void SleepUntil(TimePoint time_point);
@@ -254,6 +255,12 @@ private:
   std::atomic_bool m_throttled_after_presentation = false;
   DT m_max_throttle_skip_time{};
   double m_throttle_slept_ms = 0;
+  s64 m_last_boundary_throttle_ns = 0;
+  bool m_in_boundary_throttle = false;
+  u64 m_boundary_throttles = 0;
+  u64 m_inner_waits_skipped = 0;
+  u64 m_inner_waits_kept = 0;
+  double m_boundary_slept_ms = 0;
 };
 
 }  // namespace CoreTiming

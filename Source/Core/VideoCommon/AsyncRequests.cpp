@@ -3,6 +3,7 @@
 
 #include "VideoCommon/AsyncRequests.h"
 
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 #include "VideoCommon/Fifo.h"
@@ -43,6 +44,8 @@ void AsyncRequests::QueueEvent(Event&& event)
 
 void AsyncRequests::WaitForEmptyQueue()
 {
+  const Rollback::Diag::CrumbScope crumb("waiting for the video thread to answer a request",
+                                         "running the game (the video thread answered)");
   m_queue.WaitForEmpty();
 }
 

@@ -51,6 +51,7 @@
 #include "Core/Orca/Disc.h"
 #include "Core/Orca/DiscReport.h"
 #include "Core/Orca/DiscVerify.h"
+#include "Core/Orca/Games/Brawl/HitboxView.h"
 #include "Core/Orca/Launch.h"
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Perf.h"
@@ -63,6 +64,10 @@
 #include "Core/Rollback/Harness.h"
 #include "Core/Rollback/SessionPort.h"
 #include "Core/System.h"
+#ifdef SUBSPACE_CLIPS
+#include "Core/Orca/Games/Brawl/ReplayClip.h"
+#include "DolphinNoGUI/ClipWriter.h"
+#endif
 #include "DolphinNoGUI/Embed.h"
 #include "VideoCommon/Present.h"
 #include "VideoCommon/VideoBackendBase.h"
@@ -754,6 +759,7 @@ static int Run(const int argc, char* argv[], const Embed::Options& embed)
     else
       fmt::print(stderr, "Orca: SUBSPACE_STDIO=1 without --embed: the app's bridge is off\n");
   }
+  Orca::Brawl::HitboxView::SetToggleOutput(Embed::Out);
 
   // Read the existing JIT cache count only on its owning CPU thread, once per VI until the
   // first game presentation. Removing both hooks then leaves no per-frame diagnostic work.
@@ -922,6 +928,9 @@ int main(const int raw_argc, char* raw_argv[])
     return *report;
 
   Orca::BootPhase::Start();
+#ifdef SUBSPACE_CLIPS
+  Orca::UX::ReplayClip::SetFactory(&ClipWriter::Make);
+#endif
   // Windows: a C++ exception names itself on stderr as it is thrown, so a run it ends says why.
   Orca::CrashNote::InstallThrowReporter();
   // And so does a fault (an access violation, a failed assert): its module, offset and the

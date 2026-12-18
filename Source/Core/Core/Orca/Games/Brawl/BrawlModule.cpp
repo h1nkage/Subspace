@@ -26,7 +26,9 @@
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Games/Brawl/Results.h"
 #include "Core/Orca/Games/Brawl/StageCursors.h"
+#include "Core/Orca/Music.h"
 #include "Core/Orca/PanicDiag.h"
+#include "Core/Rollback/ReplayStream.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/UX/Kit.h"
 #include "Core/Orca/UX/LoadCover.h"
@@ -122,8 +124,8 @@ void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool 
   FriendsMove::Frame(guard, frame, resimulating, ports);
   FreshMove::Frame(guard, frame);
   RankedSet::Frame(guard, frame, resimulating);
-  RankedSet::HudFrame(guard, resimulating);
-  ReadResultsFrame(guard, frame);
+  RankedSet::HudFrame(guard, resimulating && !Rollback::ReplayStream::ProductMode());
+  ReadResultsFrame(guard, frame, resimulating);
   ReplayCapture::Frame(guard, frame, ports);
   if (!resimulating)
     ReplayPlayback::Frame(guard, frame);
@@ -144,11 +146,16 @@ void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool 
   if (!resimulating && Rules::ProfileRuleset() != Rules::Ruleset::None)
   {
     GuardMemory memory(guard);
-    StageCursors::Publish(BrawlStages::CursorView(memory, ports));
+    if (BrawlStages::Active(memory))
+      StageCursors::Publish(BrawlStages::CursorView(memory, ports));
+    else if (StageCursors::Current().on)
+      StageCursors::Publish({});
   }
   ProbeFrame(guard, frame);
   if (!resimulating)
     Orca::PanicDiag::NoteScene(guard, frame);
+  else if (Rollback::ReplayStream::ProductMode())
+    Orca::Music::NoteScene(ReadSceneName(GuardMemory(guard)));
   if (!resimulating)
   {
     for (const Orca::Events::PortInfo& p : ports)

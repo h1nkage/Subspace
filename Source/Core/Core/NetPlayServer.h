@@ -192,7 +192,7 @@ private:
   bool m_update_pings = false;
   u32 m_current_game = 0;
   unsigned int m_target_buffer_size = 0;
-  unsigned int m_rollback_frames = 5;
+  unsigned int m_rollback_frames = 7;
   bool m_rollback_chosen = false;
   PadMappingArray m_pad_map;
   GBAConfigArray m_gba_config;

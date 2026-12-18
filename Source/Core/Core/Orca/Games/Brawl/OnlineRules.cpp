@@ -70,6 +70,8 @@ constexpr u32 MANAGER_SCENE = 0x04;
 constexpr u32 SCENE_SELCHAR_TASK = 0x400;
 constexpr u32 TASK_AREAS = 0x44;
 constexpr u32 TASK_TEAM_BATTLE = 0x5C8;
+constexpr u32 TASK_RULES_STATE = 0x630;
+constexpr u32 RULES_STATE_OPEN = 1;
 constexpr u32 AREA_TEAM = 0x1C0;
 constexpr u32 AREA_HAND = 0x1A8;
 constexpr u32 AREA_KIND = 0x1B4;
@@ -543,6 +545,21 @@ u32 ReadCssArea(const GuestMemory& m, int port)
   const u32 task = m.Read32(scene + SCENE_SELCHAR_TASK);
   const u32 area_at = task + TASK_AREAS + 4 * static_cast<u32>(port);
   return Pointer(m, area_at) ? m.Read32(area_at) : 0;
+}
+
+bool CssRulesOpen(const GuestMemory& m)
+{
+  if (ReadSceneName(m) != SCENE_CSS || !Pointer(m, SCENE_MANAGER))
+    return false;
+  const u32 manager = m.Read32(SCENE_MANAGER);
+  if (!Pointer(m, manager + MANAGER_SCENE))
+    return false;
+  const u32 scene = m.Read32(manager + MANAGER_SCENE);
+  if (!Pointer(m, scene + SCENE_SELCHAR_TASK))
+    return false;
+  const u32 task = m.Read32(scene + SCENE_SELCHAR_TASK);
+  return Pointer(m, task) && Pointer(m, task + TASK_RULES_STATE) &&
+         m.Read32(task + TASK_RULES_STATE) == RULES_STATE_OPEN;
 }
 
 CssHand ReadCssHand(const GuestMemory& m, int port)

@@ -83,7 +83,52 @@ void FrameDumper::DumpCurrentFrame(const AbstractTexture* src_texture,
   m_frame_dump_readback_texture->CopyFromTexture(src_texture, copy_rect, 0, 0,
                                                  m_frame_dump_readback_texture->GetRect());
   m_last_frame_state = m_ffmpeg_dump.FetchState(ticks, frame_number);
+  m_last_frame_state.ticks = ticks;
+  m_last_frame_state.frame_number = frame_number;
   m_frame_dump_needs_flush = true;
+}
+
+AbstractFramebuffer* FrameDumper::PrepareClipPicture(const AbstractTexture* src_texture,
+                                                     const MathUtil::Rectangle<int>& src_rect,
+                                                     int width, int height)
+{
+  m_clip_picture_ready = false;
+  if (!src_texture || width <= 0 || height <= 0 ||
+      !CheckFrameDumpRenderTexture(static_cast<u32>(width), static_cast<u32>(height)))
+  {
+    return nullptr;
+  }
+  g_gfx->ScaleTexture(m_frame_dump_render_framebuffer.get(),
+                      m_frame_dump_render_framebuffer->GetRect(), src_texture, src_rect);
+  return m_frame_dump_render_framebuffer.get();
+}
+
+void FrameDumper::ClipPictureDrawn()
+{
+  if (!m_frame_dump_render_texture)
+    return;
+  m_frame_dump_render_texture->FinishedRendering();
+  m_clip_picture_ready = true;
+}
+
+bool FrameDumper::TakeClipPicture(u64 ticks, int frame_number)
+{
+  const bool ready = m_clip_picture_ready;
+  m_clip_picture_ready = false;
+  if (!ready || !m_clip_active.IsSet() || !m_frame_dump_render_texture)
+    return false;
+  const u32 width = m_frame_dump_render_texture->GetWidth();
+  const u32 height = m_frame_dump_render_texture->GetHeight();
+  if (!CheckFrameDumpReadbackTexture(width, height))
+    return false;
+  m_frame_dump_readback_texture->CopyFromTexture(m_frame_dump_render_texture.get(),
+                                                 m_frame_dump_render_texture->GetRect(), 0, 0,
+                                                 m_frame_dump_readback_texture->GetRect());
+  m_last_frame_state = m_ffmpeg_dump.FetchState(ticks, frame_number);
+  m_last_frame_state.ticks = ticks;
+  m_last_frame_state.frame_number = frame_number;
+  m_frame_dump_needs_flush = true;
+  return true;
 }
 
 bool FrameDumper::CheckFrameDumpRenderTexture(u32 target_width, u32 target_height)
@@ -179,6 +224,7 @@ void FrameDumper::ShutdownFrameDumping()
     m_frame_dump_thread.join();
   m_frame_dump_render_framebuffer.reset();
   m_frame_dump_render_texture.reset();
+  m_clip_picture_ready = false;
 
   m_frame_dump_readback_texture.reset();
   m_frame_dump_output_texture.reset();
@@ -252,6 +298,12 @@ void FrameDumper::FrameDumpThreadFunc()
       // Reset settings
       m_screenshot_name.clear();
       m_screenshot_completed.Set();
+    }
+
+    {
+      std::lock_guard lk(m_clip_lock);
+      if (m_clip_sink)
+        m_clip_sink(frame);
     }
 
     if (Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES))
@@ -369,9 +421,19 @@ bool FrameDumper::SaveScreenshot(std::string filename, std::function<void(bool)>
   return true;
 }
 
+void FrameDumper::SetClipSink(ClipSink sink)
+{
+  std::lock_guard lk(m_clip_lock);
+  m_clip_sink = std::move(sink);
+  m_clip_active.Set(static_cast<bool>(m_clip_sink));
+}
+
 bool FrameDumper::IsFrameDumping() const
 {
   if (m_screenshot_request.IsSet())
+    return true;
+
+  if (m_clip_active.IsSet())
     return true;
 
   if (Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES))

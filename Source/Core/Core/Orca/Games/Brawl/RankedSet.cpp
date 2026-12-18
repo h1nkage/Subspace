@@ -15,6 +15,7 @@
 #include "Common/Logging/Log.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/HitboxView.h"
 #include "Core/Orca/Games/Brawl/OnlineMenu.h"
 #include "Core/Orca/Games/Brawl/OnlineRules.h"
 #include "Core/Orca/Games/Brawl/Rulesets.h"
@@ -72,18 +73,46 @@ bool Judged(const Ranked::Ruleset* rules)
 
 std::atomic<u32> s_published{0};
 std::atomic<int> s_local_port{0};
+std::atomic<u32> s_side_ports{0};
 std::atomic<u32> s_dots{0};
+
+int LocalSide()
+{
+  const u32 sides = s_side_ports.load(std::memory_order_relaxed);
+  const int local = s_local_port.load(std::memory_order_relaxed);
+  if (!(sides & 0x80000000u))
+    return local == 1 ? 1 : 0;
+  return static_cast<u32>(local) == (sides & 0xFF) ? 1 : 0;
+}
+}
+
+std::optional<std::array<int, 2>> SidePorts(const ResultBlock& block)
+{
+  std::array<int, 2> sides{-1, -1};
+  std::size_t found = 0;
+  for (std::size_t port = 0; port < block.ports.size(); ++port)
+  {
+    if (!block.ports[port].present)
+      continue;
+    if (found == sides.size())
+      return std::nullopt;
+    sides[found++] = static_cast<int>(port);
+  }
+  if (found != sides.size())
+    return std::nullopt;
+  return sides;
 }
 
 std::optional<GameRecord> Judge(Ruleset ruleset, const SetState& set, const ResultBlock& block,
                                 u8 decision)
 {
-  const auto& p = block.ports;
-  if (decision == DECISION_NO_CONTEST || !p[0].present || !p[1].present || !p[0].human ||
-      !p[1].human || p[2].present || p[3].present)
-  {
+  const std::optional<std::array<int, 2>> sides = SidePorts(block);
+  if (decision == DECISION_NO_CONTEST || !sides)
     return std::nullopt;
-  }
+  const std::array<const PortResult*, 2> p{&block.ports[static_cast<std::size_t>((*sides)[0])],
+                                           &block.ports[static_cast<std::size_t>((*sides)[1])]};
+  if (!p[0]->human || !p[1]->human)
+    return std::nullopt;
   GameRecord r;
   r.start = set.fight_start;
   r.stage = Byte(block.stage);
@@ -91,13 +120,13 @@ std::optional<GameRecord> Judge(Ruleset ruleset, const SetState& set, const Resu
   r.ledge = set.ledge;
   for (int i = 0; i < 2; ++i)
   {
-    r.characters[i] = Byte(p[i].character);
-    r.stocks[i] = Byte(p[i].stocks);
+    r.characters[i] = Byte(p[i]->character);
+    r.stocks[i] = Byte(p[i]->stocks);
   }
   const bool snapped = set.fight_flags & SetBlock::FIGHT_TIMEUP;
   const bool sudden = set.fight_flags & SetBlock::FIGHT_SUDDEN;
   r.timeout = snapped || decision == DECISION_TIME_UP;
-  const bool first0 = p[0].place == 0, first1 = p[1].place == 0;
+  const bool first0 = p[0]->place == 0, first1 = p[1]->place == 0;
   const auto win = [&](int port, How how) {
     r.winner = static_cast<u8>(port);
     r.how = how;
@@ -125,7 +154,7 @@ std::optional<GameRecord> Judge(Ruleset ruleset, const SetState& set, const Resu
     return win(over0 ? 1 : 0, How::Ledge);
   if (r.timeout)
   {
-    std::array<int, 2> stocks{p[0].stocks, p[1].stocks};
+    std::array<int, 2> stocks{p[0]->stocks, p[1]->stocks};
     if (snapped)
       stocks = {set.snap_stocks[0], set.snap_stocks[1]};
     if (stocks[0] >= 0 && stocks[1] >= 0 && stocks[0] != stocks[1])
@@ -352,6 +381,29 @@ Live ReadLiveFight(const GuestMemory& m)
   if (!entries || !m.Valid(manager + 4))
     return live;
   const u32 count = std::min<u32>(m.Read32(manager + 4), 8);
+  std::array<bool, 4> playing{};
+  for (u32 i = 0; i < count; ++i)
+  {
+    const u32 e = entries + ENTRY_SIZE * i;
+    if (!m.Valid(e + ENTRY_SIZE - 1))
+      break;
+    const u32 port = m.Read32(e + ENTRY_PLAYER_NO);
+    if (port < playing.size())
+      playing[port] = true;
+  }
+  std::array<u32, 2> sides{};
+  std::size_t players = 0;
+  for (u32 port = 0; port < playing.size(); ++port)
+  {
+    if (!playing[port])
+      continue;
+    if (players == sides.size())
+      return live;
+    sides[players++] = port;
+  }
+  if (players != sides.size())
+    return live;
+  live.ports = {static_cast<u8>(sides[0]), static_cast<u8>(sides[1])};
   std::array<bool, 2> seen{false, false};
   for (u32 i = 0; i < count; ++i)
   {
@@ -359,17 +411,18 @@ Live ReadLiveFight(const GuestMemory& m)
     if (!m.Valid(e + ENTRY_SIZE - 1))
       break;
     const u32 port = m.Read32(e + ENTRY_PLAYER_NO);
-    if (port > 1 || seen[port])
+    const std::size_t side = port == sides[0] ? 0 : port == sides[1] ? 1 : 2;
+    if (side > 1 || seen[side])
       continue;
     const u32 owner = Ptr(m, e + ENTRY_OWNER);
     const u32 data = owner ? Ptr(m, owner) : 0;
     if (!data || !m.Valid(data + OWNER_DATA_STOCKS) || !m.Valid(data + OWNER_DATA_DAMAGE + 3))
       return {};
-    live.stocks[port] = static_cast<u8>(std::min<u32>(m.Read32(data + OWNER_DATA_STOCKS), 255));
+    live.stocks[side] = static_cast<u8>(std::min<u32>(m.Read32(data + OWNER_DATA_STOCKS), 255));
     const u32 bits = m.Read32(data + OWNER_DATA_DAMAGE);
     float damage;
     std::memcpy(&damage, &bits, sizeof(damage));
-    live.percent[port] =
+    live.percent[side] =
         damage > 0 && damage < 10000 ? static_cast<u16>(static_cast<int>(damage)) : u16(0);
     const u32 active = std::min<u32>(m.Read8(e + ENTRY_ACTIVE), 3);
     const u32 fighter = Ptr(m, e + ENTRY_INSTANCES + 8 * active + 4);
@@ -379,10 +432,10 @@ Live ReadLiveFight(const GuestMemory& m)
     if (status && m.Valid(status + STATUS_KIND + 3))
     {
       const u32 kind = m.Read32(status + STATUS_KIND);
-      live.on_ledge[port] = kind >= STATUS_CLIFF_FIRST && kind <= STATUS_CLIFF_LAST;
-      live.status[port] = kind;
+      live.on_ledge[side] = kind >= STATUS_CLIFF_FIRST && kind <= STATUS_CLIFF_LAST;
+      live.status[side] = kind;
     }
-    seen[port] = true;
+    seen[side] = true;
   }
   live.valid = seen[0] && seen[1];
   return live;
@@ -473,6 +526,8 @@ void HudFrame(const Core::CPUThreadGuard& guard, bool resimulating)
     ports |= 0x10;
   if (!ports && ReadSceneName(memory) == "scSelctCharacter")
     ports = 0x20;
+  if (ports && Orca::SessionActive() && ::Orca::Brawl::HitboxView::InTraining(memory))
+    ports = 0;
   s_hud_ports.store(ports, std::memory_order_relaxed);
   u32 packed = 0;
   if (ports & 0x0F)
@@ -524,6 +579,16 @@ void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
     return;
   }
   const Facts facts = ReadFacts(memory, true);
+  if (facts.live.valid)
+  {
+    s_side_ports.store(0x80000000u | u32(facts.live.ports[0]) << 8 | facts.live.ports[1],
+                       std::memory_order_relaxed);
+  }
+  else if (const std::optional<std::array<int, 2>> sides = SidePorts(facts.block))
+  {
+    s_side_ports.store(0x80000000u | u32((*sides)[0]) << 8 | u32((*sides)[1]),
+                       std::memory_order_relaxed);
+  }
   const SetState before = SetBlock::ReadSet(memory);
   const SetState after =
       Step(before, header->ruleset, facts, static_cast<u32>(frame), header->best_of_5);
@@ -570,7 +635,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
   if (!resimulating && after.done == 1 && facts.scene == Scene::Results && after.games > 0 &&
       after.winner != NO_PORT)
   {
-    const int me = s_local_port.load(std::memory_order_relaxed) == 1 ? 1 : 0;
+    const int me = LocalSide();
     const GameRecord& last = after.records[std::min(after.games, u8(SetBlock::MAX_RECORDS)) - 1];
     const bool rated = Orca::Online::TournamentBestOf() == 0;
     SetEnd::Current().BlockSetOver(last.start, after.winner == me, after.wins[me],
@@ -661,7 +726,16 @@ std::string CurrentScoreLine()
   s.done = static_cast<u8>((packed >> 24) & 3);
   s.tiebreak = packed & (1u << 23);
   s.wins = {static_cast<u8>((packed >> 16) & 0x7F), static_cast<u8>((packed >> 8) & 0xFF)};
-  return ScoreLine(s, s_local_port.load(std::memory_order_relaxed), packed & (1u << 29));
+  return ScoreLine(s, LocalSide(), packed & (1u << 29));
+}
+
+std::optional<std::array<int, 2>> CurrentWins()
+{
+  const u32 packed = s_published.load(std::memory_order_relaxed);
+  if (!(packed & 0x80000000u))
+    return std::nullopt;
+  return std::array<int, 2>{static_cast<int>((packed >> 16) & 0x7F),
+                            static_cast<int>((packed >> 8) & 0xFF)};
 }
 
 void SetLocalPort(int port)

@@ -533,10 +533,20 @@ if(ENABLE_EGL)
   endif()
 endif()
 
-if(ENCODE_FRAMEDUMPS)
+set(SUBSPACE_FFMPEG_X264 OFF)
+set(SUBSPACE_CLIPS OFF)
+if(WIN32 AND _M_X86_64 AND
+   EXISTS "${CMAKE_SOURCE_DIR}/Externals/FFmpeg-x264/x64/lib/avcodec.lib")
+  set(SUBSPACE_FFMPEG_X264 ON)
+endif()
+
+if(ENCODE_FRAMEDUMPS OR SUBSPACE_FFMPEG_X264)
   if(WIN32)
     if(_M_X86_64)
       set(FFMPEG_DIR Externals/FFmpeg-bin/x64)
+      if(SUBSPACE_FFMPEG_X264)
+        set(FFMPEG_DIR "${CMAKE_SOURCE_DIR}/Externals/FFmpeg-x264/x64")
+      endif()
     elseif(_M_ARM_64)
       set(FFMPEG_DIR Externals/FFmpeg-bin/ARM64)
     endif()
@@ -549,13 +559,26 @@ if(ENCODE_FRAMEDUMPS)
       find_library(COREVIDEO_LIBRARY CoreVideo)
       find_library(AUDIOTOOLBOX_LIBRARY AudioToolbox)
     endif()
-    message(STATUS "libav/ffmpeg found, enabling AVI frame dumps")
-    add_definitions(-DHAVE_FFMPEG)
+    if(ENCODE_FRAMEDUMPS)
+      message(STATUS "libav/ffmpeg found, enabling AVI frame dumps")
+      add_definitions(-DHAVE_FFMPEG)
+    endif()
     if(WIN32)
       # Our prebuilt binaries depend on Bcrypt
       set_property(TARGET FFmpeg::avutil APPEND PROPERTY
         INTERFACE_LINK_LIBRARIES "Bcrypt.lib"
       )
+      if(SUBSPACE_FFMPEG_X264)
+        message(STATUS "FFmpeg with x264 from Externals/FFmpeg-x264, enabling replay clips")
+        set(SUBSPACE_CLIPS ON)
+        set_property(TARGET FFmpeg::avutil APPEND PROPERTY
+          INTERFACE_LINK_LIBRARIES "user32.lib"
+        )
+        set_property(TARGET FFmpeg::avcodec APPEND PROPERTY
+          INTERFACE_LINK_LIBRARIES "${FFMPEG_DIR}/lib/libx264.lib" "mfuuid.lib" "ole32.lib"
+          "strmiids.lib" "user32.lib"
+        )
+      endif()
     endif()
   else()
     message(STATUS "libav/ffmpeg not found, disabling AVI frame dumps")

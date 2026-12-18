@@ -118,6 +118,7 @@ View ReadView(const GuestMemory& memory);
 
 bool RankedBrawlMatch(const GuestMemory& memory);
 bool CasualBrawlMatch(const GuestMemory& memory);
+bool Active(const GuestMemory& memory);
 Ranked::SetView SetOf(const GuestMemory& memory, const State& state,
                            std::array<u8, 2>* score = nullptr);
 void SetRankedForTests(std::optional<bool> ranked);

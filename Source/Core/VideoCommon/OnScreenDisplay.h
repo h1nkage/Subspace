@@ -53,6 +53,16 @@ void ClearMessages();
 void DiscardTypedMessage(MessageType type);
 
 void SetHostOverlay(std::function<void()> draw, std::function<void()> release = {});
+struct HostOverlayPart
+{
+  const void* list = nullptr;
+  int first_index = 0;
+  int end_index = 0;
+  float own_scale = 0.0f;
+};
+void SetHostOverlayPart(const void* list, int first_index, int end_index,
+                        float own_scale = 0.0f);
+HostOverlayPart GetHostOverlayPart();
 void DrawHostOverlay();
 void ReleaseHostOverlay();
 float MessagesBottom();

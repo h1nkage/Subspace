@@ -145,7 +145,7 @@ void ForEachUniversalSetting(F&& f)
   f(Config::GFX_HACK_DISABLE_COPY_TO_VRAM, false);
   f(Config::GFX_HACK_DEFER_EFB_COPIES, true);
   f(Config::GFX_HACK_IMMEDIATE_XFB, true);
-  f(Config::MAIN_SMOOTH_EARLY_PRESENTATION, true);
+  f(Config::MAIN_SMOOTH_EARLY_PRESENTATION, !EnvIs("ORCA_TEST_NO_PRESENT_HOLD", "1"));
   f(Config::MAIN_PRECISION_FRAME_TIMING, true);
   f(Config::GFX_VSYNC, false);
   f(Config::GFX_VERTEX_LOADER_TYPE, VertexLoaderType::Native);

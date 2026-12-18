@@ -122,6 +122,8 @@ u64 HostFloatControlForTests();
 double LastFrameHeldMs();
 int LastFrameHeldFrames();
 void NoteBoundaryWait(std::chrono::nanoseconds waited);
+bool TakeIdleStep();
+void FinishIdleWait();
 std::string DescribeFrameWork();
 void ResetFrameWork();
 bool BoundaryInFight();

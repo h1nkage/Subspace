@@ -28,6 +28,7 @@
 #include "DolphinQt/Config/ConfigControls/ConfigBool.h"
 #include "DolphinQt/Config/ConfigControls/ConfigChoice.h"
 #include "DolphinQt/Config/ConfigControls/ConfigRadio.h"
+#include "DolphinQt/Config/ConfigControls/ConfigSlider.h"
 
 namespace
 {
@@ -139,10 +140,14 @@ void NetPlayPane::CreateLayout()
   auto* ping_choices = new QHBoxLayout();
   m_ping_sprite = new ConfigRadioInt(tr("Show Sprite"), Config::NETPLAY_SUBSPACE_PING_DISPLAY, 0);
   m_ping_number = new ConfigRadioInt(tr("Show Number"), Config::NETPLAY_SUBSPACE_PING_DISPLAY, 1);
+  m_ping_hidden =
+      new ConfigRadioInt(tr("Do Not Display"), Config::NETPLAY_SUBSPACE_PING_DISPLAY, 2);
   m_ping_sprite->SetTitle({});
   m_ping_number->SetTitle({});
+  m_ping_hidden->SetTitle({});
   ping_choices->addWidget(m_ping_sprite);
   ping_choices->addWidget(m_ping_number);
+  ping_choices->addWidget(m_ping_hidden);
   ping_choices->addStretch();
   ping_layout->addLayout(ping_choices);
   m_ping_image = new QLabel;
@@ -151,6 +156,11 @@ void NetPlayPane::CreateLayout()
   m_ping_text->setWordWrap(true);
   ping_layout->addWidget(m_ping_text);
   const auto show_ping_text = [this] {
+    const bool hidden = m_ping_hidden->isChecked();
+    m_ping_image->setVisible(!hidden);
+    m_ping_text->setVisible(!hidden);
+    if (hidden)
+      return;
     m_ping_image->setPixmap(QPixmap(
         QString::fromStdString(File::GetSysDirectory() + "Resources/") +
         (m_ping_number->isChecked() ? QStringLiteral("sd-connection-value.png") :
@@ -163,6 +173,7 @@ void NetPlayPane::CreateLayout()
   show_ping_text();
   connect(m_ping_sprite, &QRadioButton::toggled, this, show_ping_text);
   connect(m_ping_number, &QRadioButton::toggled, this, show_ping_text);
+  connect(m_ping_hidden, &QRadioButton::toggled, this, show_ping_text);
 
   auto* link_box = new QGroupBox(tr("Connection Settings"));
   auto* link_layout = new QVBoxLayout();
@@ -184,13 +195,77 @@ void NetPlayPane::CreateLayout()
          "connection has been slower for 10 seconds (to the buffer that suits the new "
          "ping).\nOff: you are only told, and can raise your buffer yourself in Overrides."));
   link_layout->addWidget(stall_raise);
-  stall_raise->setVisible(qEnvironmentVariable("ORCA_TEST_SUBSPACE_DELAY") == QStringLiteral("1"));
+  stall_raise->setVisible(false);
 
+
+  auto* boxes_box = new QGroupBox(tr("Training Settings"));
+  auto* boxes_layout = new QVBoxLayout();
+  boxes_box->setLayout(boxes_layout);
+  auto* boxes_grid = new QGridLayout();
+  boxes_layout->addLayout(boxes_grid);
+  const auto add_check_row = [boxes_grid](const QString& label, const Config::Info<bool>& show,
+                                          const QString& help) {
+    const int row = boxes_grid->rowCount();
+    auto* box = new ConfigBool(label, show);
+    box->SetTitle({});
+    box->setToolTip(help);
+    boxes_grid->addWidget(box, row, 0);
+    return row;
+  };
+  const auto add_shape_row = [this, boxes_grid, add_check_row](const QString& label,
+                                                               const Config::Info<bool>& show,
+                                                               const Config::Info<int>& opacity,
+                                                               const QString& help) {
+    const int row = add_check_row(label, show, help);
+    auto* slider = new ConfigSlider(0, 100, opacity);
+    slider->setOrientation(Qt::Horizontal);
+    auto* value = new QLabel;
+    const auto show_value = [value](int percent) {
+      value->setText(QStringLiteral("%1%").arg(percent));
+    };
+    show_value(slider->value());
+    connect(slider, &QSlider::valueChanged, this, show_value);
+    boxes_grid->addWidget(new QLabel(tr("Opacity")), row, 1);
+    boxes_grid->addWidget(slider, row, 2);
+    boxes_grid->addWidget(value, row, 3);
+  };
+  const auto shape_help = [](const QString& what, const QString& hotkey, const QString& where) {
+    return QStringLiteral("<p>%1<br>%2</p><p><b><span style=\"background-color:#ffe066; "
+                          "color:#000000;\">%3</span></b></p>")
+        .arg(what.toHtmlEscaped(), hotkey.toHtmlEscaped(), where.toHtmlEscaped());
+  };
+  add_shape_row(tr("Show Hitboxes"), Config::NETPLAY_SUBSPACE_SHOW_HITBOXES,
+                Config::NETPLAY_SUBSPACE_HITBOX_OPACITY,
+                shape_help(tr("Shows moves' hitboxes. Red = attacks/items. Purple = grabs."),
+                           tr("Hotkey: Ctrl+H."),
+                           tr("Hitboxes will show in every mode offline/in replays, but online "
+                              "they will only show in Training Mode.")));
+  add_check_row(tr("Show Hitbox Angles"), Config::NETPLAY_SUBSPACE_SHOW_HITBOX_ANGLES,
+                shape_help(tr("Shows hitboxes' launch angles. Requires \"Show Hitboxes\" to be "
+                              "on."),
+                           tr("Hotkey: Ctrl+Shift+H."),
+                           tr("Angles will show in every mode offline/in replays, but online "
+                              "they will only show in Training Mode.")));
+  add_shape_row(tr("Show Hurtboxes"), Config::NETPLAY_SUBSPACE_SHOW_HURTBOXES,
+                Config::NETPLAY_SUBSPACE_HURTBOX_OPACITY,
+                shape_help(tr("Shows characters' hurtboxes. Yellow = vulnerable. Blue = "
+                              "intangible. Green = invincible."),
+                           tr("Hotkey: Ctrl+J."),
+                           tr("Hurtboxes will show in every mode offline/in replays, but online "
+                              "they will only show in Training Mode.")));
+  add_shape_row(tr("Show ECB"), Config::NETPLAY_SUBSPACE_SHOW_ECB,
+                Config::NETPLAY_SUBSPACE_ECB_OPACITY,
+                shape_help(tr("Shows characters' Environmental Collision Box (ECB)."),
+                           tr("Hotkey: Ctrl+K."),
+                           tr("The ECB will show in every mode offline/in replays, but online it "
+                              "will only show in Training Mode.")));
+  boxes_grid->setColumnStretch(2, 1);
 
   auto* main_layout = new QVBoxLayout;
   main_layout->addWidget(netplay_box);
   main_layout->addWidget(corner_box);
   main_layout->addWidget(ping_box);
+  main_layout->addWidget(boxes_box);
   main_layout->addWidget(link_box);
   main_layout->addStretch();
   setLayout(main_layout);

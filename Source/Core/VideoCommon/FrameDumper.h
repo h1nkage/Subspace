@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 
@@ -42,6 +43,16 @@ public:
   bool SaveScreenshot(std::string filename, std::function<void(bool)> completed = {});
 
   bool IsFrameDumping() const;
+  using ClipSink = std::function<void(const FrameData&)>;
+  void SetClipSink(ClipSink sink);
+  bool ClipActive() const { return m_clip_active.IsSet(); }
+  void SetClipHeight(int height) { m_clip_height.store(height, std::memory_order_relaxed); }
+  int ClipHeight() const { return m_clip_height.load(std::memory_order_relaxed); }
+  AbstractFramebuffer* PrepareClipPicture(const AbstractTexture* src_texture,
+                                          const MathUtil::Rectangle<int>& src_rect, int width,
+                                          int height);
+  void ClipPictureDrawn();
+  bool TakeClipPicture(u64 ticks, int frame_number);
   void BroadcastCurrentFrame(const AbstractTexture* texture, const MathUtil::Rectangle<int>& rect,
                              float aspect_ratio);
   int GetRequiredResolutionLeastCommonMultiple() const;
@@ -113,6 +124,12 @@ private:
   std::function<void(bool)> m_screenshot_callback;
 
   Common::EventHook m_frame_end_handle;
+
+  std::mutex m_clip_lock;
+  ClipSink m_clip_sink;
+  Common::Flag m_clip_active;
+  bool m_clip_picture_ready = false;
+  std::atomic<int> m_clip_height{0};
 };
 
 extern std::unique_ptr<FrameDumper> g_frame_dumper;

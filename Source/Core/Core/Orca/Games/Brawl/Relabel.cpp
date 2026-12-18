@@ -12,6 +12,7 @@
 #include "Core/Orca/Games/Brawl/CharOrder.h"
 #include "Core/Orca/Games/Brawl/MenuText.h"
 #include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/OnlineMenu.h"
 #include "Core/Orca/Games/Brawl/OnlineRules.h"
 #include "Core/Orca/Games/Brawl/Queue.h"
 #include "Core/Orca/UX/RankedSteps.h"
@@ -346,7 +347,8 @@ Line WantedLine(const GuestMemory& m)
 {
   const Rules::Ruleset ruleset = Rules::ProfileRuleset();
   const std::optional<Ranked::Turn> turn =
-      ruleset == Rules::Ruleset::Brawl ? BrawlStages::CurrentTurn(m) : std::nullopt;
+      ruleset == Rules::Ruleset::Brawl && BrawlStages::Active(m) ? BrawlStages::CurrentTurn(m) :
+                                                                   std::nullopt;
   return turn ? LineFor(static_cast<u8>(turn->kind), turn->port, turn->left) : LINE_GAME;
 }
 
@@ -430,6 +432,12 @@ Shown Frame(const Core::CPUThreadGuard& guard, bool resimulating,
   if (Rules::ProfileRuleset() == Rules::Ruleset::None)
     return {};
   GuardMemory memory(guard);
+  if (ReadTraining(memory))
+  {
+    if (!resimulating)
+      s_shown.store(0, std::memory_order_relaxed);
+    return {};
+  }
   Shown shown;
   const int written = Apply(memory, ports, &shown);
   if (resimulating)

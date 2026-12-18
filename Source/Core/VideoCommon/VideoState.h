@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -38,7 +39,13 @@ void VideoCommon_ResumeAtNextFrame();
 void VideoCommon_NoteMainThreadCommandTime(u64 nanoseconds);
 void VideoCommon_TakeMainThreadCommandTime(u64* skipping_ns, u64* drawing_ns);
 void VideoCommon_ResetSkipForLoad();
-void VideoCommon_DrainForLoad();
+bool VideoCommon_DrainForLoad(bool target_captured);
+std::string VideoCommon_DescribeAbortWaits();
+void VideoCommon_NotePictureShown(double held_ms);
+std::string VideoCommon_DescribePictures();
+void VideoCommon_ResetPictures();
+double VideoCommon_TakeQueuedLoadMs();
+void VideoCommon_ResetAbortWaits();
 void VideoCommon_SyncForSave();
 void VideoCommon_NoteDecodedBytes(u32 bytes);
 void VideoCommon_OnXfbCopy();
@@ -48,6 +55,9 @@ void VideoCommon_NoteXfbCopyDone();
 bool VideoCommon_IsFrameEndToken(u16 token);
 bool VideoCommon_TakeFrameEndPresent();
 void VideoCommon_OnGuestDraw();
+void VideoCommon_NotePostTokenDraw(u16 vertices);
+void VideoCommon_NotePostTokenToken(u16 token);
+void VideoCommon_NotePostTokenEfbCopy(u32 address);
 
 void VideoCommon_SetPresentSuppressed(bool suppressed);
 bool VideoCommon_IsPresentSuppressed();

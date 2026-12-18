@@ -220,10 +220,22 @@ std::size_t Mixer::MixSurround(float* samples, std::size_t num_samples)
   return num_samples;
 }
 
+static std::atomic<Mixer::ClipTap> s_clip_tap{nullptr};
+
+void Mixer::SetClipTap(ClipTap tap)
+{
+  s_clip_tap.store(tap, std::memory_order_release);
+}
+
 void Mixer::PushSamples(const s16* samples, std::size_t num_samples)
 {
   if (Rollback::IsResimulating())
     return;
+  if (const ClipTap tap = s_clip_tap.load(std::memory_order_acquire))
+  {
+    tap(samples, num_samples,
+        static_cast<u32>(FIXED_SAMPLE_RATE_DIVIDEND / m_dma_mixer.GetInputSampleRateDivisor()));
+  }
   if (IsOutputSampleRateValid())
   {
     // Big-endian RL-orderered stereo samples.

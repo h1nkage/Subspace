@@ -86,6 +86,21 @@ std::string ReadSequenceName(const GuestMemory& m)
   return ReadManagerName(m, MANAGER_SEQUENCE);
 }
 
+std::string DescribeSceneRead(const GuestMemory& m)
+{
+  if (!Pointer(m, SCENE_MANAGER))
+    return "the scene manager's address is not readable";
+  const u32 manager = m.Read32(SCENE_MANAGER);
+  if (!Pointer(m, manager + MANAGER_SCENE))
+    return fmt::format("scene manager {:08x} is not readable", manager);
+  const u32 object = m.Read32(manager + MANAGER_SCENE);
+  const u32 name = Pointer(m, object) ? m.Read32(object) : 0;
+  const u32 step = Pointer(m, manager + MANAGER_STEP) ? m.Read32(manager + MANAGER_STEP) : 0;
+  return fmt::format("scene manager {:08x}, scene {:08x}, name at {:08x} \"{}\", sequence \"{}\", "
+                     "step {:08x}",
+                     manager, object, name, ReadSceneName(m), ReadSequenceName(m), step);
+}
+
 MenuState ReadMenuState(const GuestMemory& m)
 {
   MenuState state;
@@ -295,6 +310,11 @@ bool DropInHeld()
 bool InTraining()
 {
   return s_training.load(std::memory_order_relaxed);
+}
+
+bool ReadTraining(const GuestMemory& m)
+{
+  return ReadSequenceName(m) == "sqTraining";
 }
 
 namespace FriendsMove

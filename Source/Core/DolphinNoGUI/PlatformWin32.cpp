@@ -7,8 +7,10 @@
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/Orca/BootPhase.h"
+#include "Core/Orca/Games/Brawl/HitboxView.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Sandbox.h"
+#include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/OverlayKey.h"
 #include "Core/Orca/UX/AppOrb.h"
@@ -464,6 +466,17 @@ void PlatformWin32::ProcessEvents()
                                            down);
   else
     Orca::UX::AppOrb::UpdateControlsPointer(-1, -1, down);
+  POINT replay_point;
+  RECT replay_area;
+  if (Orca::UX::ReplayPlayback::Pending() && GetCursorPos(&replay_point) &&
+      GetClientRect(m_hwnd, &replay_area))
+  {
+    const bool over = WindowFromPoint(replay_point) == m_hwnd;
+    ScreenToClient(m_hwnd, &replay_point);
+    Orca::UX::ReplayPlayback::PointerAt(
+        static_cast<float>(replay_point.x), static_cast<float>(replay_point.y),
+        static_cast<float>(replay_area.right), static_cast<float>(replay_area.bottom), over, down);
+  }
   MSG msg;
   while (PeekMessage(&msg, m_hwnd, 0, 0, PM_REMOVE))
   {
@@ -574,6 +587,26 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
       if (wParam == VK_F8 && Orb::HandleHostKey(Orb::HostKey::Feedback))
         return 0;
     }
+    if (!(lParam & (1 << 30)) && (GetKeyState(VK_CONTROL) & 0x8000) &&
+        (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) && wParam == 'H' &&
+        Orca::Brawl::HitboxView::ShownHereNow())
+    {
+      if (const std::optional<bool> on = Orca::Online::ToggleTrainingShape("angles"))
+        Embed::Out(std::string("orca training angles") + (*on ? " 1" : " 0"));
+      return 0;
+    }
+    if (!(lParam & (1 << 30)) && (GetKeyState(VK_CONTROL) & 0x8000) &&
+        !(GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+        (wParam == 'H' || wParam == 'J' || wParam == 'K') &&
+        Orca::Brawl::HitboxView::ShownHereNow())
+    {
+      const std::string_view shape = wParam == 'H' ? "hitboxes" :
+                                     wParam == 'J' ? "hurtboxes" :
+                                                     "ecb";
+      if (const std::optional<bool> on = Orca::Online::ToggleTrainingShape(shape))
+        Embed::Out("orca training " + std::string(shape) + (*on ? " 1" : " 0"));
+      return 0;
+    }
     // Keep the same press/release semantics for the page, with or without a native window.
     if (!InputCommon::Shortcuts::Get().Configured() &&
         (platform->IsEmbedded() || Orca::UX::AppOrb::HostEnabled()) && !(lParam & (1 << 30)) &&
@@ -594,6 +627,8 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
                            wParam == VK_RIGHT ? std::optional(Control::Forward) :
                            wParam == VK_LEFT  ? std::optional(Control::Back) :
                            wParam == VK_TAB   ? std::optional(Control::FastOn) :
+                           wParam == 'J'      ? std::optional(Control::Back10) :
+                           wParam == 'L'      ? std::optional(Control::Ahead10) :
                                                 std::optional<Control>();
       if (control && Orca::UX::ReplayPlayback::Press(*control))
         return 0;
@@ -704,6 +739,14 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
   case WM_LBUTTONUP:
     Orca::UX::AppOrb::UpdateControlsPointer(static_cast<float>(GET_X_LPARAM(lParam)),
                                            static_cast<float>(GET_Y_LPARAM(lParam)), false);
+    if (RECT area; Orca::UX::ReplayPlayback::Pending() && GetClientRect(hwnd, &area))
+    {
+      Orca::UX::ReplayPlayback::PointerUp(static_cast<float>(GET_X_LPARAM(lParam)),
+                                          static_cast<float>(area.right),
+                                          static_cast<float>(area.bottom));
+    }
+    if (GetCapture() == hwnd)
+      ReleaseCapture();
     return DefWindowProc(hwnd, msg, wParam, lParam);
 
   case WM_LBUTTONDOWN:
@@ -712,6 +755,28 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     if (msg == WM_LBUTTONDOWN)
       Orca::UX::AppOrb::UpdateControlsPointer(static_cast<float>(GET_X_LPARAM(lParam)),
                                              static_cast<float>(GET_Y_LPARAM(lParam)), true);
+    if (RECT area; msg == WM_LBUTTONDOWN && Orca::UX::ReplayPlayback::Pending() &&
+                   GetClientRect(hwnd, &area))
+    {
+      using Orca::UX::ReplayPlayback::BarItem;
+      const BarItem item = Orca::UX::ReplayPlayback::PointerDown(
+          static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)),
+          static_cast<float>(area.right), static_cast<float>(area.bottom));
+      if (item == BarItem::Scrubber)
+        SetCapture(hwnd);
+      const std::string_view shape = item == BarItem::Hitboxes  ? "hitboxes" :
+                                     item == BarItem::Hurtboxes ? "hurtboxes" :
+                                     item == BarItem::Ecb       ? "ecb" :
+                                     item == BarItem::Angles    ? "angles" :
+                                                                  "";
+      if (!shape.empty() && Orca::Brawl::HitboxView::ShownHereNow())
+      {
+        if (const std::optional<bool> on = Orca::Online::ToggleTrainingShape(shape))
+          Embed::Out("orca training " + std::string(shape) + (*on ? " 1" : " 0"));
+      }
+      if (item != BarItem::None)
+        return 0;
+    }
     if (msg == WM_LBUTTONDOWN &&
         Orca::UX::AppOrb::ClickControls(static_cast<float>(GET_X_LPARAM(lParam)),
                                        static_cast<float>(GET_Y_LPARAM(lParam)),

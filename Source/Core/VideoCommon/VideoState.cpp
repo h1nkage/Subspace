@@ -4,13 +4,19 @@
 #include "VideoCommon/VideoState.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
+
+#include <fmt/format.h>
 
 #include "Common/ChunkFile.h"
 #include "Common/Logging/Log.h"
@@ -98,6 +104,8 @@ bool s_resume_queued = false;
 u32 s_resume_seen = 0;
 u64 s_boundary_marks_queued = 0;
 std::atomic<u64> s_boundary_marks_reached{0};
+constexpr std::size_t BOUNDARY_TIMES = 64;
+std::array<std::atomic<s64>, BOUNDARY_TIMES> s_boundary_time_ns{};
 constexpr u16 END_OF_RENDER_TOKEN = 0xFFE0;
 constexpr u32 FRAME_END_OVERLAY_COPIES = 120;
 constexpr u64 FRAME_END_LOG_EVERY = 3600;
@@ -106,6 +114,8 @@ bool s_frame_end_ready = false;
 bool s_after_frame_end_token = false;
 u32 s_frame_end_overlay_copies_left = 0;
 u32 s_frame_end_overlay_logs = 0;
+u64 s_frame_end_overlay_presents = 0;
+u64 s_frame_end_resumes = 0;
 u64 s_frame_end_presents = 0;
 u64 s_frame_end_fallbacks = 0;
 u64 s_frame_end_not_ready = 0;
@@ -167,6 +177,11 @@ void WaitForBoundaryMark(u64 boundaries_behind)
   auto& fifo = Core::System::GetInstance().GetFifo();
   const u64 marks_before = s_boundary_marks_queued;
   ++s_boundary_marks_queued;
+  s_boundary_time_ns[s_boundary_marks_queued % BOUNDARY_TIMES].store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count(),
+      std::memory_order_release);
   fifo.QueueAtPreprocessed(
       [](bool) { s_boundary_marks_reached.fetch_add(1, std::memory_order_release); });
   if (marks_before + 1 <= boundaries_behind)
@@ -418,20 +433,135 @@ void VideoCommon_TakeMainThreadCommandTime(u64* skipping_ns, u64* drawing_ns)
   *drawing_ns = s_command_ns_drawing.exchange(0, std::memory_order_relaxed);
 }
 
-void VideoCommon_DrainForLoad()
+bool VideoCommon_DrainForLoad(bool target_captured)
 {
+  static const bool abort_gpu_load = Orca::GetEnv("ORCA_TEST_ABORT_GPU_LOAD") == "1";
   auto& system = Core::System::GetInstance();
   if (system.IsDualCoreMode())
   {
+    const bool can_abort_gpu = abort_gpu_load && target_captured;
+    if (can_abort_gpu && system.GetFifo().SyncGPUForRollbackLoad())
+      return true;
     system.GetFifo().SyncGPU(Fifo::SyncGPUReason::Other);
     if (VideoCommon_UsesQueuedCapture())
       system.GetFifo().CancelQueuedActions();
-    return;
+    return false;
   }
   if (OldSkipTiming() || !g_vertex_manager)
-    return;
+    return false;
   system.GetFifo().DrainOnCpu();
   g_vertex_manager->Flush();
+  return false;
+}
+
+namespace
+{
+struct PictureStats
+{
+  u64 shown = 0;
+  u64 gaps = 0;
+  u64 uneven = 0;
+  u64 long_gaps = 0;
+  double gap_ms = 0.0;
+  double max_gap_ms = 0.0;
+  double held_ms = 0.0;
+  double max_held_ms = 0.0;
+  u64 delays = 0;
+  double delay_ms = 0.0;
+  double max_delay_ms = 0.0;
+  std::chrono::steady_clock::time_point last{};
+};
+std::mutex s_picture_mutex;
+PictureStats s_pictures;
+double s_queued_load_ms = 0.0;
+}  // namespace
+
+void VideoCommon_NotePictureShown(double held_ms)
+{
+  constexpr double FIELD_MS = 1000.0 / 59.94;
+  constexpr double UNEVEN_MS = 4.0;
+  constexpr double LONG_GAP_MS = 100.0;
+  const auto now = std::chrono::steady_clock::now();
+  const u64 reached = s_boundary_marks_reached.load(std::memory_order_acquire);
+  const s64 boundary_ns =
+      s_boundary_time_ns[reached % BOUNDARY_TIMES].load(std::memory_order_acquire);
+  const double since_boundary_ms =
+      reached == 0 ? -1.0 :
+                     (std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch())
+                          .count() -
+                      boundary_ns) /
+                         1e6;
+  std::lock_guard lock(s_picture_mutex);
+  PictureStats& stats = s_pictures;
+  ++stats.shown;
+  if (since_boundary_ms >= 0.0 && since_boundary_ms < LONG_GAP_MS)
+  {
+    ++stats.delays;
+    stats.delay_ms += since_boundary_ms;
+    stats.max_delay_ms = std::max(stats.max_delay_ms, since_boundary_ms);
+  }
+  stats.held_ms += held_ms;
+  stats.max_held_ms = std::max(stats.max_held_ms, held_ms);
+  if (stats.last != std::chrono::steady_clock::time_point{})
+  {
+    const double gap = std::chrono::duration<double, std::milli>(now - stats.last).count();
+    if (gap > LONG_GAP_MS)
+    {
+      ++stats.long_gaps;
+    }
+    else
+    {
+      ++stats.gaps;
+      stats.gap_ms += gap;
+      stats.max_gap_ms = std::max(stats.max_gap_ms, gap);
+      if (std::abs(gap - FIELD_MS) > UNEVEN_MS)
+        ++stats.uneven;
+    }
+  }
+  stats.last = now;
+}
+
+std::string VideoCommon_DescribePictures()
+{
+  std::lock_guard lock(s_picture_mutex);
+  const PictureStats& stats = s_pictures;
+  if (stats.shown == 0 || stats.gaps == 0)
+    return "none";
+  std::string text =
+      fmt::format("{} shown, {:.2f} ms apart on average ({:.2f} max), {} ({:.1f}%) more than "
+                  "4 ms off 16.7, {} gaps over 100 ms left out; held before showing {:.2f} ms "
+                  "avg, {:.2f} max",
+                  stats.shown, stats.gap_ms / stats.gaps, stats.max_gap_ms, stats.uneven,
+                  100.0 * stats.uneven / stats.gaps, stats.long_gaps,
+                  stats.held_ms / stats.shown, stats.max_held_ms);
+  if (stats.delays != 0)
+  {
+    text += fmt::format("; shown {:.2f} ms avg ({:.2f} max) after the last frame boundary the "
+                        "graphics thread had drawn up to",
+                        stats.delay_ms / stats.delays, stats.max_delay_ms);
+  }
+  return text;
+}
+
+void VideoCommon_ResetPictures()
+{
+  std::lock_guard lock(s_picture_mutex);
+  s_pictures = PictureStats{};
+}
+
+double VideoCommon_TakeQueuedLoadMs()
+{
+  return std::exchange(s_queued_load_ms, 0.0);
+}
+
+std::string VideoCommon_DescribeAbortWaits()
+{
+  return Core::System::GetInstance().GetFifo().DescribeAbortWaits();
+}
+
+void VideoCommon_ResetAbortWaits()
+{
+  Core::System::GetInstance().GetFifo().ResetAbortWaits();
 }
 
 void VideoCommon_SyncForSave()
@@ -492,6 +622,99 @@ void VideoCommon_OnXfbCopy()
     StoreSkip(skip);
 }
 
+namespace
+{
+constexpr std::size_t POST_TOKEN_KEPT = 4;
+constexpr u64 POST_TOKEN_FIRST_LOGS = 10;
+constexpr u64 POST_TOKEN_LOG_EVERY = 600;
+
+struct PostTokenDraws
+{
+  bool active = false;
+  u32 draws = 0;
+  u32 vertices = 0;
+  u32 flat_draws = 0;
+  u32 efb_copies = 0;
+  u32 first_efb_copy = 0;
+  std::array<u32, POST_TOKEN_KEPT> textures{};
+  std::size_t texture_count = 0;
+  std::array<u16, POST_TOKEN_KEPT> tokens{};
+  std::size_t token_count = 0;
+};
+PostTokenDraws s_post_token;
+u64 s_post_token_frames = 0;
+
+bool PostTokenLogWanted()
+{
+  static const bool wanted = Orca::GetEnv("ORCA_TEST_FRAME_END_PRESENT") == "1";
+  return wanted && Orca::SessionActive();
+}
+
+void ReportPostTokenDraws()
+{
+  if (!s_post_token.active)
+    return;
+  s_post_token.active = false;
+  if (s_post_token.draws == 0)
+    return;
+  ++s_post_token_frames;
+  if (s_post_token_frames > POST_TOKEN_FIRST_LOGS &&
+      s_post_token_frames % POST_TOKEN_LOG_EVERY != 0)
+  {
+    return;
+  }
+  std::string textures;
+  for (std::size_t i = 0; i < s_post_token.texture_count; ++i)
+    textures += fmt::format("{}{:08x}", i ? " " : "", s_post_token.textures[i]);
+  std::string tokens;
+  for (std::size_t i = 0; i < s_post_token.token_count; ++i)
+    tokens += fmt::format("{}{:04x}", i ? " " : "", s_post_token.tokens[i]);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Frame-end present: frame {} with draws after the end-of-drawing token: {} draws, "
+                 "{} vertices, {} of them flat (2D), {} EFB copies (first to {:08x}), textures "
+                 "[{}], later tokens [{}]",
+                 s_post_token_frames, s_post_token.draws, s_post_token.vertices,
+                 s_post_token.flat_draws, s_post_token.efb_copies, s_post_token.first_efb_copy,
+                 textures, tokens);
+}
+}
+
+void VideoCommon_NotePostTokenDraw(u16 vertices)
+{
+  if (!s_post_token.active || VideoCommon_IsSkippingRender())
+    return;
+  ++s_post_token.draws;
+  s_post_token.vertices += vertices;
+  if (xfmem.projection.type == ProjectionType::Orthographic)
+    ++s_post_token.flat_draws;
+  if (bpmem.genMode.numtexgens == 0)
+    return;
+  const u32 address = bpmem.tex.GetUnit(0).texImage3.image_base << 5;
+  for (std::size_t i = 0; i < s_post_token.texture_count; ++i)
+  {
+    if (s_post_token.textures[i] == address)
+      return;
+  }
+  if (s_post_token.texture_count < POST_TOKEN_KEPT)
+    s_post_token.textures[s_post_token.texture_count++] = address;
+}
+
+void VideoCommon_NotePostTokenToken(u16 token)
+{
+  if (!s_post_token.active || token == END_OF_RENDER_TOKEN)
+    return;
+  if (s_post_token.token_count < POST_TOKEN_KEPT)
+    s_post_token.tokens[s_post_token.token_count++] = token;
+}
+
+void VideoCommon_NotePostTokenEfbCopy(u32 address)
+{
+  if (!s_post_token.active || VideoCommon_IsSkippingRender())
+    return;
+  if (s_post_token.efb_copies++ == 0)
+    s_post_token.first_efb_copy = address;
+}
+
 bool VideoCommon_FrameEndPresentActive()
 {
   static const bool wanted = Orca::GetEnv("ORCA_TEST_FRAME_END_PRESENT") == "1";
@@ -502,6 +725,8 @@ bool VideoCommon_FrameEndPresentActive()
 
 bool VideoCommon_PresentAtXfbCopy()
 {
+  if (s_frame_end_overlay_copies_left != 0)
+    ++s_frame_end_overlay_presents;
   if (!VideoCommon_FrameEndPresentActive())
     return true;
   if (!s_frame_end_awaits)
@@ -512,9 +737,22 @@ bool VideoCommon_PresentAtXfbCopy()
 
 void VideoCommon_NoteXfbCopyDone()
 {
+  ReportPostTokenDraws();
   s_after_frame_end_token = false;
-  if (s_frame_end_overlay_copies_left != 0)
-    --s_frame_end_overlay_copies_left;
+  if (s_frame_end_overlay_copies_left != 0 && --s_frame_end_overlay_copies_left == 0)
+  {
+    ++s_frame_end_resumes;
+    if (s_frame_end_resumes <= 10 || s_frame_end_resumes % 100 == 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Frame-end present: {} copies came without draws after the end-of-drawing "
+                     "token, so pictures are shown at the end of drawing again ({} shown at the "
+                     "XFB copy meanwhile; {} times so far)",
+                     FRAME_END_OVERLAY_COPIES, s_frame_end_overlay_presents,
+                     s_frame_end_resumes);
+    }
+    s_frame_end_overlay_presents = 0;
+  }
   s_frame_end_awaits = VideoCommon_FrameEndPresentActive();
   s_frame_end_ready = !VideoCommon_IsSkippingRender();
 }
@@ -527,6 +765,11 @@ bool VideoCommon_IsFrameEndToken(u16 token)
 bool VideoCommon_TakeFrameEndPresent()
 {
   s_after_frame_end_token = true;
+  if (PostTokenLogWanted() && !VideoCommon_IsSkippingRender())
+  {
+    s_post_token = {};
+    s_post_token.active = true;
+  }
   if (!s_frame_end_awaits)
     return false;
   if (!VideoCommon_FrameEndPresentActive() || VideoCommon_IsSkippingRender())
@@ -831,7 +1074,11 @@ bool VideoCommon_DoStateQueued(PointerWrap& p)
     const std::shared_ptr<RollbackVideoCapture> capture = s_load_capture;
     if (!capture)
       return false;
+    const auto restore_start = std::chrono::steady_clock::now();
     AsyncRequests::GetInstance()->PushBlockingEvent([&] { LoadSplit(p, *capture); });
+    s_queued_load_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - restore_start)
+                            .count();
     system.GetFifo().GpuMaySleep();
     return true;
   }

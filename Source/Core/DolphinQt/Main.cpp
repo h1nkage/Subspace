@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #ifdef _WIN32
+#include <optional>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -30,8 +31,10 @@
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/UX/Overlay.h"
 #include "Core/System.h"
 
+#include "DolphinQt/SaveNameDialog.h"
 #include "DolphinQt/Host.h"
 #include "DolphinQt/MainWindow.h"
 #include "DolphinQt/QtUtils/AnalyticsPrompt.h"
@@ -183,6 +186,9 @@ int main(int argc, char* argv[])
   // QApplication will parse arguments and remove any it recognizes as targeting Qt
   QApplication app(argc, argv);
 
+  if (const std::optional<int> save_name_result = SaveNameDialog::Run(app.arguments()))
+    return *save_name_result;
+
   auto parser = CommandLineParse::CreateParser(CommandLineParse::ParserOptions::IncludeGUIOptions);
   const optparse::Values& options = CommandLineParse::ParseArguments(parser.get(), argc, argv);
   const std::vector<std::string> args = parser->args();
@@ -313,6 +319,7 @@ int main(int argc, char* argv[])
     Settings::Instance().InitDefaultPalette();
     Settings::Instance().ApplyStyle();
 
+    Orca::UX::InitHitboxOverlay();
     MainWindow win{Core::System::GetInstance(), std::move(boot),
                    static_cast<const char*>(options.get("movie"))};
 

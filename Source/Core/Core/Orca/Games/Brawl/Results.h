@@ -93,7 +93,7 @@ private:
 
 ResultsTracker& Tracker();
 
-void ReadResultsFrame(const Core::CPUThreadGuard& guard, int frame);
+void ReadResultsFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating);
 
 bool ResultsVerified();
 

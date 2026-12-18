@@ -274,6 +274,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
                                        cycles_into_future);
     }
     DEBUG_LOG_FMT(VIDEO, "SetPEToken + INT {:#06X}", bp.newvalue & 0xFFFF);
+    VideoCommon_NotePostTokenToken(static_cast<u16>(bp.newvalue & 0xFFFF));
     if (VideoCommon_IsFrameEndToken(static_cast<u16>(bp.newvalue & 0xFFFF)) &&
         VideoCommon_TakeFrameEndPresent())
     {
@@ -353,6 +354,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
       // Check if we are to copy from the EFB or draw to the XFB
       if (PE_copy.copy_to_xfb == 0)
       {
+        VideoCommon_NotePostTokenEfbCopy(destAddr);
         // bpmem.zcontrol.pixel_format to PixelFormat::Z24 is when the game wants to copy from
         // ZBuffer (Zbuffer uses 24-bit Format)
         bool is_depth_copy = bpmem.zcontrol.pixel_format == PixelFormat::Z24;
@@ -423,7 +425,9 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager& 
             !VideoCommon_IsPresentSuppressed() && VideoCommon_PresentAtXfbCopy())
         {
           // below div two to convert from bytes to pixels - it expects width, not stride
+          system.GetFifo().NoteGpuActivity(Fifo::GpuActivity::Present);
           g_presenter->ImmediateSwap(destAddr, destStride / 2, destStride, height);
+          system.GetFifo().NoteGpuActivity(Fifo::GpuActivity::Commands);
         }
         else
         {

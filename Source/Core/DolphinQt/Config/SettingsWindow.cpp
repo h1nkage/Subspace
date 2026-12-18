@@ -202,7 +202,7 @@ SettingsWindow::SettingsWindow(MainWindow* parent) : StackedSettingsWindow{paren
   AddWrappedPane(new GameCubePane{parent}, tr("GameCube"));
   AddWrappedPane(new WiiPane, tr("Wii"));
   AddWrappedPane(new TriforcePane, tr("Triforce"));
-  AddWrappedPane(new NetPlayPane, tr("NetPlay"));
+  AddWrappedPane(new NetPlayPane, tr("Subspace"));
   AddWrappedPane(new AdvancedPane, tr("Advanced"));
 
   OnDoneCreatingPanes();
