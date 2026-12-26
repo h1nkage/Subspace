@@ -4,7 +4,9 @@
 #include "Core/HLE/HLE_Misc.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 
@@ -12,15 +14,21 @@
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Games/Brawl/HitboxView.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/Games/Brawl/ResultsSave.h"
+#include "Core/Orca/HostMusic.h"
 #include "Core/Orca/UX/GamePatches.h"
+#include "Core/Rollback/BenchRollback.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/LoopTop.h"
 #include "Core/Rollback/Rollback.h"
+#include "Core/Rollback/Step5Log.h"
 
 #include "Common/CommonTypes.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/GeckoCode.h"
 #include "Core/HW/CPU.h"
+#include "Core/HW/Memmap.h"
 #include "Core/Host.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -166,6 +174,87 @@ void OrcaPendingCopy(const Core::CPUThreadGuard& guard)
   }
 }
 
+// Host memcpy / __fill_mem for Brawl (Orca::HostMemOn; humboldt123 decomp
+// Runtime.PPCEABI.H/__mem.c, rev 2 code checked in main.dol).
+namespace
+{
+// A guest range that is plain MEM1 or MEM2 through Brawl's BATs (0x8/0xC MEM1, 0x9/0xD MEM2), as
+// a pointer into the RAM copy-on-write protects (Memmap's m_ram / m_exram views); else null.
+u8* PlainRam(Core::System& system, u32 address, u32 size, bool write)
+{
+  auto& memory = system.GetMemory();
+  const u32 segment = address >> 28;
+  const u32 offset = address & 0x0FFFFFFF;
+  u64 limit = 0;
+  if (segment == 0x8 || segment == 0xC)
+    limit = memory.GetRamSizeReal();
+  else if ((segment == 0x9 || segment == 0xD) && memory.GetEXRAM())
+    limit = memory.GetExRamSizeReal();
+  if (u64{offset} + size > limit)
+    return nullptr;
+  return write ? memory.GetPointerForRange(address, size) :
+                 const_cast<u8*>(memory.GetPointerForRangeReadOnly(address, size));
+}
+
+// The hook replaced the function's first instruction, a compare into cr0: do it here and go on
+// with the guest code at the second instruction.
+void RunGuestFromSecond(PowerPC::PowerPCState& ppc_state, u32 a, u32 b)
+{
+  u32 field = a < b ? PowerPC::CR_LT : a > b ? PowerPC::CR_GT : PowerPC::CR_EQ;
+  if (ppc_state.GetXER_SO())
+    field |= PowerPC::CR_SO;
+  ppc_state.cr.SetField(0, field);
+  ppc_state.npc = HLE::CurrentHookAddress() + 4;
+}
+}  // namespace
+
+// memcpy(dst r3, src r4, n r5) returns dst. Brawl's copies byte by byte, forward when src >= dst
+// and backward otherwise (cmplw r4,r3), which is memmove's result for any overlap. First
+// instruction: cmplw r4,r3.
+void OrcaMemcpy(const Core::CPUThreadGuard& guard)
+{
+  auto& system = guard.GetSystem();
+  auto& ppc_state = system.GetPPCState();
+  const u32 dst = ppc_state.gpr[3], src = ppc_state.gpr[4], n = ppc_state.gpr[5];
+  if (n != 0)
+  {
+    const u8* from = PlainRam(system, src, n, false);
+    u8* to = from ? PlainRam(system, dst, n, true) : nullptr;
+    if (!to)
+    {
+      Rollback::Diag::NoteHostMem(false, n, true);
+      RunGuestFromSecond(ppc_state, src, dst);
+      return;
+    }
+    std::memmove(to, from, n);
+  }
+  Rollback::Diag::NoteHostMem(false, n, false);
+  ppc_state.npc = LR(ppc_state);
+}
+
+// __fill_mem(dst r3, val r4, n r5): n bytes of (u8)val; returns nothing (memset returns r3
+// itself). First instruction: cmplwi r5,32.
+void OrcaFillMem(const Core::CPUThreadGuard& guard)
+{
+  auto& system = guard.GetSystem();
+  auto& ppc_state = system.GetPPCState();
+  const u32 dst = ppc_state.gpr[3], n = ppc_state.gpr[5];
+  const u8 value = static_cast<u8>(ppc_state.gpr[4]);
+  if (n != 0)
+  {
+    u8* to = PlainRam(system, dst, n, true);
+    if (!to)
+    {
+      Rollback::Diag::NoteHostMem(true, n, true);
+      RunGuestFromSecond(ppc_state, n, 32);
+      return;
+    }
+    std::memset(to, value, n);
+  }
+  Rollback::Diag::NoteHostMem(true, n, false);
+  ppc_state.npc = LR(ppc_state);
+}
+
 void OrcaGameDraw(const Core::CPUThreadGuard& guard)
 {
   Orca::UX::ReplayPlayback::TraceAfterEnd(Orca::UX::ReplayPlayback::AfterEnd::DrawCall);
@@ -257,6 +346,37 @@ void OrcaDrawMark(const Core::CPUThreadGuard& guard)
   Rollback::Diag::DrawMark(address, it->second);
 }
 
+// Start hook on Brawl's module linker (Link, OSUnlink, Relocate, Undo): logging only, reads the
+// arguments and guest memory, writes nothing.
+// Brawl's music functions on g_sndSystem in a match (Orca/HostMusic.h). A Replace hook: it either
+// does the function itself and returns, or does the first instruction and lets the guest go on.
+void OrcaHostMusic(const Core::CPUThreadGuard& guard)
+{
+  Orca::HostMusic::Hook(guard, HLE::CurrentHookAddress());
+}
+
+// Replace hook on the results screen's "was the game short enough to save" call: the prompt is
+// always on (Orca/Games/Brawl/ResultsSave.h).
+void OrcaResultsPrompt(const Core::CPUThreadGuard& guard)
+{
+  guard.GetSystem().GetPPCState().npc = Orca::UX::ResultsSave::PROMPT_NEXT;
+}
+
+// Replace hook on Brawl's own "save to Wii memory" block, which never runs: whatever Press found.
+void OrcaResultsSaveKey(const Core::CPUThreadGuard& guard)
+{
+  Orca::UX::ResultsSave::Press(guard);
+  guard.GetSystem().GetPPCState().npc = Orca::UX::ResultsSave::PRESS_NEXT;
+}
+
+void OrcaModuleEvent(const Core::CPUThreadGuard& guard)
+{
+  auto& system = guard.GetSystem();
+  const auto& ppc_state = system.GetPPCState();
+  Rollback::Diag::NoteModuleEvent(system, HLE::CurrentHookAddress(), ppc_state.gpr[3],
+                                  ppc_state.gpr[4]);
+}
+
 void OrcaResimHide(const Core::CPUThreadGuard& guard)
 {
   if (!Rollback::SceneHidden())
@@ -306,8 +426,60 @@ void OrcaTraceMark(const Core::CPUThreadGuard& guard)
 
 void OrcaLogicStep(const Core::CPUThreadGuard& guard)
 {
+  // Step 5 measurement logging (log only): this hook's own time, so it is not counted as the
+  // game's. Two clock reads, in an S5 fight only.
+  const bool s5 = Rollback::Step5::FightOpen();
+  const auto s5_from =
+      s5 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   Rollback::NoteLogicStep();
+  // Off unless ORCA_READ_HOLD=1: releases held disc reads before the game's own update call.
+  Rollback::ReadHoldLogicStep(guard);
+  Rollback::NoteLogicStepPads(guard);
   Orca::UX::ReplayPlayback::LogicStep(guard);
   OrcaTraceMark(guard);
+  if (s5)
+  {
+    Rollback::Step5::LogicHook(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - s5_from)
+                                   .count());
+  }
+}
+
+// Replace hook on li r25,1 at the top of Brawl's main loop (gameplay mode): the frame boundary.
+// Rollback::OnGameplayLoopTop emulates the instruction and sets npc.
+void OrcaGameplayLoopTop(const Core::CPUThreadGuard& guard)
+{
+  if (Rollback::Diag::FrameSplit())
+    Rollback::Diag::FrameMark(Rollback::Diag::FRAME_SPLIT_BOUNDARY);
+  Rollback::OnGameplayLoopTop(guard);
+  if (Rollback::Diag::FrameSplit())
+    Rollback::Diag::FrameMark(Rollback::Diag::FRAME_SPLIT_BOUNDARY_DONE);
+}
+
+// Start hooks in the main loop's pacing (port guide G1.4). Brawl runs gameProc 0-3 times per pass
+// by the VI fields elapsed (r20) and an accumulator; a session that does not rewind emulated time
+// can't replay that, so while it drives the loop every pass runs exactly one step (lag slows the
+// game instead).
+// The one-copy rollback benchmark (TEST ONLY, ORCA_TEST_BENCH_ROLLBACK; Rollback/BenchRollback.h)
+// asks for the same while it has a run open: its region loads do not rewind emulated time either.
+// Bench::OneStepPerPass() is one read of a bool, false unless that switch began a run.
+// 0x800172D0 mr r3,r26: before consumeFrameCounter(r20).
+void OrcaPacingElapsed(const Core::CPUThreadGuard& guard)
+{
+  if (Rollback::LoopTop::DrivesLoop() || Rollback::Bench::OneStepPerPass())
+    guard.GetSystem().GetPPCState().gpr[20] = 1;
+}
+
+// 0x8001730C lhz r3,0xF8(r23): before the accumulator update. accumulator - rate * 1 == 0, so
+// exactly one gameProc call, and the accumulator is back to the rate after it.
+void OrcaPacingSteps(const Core::CPUThreadGuard& guard)
+{
+  if (!Rollback::LoopTop::DrivesLoop() && !Rollback::Bench::OneStepPerPass())
+    return;
+  auto& ppc = guard.GetSystem().GetPPCState();
+  ppc.gpr[20] = 1;
+  const u32 app = ppc.gpr[23];
+  const u16 rate = PowerPC::MMU::HostRead<u16>(guard, app + Rollback::LoopTop::APP_RATE);
+  PowerPC::MMU::HostWrite<u32>(guard, rate, app + Rollback::LoopTop::APP_ACCUMULATOR);
 }
 }  // namespace HLE_Misc

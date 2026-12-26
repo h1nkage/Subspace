@@ -25,7 +25,9 @@
 #include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 #include "Core/Orca/Games/Brawl/Results.h"
+#include "Core/Orca/Games/Brawl/ResultsSave.h"
 #include "Core/Orca/Games/Brawl/StageCursors.h"
+#include "Core/Orca/HostMusic.h"
 #include "Core/Orca/Music.h"
 #include "Core/Orca/PanicDiag.h"
 #include "Core/Rollback/ReplayStream.h"
@@ -119,7 +121,15 @@ BrawlModule& Builtin()
 void BrawlModule::OnBoundary(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
                              const std::vector<Orca::Events::PortInfo>& ports, bool alone)
 {
+  u8 own_ports = 0;
+  for (const Orca::Events::PortInfo& p : ports)
+  {
+    if (!p.remote && p.port >= 0 && p.port < 4)
+      own_ports |= static_cast<u8>(1 << p.port);
+  }
+  ResultsSave::Frame(frame, own_ports);
   WriteMenuText(guard);
+  Orca::HostMusic::Frame(guard, resimulating);
   ReadOnlineMenu(guard, resimulating, alone);
   FriendsMove::Frame(guard, frame, resimulating, ports);
   FreshMove::Frame(guard, frame);
@@ -205,7 +215,7 @@ Rollback::InputGate::Masks BrawlModule::Masks(const Core::CPUThreadGuard& guard)
   if (Rules::ProfileRuleset() == Rules::Ruleset::None)
     return masks;
   GuardMemory memory(guard);
-  Orca::Engine::MergeMasks(masks, Rules::SessionMasks(memory));
+  Orca::Engine::MergeMasks(masks, Rules::SessionMasks(memory, ResultsSave::On()));
   Orca::Engine::MergeMasks(masks, Rules::GateMasks(memory));
   Orca::Engine::MergeMasks(masks, OnlineSeats::GateMasks(memory));
   BrawlStages::GateMasks(guard, &masks);

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -98,6 +99,54 @@ struct PeerEvent
   int lead = -1;
 };
 
+// Match-start sync (roadmap step 3, Rollback::MatchSync): a small text message between the
+// players of a room, outside the input stream. Kind "ms" on the relay socket (reliable while
+// connected); never on the direct link, whose packets top out near 1.1 KB.
+constexpr size_t MAX_SYNC_BODY = 16 * 1024;
+struct SyncMessage
+{
+  int seat = -1;     // who sent it (set on receipt)
+  int match = 0;     // the fight's number in the room: a late message of the last fight is told apart
+  std::string type;  // short tag, [a-z0-9-], at most 16 characters
+  std::string body;
+};
+
+// Chat between the players of a room (chat and saving, 2026-12-22): {"k":"chat","v":1,"n":<counter>,
+// "m":"<text>"} through the room's relay. Builds without it ignore the kind. The words are never
+// logged, only the sender's seat and the length.
+constexpr int CHAT_MAX_CHARS = 200;   // code points, after cleaning
+constexpr size_t CHAT_MAX_BYTES = 800;
+constexpr size_t CHAT_MAX_RAW = 4000;  // before cleaning: longer is not looked at
+constexpr int CHAT_RATE_LINES = 5;
+constexpr std::chrono::milliseconds CHAT_RATE_WINDOW{5000};
+// What is really sent keeps to this longer window, so lines the network bunches together are not
+// too many for the receiver's own count.
+constexpr std::chrono::milliseconds CHAT_SEND_WINDOW{5500};
+constexpr std::chrono::seconds CHAT_STALE{10};
+constexpr size_t CHAT_QUEUE = 8;
+constexpr size_t CHAT_REPEATS_KEPT = 16;
+
+struct ChatText
+{
+  bool valid = false;  // it was UTF-8
+  std::string text;    // cleaned; may be empty
+  int chars = 0;       // code points in `text`
+};
+// Control characters and line / paragraph separators become spaces; direction marks and zero-width
+// characters are removed; spaces at both ends are cut.
+ChatText CleanChatText(std::string_view raw);
+
+// At most CHAT_RATE_LINES in any `window`. A refused line does not count.
+class ChatRate
+{
+public:
+  bool Allow(std::chrono::steady_clock::time_point now,
+             std::chrono::milliseconds window = CHAT_RATE_WINDOW);
+
+private:
+  std::deque<std::chrono::steady_clock::time_point> m_times;
+};
+
 struct DirectSummary
 {
   int transport = 0;
@@ -123,6 +172,9 @@ struct GameReport
   int number = 0;
   int set_done = 0;
   int set_winner_seat = -1;
+  // Decided at game set (GameResult::early): the game counts now, but whatever its verdict would end
+  // (the set by its record, or by the room's own tally) waits for ReportSetEnd.
+  bool early = false;
 };
 
 GameReport FromGameResult(const Engine::GameResult& result,
@@ -169,8 +221,30 @@ public:
   void BroadcastNames(const std::vector<KeyframeInfo::Name>& names, int version);
   void DropPeer(int seat, const std::string& reason);
   void HoldJoins(bool holding, bool fight = false);
+  // To every player heard from. False when it can't be queued (too long, a bad tag, 64 waiting).
+  bool SendSync(const SyncMessage& message);
+  std::vector<SyncMessage> TakeSyncMessages();
+  // A chat line of this PC's player, from the launcher. "" when it waits to be sent (the room thread
+  // answers `counter` with a "chat-sent" message once it went out or got stale); else why it is
+  // refused: not-text, too-long, no-room, too-fast. `test`: a made-up line of ORCA_TEST_CHAT_AT, with
+  // no limit of its own and no answer. Any thread.
+  std::string QueueChat(int counter, const std::string& text, bool test = false);
   bool FreshTicket(bool fresh, std::string* ticket, std::string* store_url, std::string* error);
+  // The ticket the room holds now ("" when it has none). Never asks the server for one.
+  std::string HeldTicket() const;
   std::string Code() const;
+  // Read-only, for the replay upload (2026-12-22). MatchId: the room's current match id, or the
+  // last one it had once the room said the match is over ("" when it never had one). Site: the
+  // service origin (ORCA_SITE without a trailing slash).
+  std::string MatchId() const;
+  std::string Site() const;
+  // The replay id and link the room server reserved for this room's next game ("" when it named
+  // none). They change each time a game's replay is stored.
+  std::string ReplayId() const;
+  std::string ReplayLink() const;
+  // The id ReplayId() replaced, the last time it replaced one ("" when it never did). After a
+  // game's replay is stored, this is the id that was announced for that game.
+  std::string ReplayIdBefore() const;
   u64 Generation() const;
   std::string SeatName(int seat) const;
   std::vector<u8> HelloControls() const;
@@ -192,12 +266,29 @@ public:
   void SetOpponentPlugged(bool plugged);
   void ReportGame(GameReport report);
   void ReportGameStart(int start);
+  // See Online.h. Queued behind the reports. "finish" goes out once per set: at once when the game's
+  // verdict was seen, else when it comes.
+  void ReportSetEnd(int start, int set_done, int set_winner_seat);
   int KnownSetGames() const;
   void ReportDesync();
   void ReportStall();
   void ReportFault();
   void KeepAlive();
   void SendReplayStream(const std::vector<u8>& bytes);
+  // One live-feed block (ReplayCapture's tag, length, payload, hash) as {"t":"fd","b":base64},
+  // sent in order by the room thread. False when it is not queued: its message would reach
+  // 60000 characters, or this feed already passed 2 MiB waiting (the next HEAD block starts
+  // sending again). The blocks sent since the feed's HEAD are kept (up to 2 MiB) and queued
+  // again from the HEAD when the room socket is replaced.
+  bool SendFeedBlock(const std::vector<u8>& block);
+  // Live feed v2 (see Online.h). FeedOpen / FeedClosed are called by the game thread; the room
+  // thread does the sending.
+  bool FeedAccept() const;
+  bool FeedV2() const;
+  void FeedOpen(const std::string& u, int n, const std::string& key, const std::vector<u8>& head);
+  void FeedClosed(const std::string& u, int n);
+  // True once the welcome's queue field was read (Queue() is "private" until then).
+  bool QueueKnown() const;
   void SendReplayPacked(const std::vector<std::vector<u8>>& pieces, int frames);
 
   void Send(const Packet& packet) override;
@@ -293,6 +384,7 @@ struct RoomTestStep
     AppCaps,
     SocketMessage,
     FlushHeld,
+    Chat,  // QueueChat(close_code, text)
   };
   Kind kind;
   int milliseconds = 0;

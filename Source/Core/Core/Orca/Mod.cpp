@@ -1230,7 +1230,7 @@ void LogFirstBrokenGuard(const Core::CPUThreadGuard& guard, const Manifest& mani
                          0;
     if (word != g.word)
     {
-      WARN_LOG_FMT(BOOT,
+      NOTICE_LOG_FMT(BOOT,
                    "Orca mod: builtin {} failed: {:08x} holds {:08x}, not {:08x} (this mod's code "
                    "moved what the builtin's modules rely on; its caps are withdrawn)",
                    BuiltinName(manifest.builtin), address, word, g.word);

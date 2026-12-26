@@ -8,10 +8,9 @@
 #include <QImageReader>
 #include <QPixmap>
 
+#include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
 #include "Common/Logging/Log.h"
-
-#include "Core/Config/MainSettings.h"
 
 bool Resources::m_svg_supported;
 QList<QIcon> Resources::m_platforms;
@@ -56,9 +55,10 @@ QIcon Resources::LoadNamedIcon(std::string_view name, const QString& dir)
   return icon;
 }
 
+// Always the theme that comes with the app.
 static QString GetCurrentThemeDir()
 {
-  return QString::fromStdString(File::GetThemeDir(Config::Get(Config::MAIN_THEME_NAME)));
+  return QString::fromStdString(File::GetSysDirectory() + THEMES_DIR "/" DEFAULT_THEME_DIR);
 }
 
 static QString GetResourcesDir()
@@ -96,6 +96,16 @@ void Resources::Init()
 
   m_misc.append(GetResourceIcon("nobanner"));
   m_misc.append(GetResourceIcon("subspace_logo"));
+  // The app icon's own picture at each size (those of Installer/Subspace.ico), so that the small
+  // ones are not a large one shrunk.
+  QIcon app_icon;
+  for (const int size : {16, 24, 32, 48, 64, 96, 128, 256})
+  {
+    const QPixmap picture(GetResourcesDir() + QStringLiteral("/subspace_icon_%1.png").arg(size));
+    if (!picture.isNull())
+      app_icon.addPixmap(picture);
+  }
+  m_misc.append(app_icon);
 }
 
 QIcon Resources::GetPlatform(DiscIO::Platform platform)
@@ -115,5 +125,7 @@ QIcon Resources::GetMisc(MiscID id)
 
 QIcon Resources::GetAppIcon()
 {
-  return GetMisc(MiscID::Logo);
+  // Its own picture; the About dialog keeps the logo. Without the file, the logo as before.
+  const QIcon icon = GetMisc(MiscID::AppIcon);
+  return icon.isNull() || icon.availableSizes().isEmpty() ? GetMisc(MiscID::Logo) : icon;
 }

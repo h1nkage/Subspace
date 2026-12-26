@@ -193,7 +193,9 @@ struct PowerPCState
   InstructionCache iCache;
   Cache dCache;
 
-  std::array<u8, Rollback::WriteMarks::COUNT + 1> write_marks{};
+  // Sized for the smallest test unit (ORCA_TEST_MARK_SHIFT, WriteMarks.h); last member, so no
+  // other offset moves. Without the switch only the first COUNT + 1 bytes are ever used.
+  std::array<u8, Rollback::WriteMarks::MAX_COUNT + 1> write_marks{};
 
   void UpdateCR1()
   {

@@ -543,7 +543,8 @@ void NetPlayClient::OnChatMessage(sf::Packet& packet)
   // don't need lock to read in this thread
   const Player& player = m_players[pid];
 
-  INFO_LOG_FMT(NETPLAY, "Player {} ({}) wrote: {}", player.name, player.pid, msg);
+  // The words themselves are never logged.
+  NOTICE_LOG_FMT(NETPLAY, "Chat: a line of {} byte(s) from player {}", msg.size(), player.pid);
 
   // add to gui
   m_dialog->AppendChat(fmt::format("{}[{}]: {}", player.name, pid, msg));
@@ -1718,6 +1719,21 @@ std::vector<const Player*> NetPlayClient::GetPlayers()
   return players;
 }
 
+// Called from any thread. The players themselves, copied under the lock: the network thread
+// erases a player who leaves (OnPlayerLeave), so a pointer from GetPlayers() can go away while
+// another thread still reads the name behind it.
+std::vector<Player> NetPlayClient::GetPlayersCopy()
+{
+  std::lock_guard lkp(m_crit.players);
+  std::vector<Player> players;
+  players.reserve(m_players.size());
+
+  for (const auto& pair : m_players)
+    players.push_back(pair.second);
+
+  return players;
+}
+
 const NetSettings& NetPlayClient::GetNetSettings() const
 {
   return m_net_settings;
@@ -2838,6 +2854,18 @@ void NetPlayClient::StopOrcaGateway()
     gateway->Stop();
 }
 
+void NetPlayClient::SetOrcaPublicSite(std::string site)
+{
+  std::lock_guard lock(m_orca_mutex);
+  m_orca_public_site = std::move(site);
+}
+
+std::string NetPlayClient::OrcaReplaySite()
+{
+  std::lock_guard lock(m_orca_mutex);
+  return m_orca_gateway ? m_orca_gateway->ReplaySite() : std::string();
+}
+
 // The room's pongs come from the lobby host, but other players' inputs travel further: through the
 // host to them. Holding each pong back by what's missing makes the engine's link estimate (and so
 // its input delay) match the real trip, as it would against the room service.
@@ -2901,6 +2929,10 @@ void NetPlayClient::OnOrcaRoom(sf::Packet& packet)
     if (!m_orca_backend)
       m_orca_backend = std::make_unique<OrcaBackend>(*this);
     auto fresh = std::make_shared<Orca::Local::Gateway>(*m_orca_backend, room, ticket);
+    {
+      std::lock_guard lock(m_orca_mutex);
+      fresh->SetPublicSite(m_orca_public_site);
+    }
     std::string error;
     if (!fresh->Start(&error))
     {
@@ -3010,8 +3042,20 @@ void NetPlayClient::OnOrcaRoom(sf::Packet& packet)
   {
     u32 conn = 0;
     packet >> conn;
+    // A host on an older build doesn't say it.
+    bool over = false;
+    if (packet && !packet.endOfPacket())
+      packet >> over;
     if (packet && gateway)
-      gateway->OnClosed(conn);
+      gateway->OnClosed(conn, over);
+    break;
+  }
+  case Op::Public:
+  {
+    std::string room, site, ticket;
+    packet >> room >> site >> ticket;
+    if (packet && gateway)
+      gateway->OnPublic(room, site, ticket);
     break;
   }
   case Op::KfResult:

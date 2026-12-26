@@ -82,8 +82,8 @@ static void WarnIfRunningUnderEmulation()
 
   // The process is not native; could use IsWow64Process2 to get native machine type, but for now
   // we can assume it is arm64.
-  PanicAlertFmtT("This build of Dolphin is not natively compiled for your CPU.\n"
-                 "Please run the ARM64 build of Dolphin for a better experience.");
+  PanicAlertFmtT("This build of Subspace is not natively compiled for your CPU.\n"
+                 "Please run the ARM64 build of Subspace for a better experience.");
 }
 
 #endif  // ifdef _WIN32

@@ -4,19 +4,23 @@
 #include "DolphinNoGUI/Platform.h"
 
 #include "Core/Config/MainSettings.h"
+#include "Common/Logging/Log.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/Orca/BootPhase.h"
 #include "Core/Orca/Games/Brawl/HitboxView.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/Profile.h"
 #include "Core/Orca/Sandbox.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/UX/OverlayKey.h"
 #include "Core/Orca/UX/AppOrb.h"
+#include "Core/Orca/UX/Probe.h"
 #include "Core/System.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -27,6 +31,8 @@
 #include <string>
 #include <string_view>
 #include <windowsx.h>
+
+#include <fmt/format.h>
 
 #include "InputCommon/Shortcuts.h"
 #include "VideoCommon/Present.h"
@@ -60,6 +66,8 @@ public:
   void MainLoop() override;
 
   WindowSystemInfo GetWindowSystemInfo() const override;
+  void ApplySavedWindow() override;
+  void LogSavedWindow() override;
 
 protected:
   std::optional<Embed::WindowBounds> EmbedGetBounds() const override;
@@ -80,6 +88,8 @@ private:
   void UpdateEmbedFocus();
   void KeepAdoptedPlaced();
   void SetFullscreen(bool fullscreen);
+  void ChatKey(const char* from);
+  void TestChatKey();
 
   HWND m_hwnd{};
   // The windowed style and placement to go back to.
@@ -98,6 +108,14 @@ private:
   bool m_control_down = false;
   bool m_alt_down = false;
   std::set<WPARAM> m_modifier_keys;
+  // The chat box of the launcher had the keyboard: its Esc must not end the game (WM_SETFOCUS).
+  std::chrono::steady_clock::time_point m_esc_guard_until{};
+  int m_focus_got = 0;
+  int m_focus_lost = 0;
+  int m_chat_keys = 0;
+  int m_esc_ignored = 0;
+  // ApplySavedWindow's log line, kept until the logs are on (LogSavedWindow).
+  std::string m_saved_window_line;
 
   int m_window_x = Config::Get(Config::MAIN_RENDER_WINDOW_XPOS);
   int m_window_y = Config::Get(Config::MAIN_RENDER_WINDOW_YPOS);
@@ -127,7 +145,14 @@ bool PlatformWin32::RegisterRenderWindowClass(bool embedded)
                                 reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
   wc.lpszMenuName = nullptr;
   wc.lpszClassName = WINDOW_CLASS_NAME;
-  wc.hIconSm = LoadIcon(wc.hInstance, IDI_ICON1);
+  // The title bar's icon: the .ico's own image of the small-icon size (16 px at 100 %), not the
+  // 32 px one scaled down. Shared: the system frees it with the process.
+  wc.hIconSm = static_cast<HICON>(LoadImage(wc.hInstance, IDI_ICON1, IMAGE_ICON,
+                                            GetSystemMetrics(SM_CXSMICON),
+                                            GetSystemMetrics(SM_CYSMICON),
+                                            LR_DEFAULTCOLOR | LR_SHARED));
+  if (!wc.hIconSm)
+    wc.hIconSm = wc.hIcon;
 
   if (!RegisterClassEx(&wc))
   {
@@ -285,7 +310,44 @@ bool PlatformWin32::Init()
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
 
   UpdateWindowPosition();
+  // For the launcher's chat over the game.
+  const bool told = Orca::Status::Ui(
+      "window", fmt::format("{{\"hwnd\":{},\"pid\":{}}}", reinterpret_cast<uintptr_t>(m_hwnd),
+                            GetCurrentProcessId()));
+  NOTICE_LOG_FMT(NETPLAY, "Game window: {}", told ? "the launcher was told of it" :
+                                                    "no launcher is listening");
   return true;
+}
+
+// The chat key (F9) in the game window. The launcher may take the keyboard only if this process, the
+// foreground one, lets it. Seen by the window procedure only: the game's input is read as before.
+void PlatformWin32::ChatKey(const char* from)
+{
+  const unsigned long pid = std::strtoul(Orca::GetEnv("ORCA_LAUNCHER_PID").c_str(), nullptr, 10);
+  const bool granted = pid != 0 && AllowSetForegroundWindow(pid);
+  ++m_chat_keys;
+  NOTICE_LOG_FMT(NETPLAY, "Game window: chat key ({}): the launcher {} take the keyboard (error {})",
+                 from, granted ? "may" : "may NOT", granted ? 0 : GetLastError());
+  // Windows may still refuse the change: an Esc meant for the chat box must not end the game.
+  m_esc_guard_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  Orca::Status::Ui("chat-key", granted ? "{\"granted\":true}" : "{\"granted\":false}");
+}
+
+// ORCA_TEST_CHAT_KEY_AT=<frame> (not in release builds): the chat key, once, at that shown frame.
+void PlatformWin32::TestChatKey()
+{
+  static int s_at = [] {
+    const std::string text = Orca::GetEnv("ORCA_TEST_CHAT_KEY_AT");
+    const int at = Orca::UX::ReleaseBuild() ? 0 : std::atoi(text.c_str());
+    if (at > 0)
+      NOTICE_LOG_FMT(NETPLAY, "Game window: TEST switch: the chat key is pressed at shown frame {}", at);
+    return at;
+  }();
+  if (s_at <= 0 || !g_presenter || g_presenter->FrameCount() < static_cast<u64>(s_at))
+    return;
+  s_at = 0;
+  if (Orca::Status::UiListening())
+    ChatKey("TEST switch");
 }
 
 void PlatformWin32::SetTitle(const std::string& string)
@@ -298,6 +360,13 @@ void PlatformWin32::SetTitle(const std::string& string)
 
 void PlatformWin32::MainLoop()
 {
+  // The launcher's chat lines are read from the start, not only once a match asks for something.
+  if (!IsEmbedded() && Orca::Status::UiListening())
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Game window: the launcher's lines are read from now on (commands {})",
+                   Orca::GetEnv("ORCA_SUBSPACE_COMMANDS") == "1" ? "on" : "off: nothing is read");
+    Orca::Online::StartLauncherReader();
+  }
   while (IsRunning())
   {
     UpdateRunningFlag();
@@ -308,9 +377,17 @@ void PlatformWin32::MainLoop()
       UpdateEmbedFocus();
     if (m_adopted)
       KeepAdoptedPlaced();
+    if (!IsEmbedded())
+      TestChatKey();
 
     // TODO: Is this sleep appropriate?
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (!IsEmbedded())
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Game window: totals: keyboard got {} times, lost {} times; chat key {} "
+                            "times; Esc ignored {} times",
+                   m_focus_got, m_focus_lost, m_chat_keys, m_esc_ignored);
   }
 }
 
@@ -321,6 +398,57 @@ WindowSystemInfo PlatformWin32::GetWindowSystemInfo() const
   wsi.render_window = reinterpret_cast<void*>(m_hwnd);
   wsi.render_surface = reinterpret_cast<void*>(m_hwnd);
   return wsi;
+}
+
+// Init ran before the settings were read: the window has the default 640x480 at Windows' own place
+// and is not fullscreen, whatever was saved. Now that they are read, use them.
+void PlatformWin32::ApplySavedWindow()
+{
+  if (IsEmbedded() || m_adopted || !m_hwnd)
+    return;
+  const int x = Config::Get(Config::MAIN_RENDER_WINDOW_XPOS);
+  const int y = Config::Get(Config::MAIN_RENDER_WINDOW_YPOS);
+  const int width = Config::Get(Config::MAIN_RENDER_WINDOW_WIDTH);
+  const int height = Config::Get(Config::MAIN_RENDER_WINDOW_HEIGHT);
+  const bool fullscreen = Config::Get(Config::MAIN_FULLSCREEN);
+  const bool sized = width > 0 && height > 0;
+  const bool placed = x >= 0 && y >= 0;
+  if (!m_window_fullscreen && (sized || placed))
+  {
+    const UINT dpi = GetDpiForSystem();
+    UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+    if (!sized)
+      flags |= SWP_NOSIZE;
+    if (!placed)
+      flags |= SWP_NOMOVE;
+    SetWindowPos(m_hwnd, nullptr, x, y,
+                 MulDiv(width, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI),
+                 MulDiv(height, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI), flags);
+    UpdateWindowPosition();
+  }
+  if (fullscreen && !m_window_fullscreen)
+  {
+    ProcessEvents();
+    SetFullscreen(true);
+  }
+  if (Config::Get(Config::MAIN_DISABLE_SCREENSAVER))
+    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+  RECT rc{};
+  GetWindowRect(m_hwnd, &rc);
+  // Logged by LogSavedWindow: with a new user folder the NETPLAY log is not on yet here.
+  m_saved_window_line = fmt::format(
+      "Game window: saved settings used: position {}, {}, size {}x{}, fullscreen {}; "
+      "the window is now {}x{} at {}, {}{}",
+      x, y, width, height, fullscreen ? 1 : 0, rc.right - rc.left, rc.bottom - rc.top, rc.left,
+      rc.top, m_window_fullscreen ? " (fullscreen)" : "");
+}
+
+void PlatformWin32::LogSavedWindow()
+{
+  if (m_saved_window_line.empty())
+    return;
+  NOTICE_LOG_FMT(NETPLAY, "{}", m_saved_window_line);
+  m_saved_window_line.clear();
 }
 
 void PlatformWin32::UpdateWindowPosition()
@@ -586,6 +714,15 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
       namespace Orb = Orca::UX::AppOrb;
       if (wParam == VK_F8 && Orb::HandleHostKey(Orb::HostKey::Feedback))
         return 0;
+      if (wParam == VK_F9)
+      {
+        if (Orca::Status::UiListening())
+        {
+          platform->ChatKey("F9");
+          return 0;
+        }
+        NOTICE_LOG_FMT(NETPLAY, "Game window: chat key (F9): no launcher is listening");
+      }
     }
     if (!(lParam & (1 << 30)) && (GetKeyState(VK_CONTROL) & 0x8000) &&
         (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) && wParam == 'H' &&
@@ -649,6 +786,16 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     }
     else if (!(lParam & (1 << 30)) && wParam == VK_ESCAPE)
     {
+      if (std::chrono::steady_clock::now() < platform->m_esc_guard_until)
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Game window: Esc ignored: the chat key was just pressed, or the "
+                                "keyboard just came back from the launcher's chat box");
+        ++platform->m_esc_ignored;
+        return 0;
+      }
+      NOTICE_LOG_FMT(NETPLAY, "Game window: Esc: {}", platform->m_window_fullscreen ?
+                                                          "leaves full screen" :
+                                                          "ends the game");
       if (platform->m_window_fullscreen)
         platform->SetFullscreen(false);
       else
@@ -688,6 +835,19 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
       }
       InputCommon::Shortcuts::Get().SynchronizeHeldKeys(held_keys);
       platform->m_window_focus = true;
+      if (!platform->IsEmbedded())
+      {
+        const bool guard = Orca::Online::LauncherTyping(std::chrono::seconds(1));
+        if (guard)
+        {
+          platform->m_esc_guard_until =
+              std::max(platform->m_esc_guard_until,
+                       std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        }
+        NOTICE_LOG_FMT(NETPLAY, "Game window: got the keyboard ({} times, lost {}){}",
+                       ++platform->m_focus_got, platform->m_focus_lost,
+                       guard ? "; it was in the launcher's chat box: Esc is ignored for 1 s" : "");
+      }
       InputCommon::Shortcuts::Get().SetFocus(true);
       if (platform->IsEmbedded())
         if (const HWND root = GetAncestor(hwnd, GA_ROOT); root && root != hwnd)
@@ -701,6 +861,11 @@ LRESULT PlatformWin32::WndProc(const HWND hwnd, const UINT msg, const WPARAM wPa
     if (platform)
     {
       platform->m_window_focus = false;
+      if (!platform->IsEmbedded())
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Game window: lost the keyboard ({} times, got {})",
+                       ++platform->m_focus_lost, platform->m_focus_got);
+      }
       platform->m_modifier_keys.clear();
       platform->m_shift_down = false;
       platform->m_control_down = false;

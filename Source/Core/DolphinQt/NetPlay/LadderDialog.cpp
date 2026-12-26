@@ -7,13 +7,17 @@
 #include <optional>
 #include <vector>
 
+#include <QApplication>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QFont>
 #include <QHeaderView>
 #include <QLabel>
+#include <QPainter>
 #include <QPushButton>
 #include <QShowEvent>
+#include <QStyle>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QTimer>
 #include <QUrl>
@@ -25,6 +29,7 @@
 #include "Common/HttpRequest.h"
 #include "Core/Config/NetplaySettings.h"
 #include "Core/Orca/SafeJson.h"
+#include "DolphinQt/Account/AvatarArt.h"
 #include "DolphinQt/NetPlay/MatchDialog.h"
 #include "DolphinQt/QtUtils/QueueOnObject.h"
 
@@ -32,6 +37,38 @@ namespace
 {
 constexpr size_t FORMER_NAMES_SHOWN = 10;
 constexpr int REFRESH_COOLDOWN_SECONDS = 10;
+constexpr int AVATAR_ROLE = Qt::UserRole + 1;
+constexpr int AVATAR_PAD = 4;
+
+// The player's avatar left of the name, at its own size (AvatarArt draws it).
+class NameDelegate final : public QStyledItemDelegate
+{
+public:
+  using QStyledItemDelegate::QStyledItemDelegate;
+
+  void paint(QPainter* painter, const QStyleOptionViewItem& option,
+             const QModelIndex& index) const override
+  {
+    QStyledItemDelegate::paint(painter, option, index);
+    QStyleOptionViewItem item(option);
+    initStyleOption(&item, index);
+    const QWidget* const table = option.widget;
+    const QStyle* const style = table ? table->style() : QApplication::style();
+    const QRect place = style->subElementRect(QStyle::SE_ItemViewItemDecoration, &item, table);
+    AvatarArt::Instance()->Paint(painter, place.topLeft(), index.data(AVATAR_ROLE).toInt(),
+                                 table ? table->window()->palette() : option.palette);
+  }
+
+protected:
+  // The picture's place is kept free as an icon's is.
+  void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override
+  {
+    QStyledItemDelegate::initStyleOption(option, index);
+    option->features |= QStyleOptionViewItem::HasDecoration;
+    // .076 is one row higher than the others.
+    option->decorationSize = QSize(AvatarArt::SIDE, AvatarArt::SIDE + 1);
+  }
+};
 
 QString SeasonTitle(const std::string& season)
 {
@@ -90,6 +127,10 @@ LadderDialog::LadderDialog(QWidget* parent) : QDialog(parent)
   m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
   m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
   m_table->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+  m_table->setItemDelegateForColumn(1, new NameDelegate(m_table));
+  m_table->verticalHeader()->setDefaultSectionSize(AvatarArt::SIDE + 1 + 2 * AVATAR_PAD);
+  connect(AvatarArt::Instance(), &AvatarArt::Loaded, m_table->viewport(),
+          qOverload<>(&QWidget::update));
 
   m_status = new QLabel;
   m_status->setWordWrap(true);
@@ -136,6 +177,7 @@ void LadderDialog::showEvent(QShowEvent* event)
 
 void LadderDialog::Refresh()
 {
+  AvatarArt::Instance()->Load();
   const auto now = std::chrono::steady_clock::now();
   if (m_loading ||
       (m_loaded_once && now - m_last_load < std::chrono::seconds(REFRESH_COOLDOWN_SECONDS)))
@@ -241,6 +283,12 @@ void LadderDialog::Show(const std::string& site, const std::string& body)
                        Cell(QString::number(static_cast<int>(NumberOf(player, "rank"))),
                             Qt::AlignRight | Qt::AlignVCenter));
       QTableWidgetItem* name_cell = Cell(QString::fromStdString(name->second.get<std::string>()));
+      // A server of before sends none: .000, as everywhere else.
+      const double avatar = NumberOf(player, "avatar");
+      name_cell->setData(AVATAR_ROLE,
+                         avatar >= 0.0 && avatar <= Orca::Account::AVATAR_EXTRA ?
+                             Orca::Account::AvatarOrDefault(static_cast<int>(avatar)) :
+                             Orca::Account::AVATAR_DEFAULT);
       QFont bold = name_cell->font();
       bold.setBold(true);
       name_cell->setFont(bold);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <bit>
 #include <map>
 #include <utility>
 #include <vector>
@@ -147,6 +148,15 @@ TEST(OrcaSetBlock, HeaderRoundTripsAndStartsAFreshSet)
   EXPECT_EQ(SetBlock::ReadSet(m), s);
   EXPECT_GT(SetBlock::WriteHeader(m, {Mode::Casual, Ruleset::Brawl}), 0);
   EXPECT_EQ(SetBlock::ReadSet(m), SetState{});
+  // Only the length differs: still a fresh set.
+  EXPECT_GT(SetBlock::WriteHeader(m, {Mode::Ranked, Ruleset::Brawl}), 0);
+  SetBlock::WriteSet(m, s);
+  const SetBlock::Header five{Mode::Ranked, Ruleset::Brawl, true};
+  EXPECT_GT(SetBlock::WriteHeader(m, five), 0);
+  ASSERT_TRUE(SetBlock::ReadHeader(m));
+  EXPECT_EQ(*SetBlock::ReadHeader(m), five);
+  EXPECT_EQ(SetBlock::ReadSet(m), SetState{});
+  EXPECT_EQ(SetBlock::WriteHeader(m, five), 0);
   EXPECT_GT(SetBlock::Clear(m), 0);
   EXPECT_FALSE(SetBlock::ReadHeader(m));
   EXPECT_EQ(SetBlock::Clear(m), 0);
@@ -779,5 +789,256 @@ TEST(OrcaRankedSet, MetaKnightTiebreakLimitIsSixAndSevenLoses)
     const SetState result = Play(tie, Ruleset::Brawl, 1000, Result(0, 1, 1, 1, 0x18), live);
     EXPECT_EQ(result.records[0].winner, grabs == 6 ? 0 : 1);
     EXPECT_EQ(result.records[0].how, grabs == 6 ? How::Percent : How::Ledge);
+  }
+}
+
+namespace
+{
+constexpr SetBlock::Header RANKED{Mode::Ranked, Ruleset::Brawl};
+
+EndRead GameSet(ResultBlock block)
+{
+  block.firsts = (block.ports[0].place == 0) + (block.ports[1].place == 0);
+  EndRead end;
+  end.game_set = true;
+  end.decision = block.decision;
+  end.block = block;
+  return end;
+}
+
+// The set as it stands on the last frame of a fight that began at 1000.
+SetState Fought(const std::vector<RankedSet::Live>& live)
+{
+  SetState s = RankedSet::Step({}, Ruleset::Brawl, At(Scene::Fight), 1000);
+  u32 frame = 1001;
+  for (const RankedSet::Live& l : live)
+  {
+    RankedSet::Facts f = At(Scene::Fight);
+    f.live = l;
+    f.live_read = true;
+    s = RankedSet::Step(s, Ruleset::Brawl, f, frame++);
+  }
+  return s;
+}
+}
+
+TEST(OrcaRankedSet, LedgeGrabsStopCountingAtGameSet)
+{
+  std::vector<RankedSet::Live> live = Grabs(0, 30);
+  RankedSet::Live grab = LiveAt(false, 3, 0, 0, 0, true);
+  grab.game_won = true;
+  live.push_back(grab);
+  const ResultBlock won = Result(0, 1, 3, 0);
+  const SetState s = Play({}, Ruleset::Brawl, 1000, won, live);
+  EXPECT_EQ(s.records[0].ledge, (std::array<u8, 2>{30, 0}));
+  EXPECT_EQ(s.records[0].winner, 0);
+  live.back().game_won = false;
+  EXPECT_EQ(Play({}, Ruleset::Brawl, 1000, won, live).records[0].how, How::Ledge);
+}
+
+TEST(OrcaRankedSet, TheRecordAtGameSetIsTheResultsScreens)
+{
+  const auto check = [](const std::vector<RankedSet::Live>& live, const ResultBlock& at_game_set,
+                        const ResultBlock& at_results, bool sudden) {
+    const EndVerdict v = DecideAtGameSet(GameSet(at_game_set), Fought(live), RANKED, 1500);
+    ASSERT_EQ(v.kind, EndVerdict::Kind::Decided);
+    GameResult late = FromRecord(Play({}, Ruleset::Brawl, 1000, at_results, live, sudden), 0);
+    late.early = true;
+    late.decided_frame = 1500;
+    EXPECT_EQ(v.result, late);
+    EXPECT_EQ(v.result.start, 1000);
+    EXPECT_EQ(v.result.frame, 1000);
+  };
+  check({LiveAt(false, 1, 1, 10, 20)}, Result(1, 0, 0, 1), Result(1, 0, 0, 1), false);
+  ResultBlock level = Result(0, 0, 2, 2);
+  level.decision = 1;
+  ResultBlock after = Result(1, 0, 2, 2);
+  after.decision = 1;
+  check({LiveAt(true, 2, 2, 40, 88)}, level, after, true);
+  check({LiveAt(true, 2, 2, 50, 50)}, level, after, true);
+  // Both lost their last stock on one frame, port 1 over the ledge limit: a tie, early and late.
+  std::vector<RankedSet::Live> live = Grabs(0, 40);
+  const EndVerdict v =
+      DecideAtGameSet(GameSet(Result(0, 0, 0, 0)), Fought(live), RANKED, 1500);
+  ASSERT_EQ(v.kind, EndVerdict::Kind::Decided);
+  EXPECT_EQ(v.result.kind, GameResult::Kind::Draw);
+  EXPECT_EQ(v.result.how, static_cast<int>(How::Tie));
+  check(live, Result(0, 0, 0, 0), Result(1, 0, 0, 0), true);
+  // Time up without the snapshot: the results screen decides.
+  EXPECT_EQ(DecideAtGameSet(GameSet(level), Fought({LiveAt(false, 2, 2, 40, 88)}), RANKED, 1500).kind,
+            EndVerdict::Kind::Undecided);
+}
+
+TEST(OrcaRankedSet, AGameNotDecidedEarlyStillHasItsNumbers)
+{
+  const Orca::Engine::PlayerStats stats{{85, 120, -1, -1}, {3, 1, -1, -1}};
+  ResultsTracker t;
+  SetState s;
+  int frame = 995;
+  std::vector<GameResult> out;
+  const ResultBlock won = Result(0, 1);
+  const auto run = [&](Scene scene, bool game_set) {
+    RankedSet::Facts f = At(scene);
+    f.block = won;
+    f.decision = static_cast<u8>(won.decision);
+    if (scene == Scene::Fight)
+      f.live = LiveAt(false, 1, 1, 0, 0);
+    s = RankedSet::Step(s, Ruleset::Brawl, f, static_cast<u32>(frame));
+    Reading r;
+    r.scene = scene;
+    r.set = s;
+    r.header = RANKED;
+    if (scene == Scene::Fight)
+    {
+      r.end = game_set ? GameSet(won) : EndRead{};
+      if (game_set)
+        r.end->stats = stats;
+    }
+    t.Store(frame, r, 0);
+    for (GameResult& g : t.Confirm(frame, 10))
+      out.push_back(std::move(g));
+    ++frame;
+  };
+  for (int i = 0; i < 5; ++i)
+    run(Scene::Other, false);
+  for (int i = 0; i < 20; ++i)
+    run(Scene::Fight, false);
+  run(Scene::Fight, true);
+  EXPECT_TRUE(out.empty());
+  run(Scene::Results, false);
+  run(Scene::Results, false);
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_TRUE(out[0].from_set_block);
+  EXPECT_FALSE(out[0].early);
+  EXPECT_EQ(out[0].stats, stats);
+}
+
+namespace
+{
+constexpr u32 FIGHT_ENTRIES = 0x80A00000;
+constexpr u32 FIGHT_OWNERS = 0x80B00000;
+
+// A fight whose entries belong to these ports, with `ports.size()` owners of their own.
+FakeMemory Fighters(const std::vector<u32>& ports)
+{
+  constexpr u32 MODULE = 0x80800000, SECTIONS = 0x80801000, BSS = 0x80810000, MANAGER = 0x80820000;
+  FakeMemory m;
+  m.Write32(0x800030C8, MODULE);
+  m.Write32(MODULE, 27);
+  m.Write32(MODULE + 0x0C, 7);
+  m.Write32(MODULE + 0x10, SECTIONS);
+  m.Write32(SECTIONS, 0);
+  m.Write32(SECTIONS + 8 * 6, BSS);
+  m.Write32(BSS, 0);
+  m.Write32(BSS + 0x2E88, MANAGER);
+  m.Write32(MANAGER, FIGHT_ENTRIES);
+  m.Write32(MANAGER + 4, static_cast<u32>(ports.size()));
+  for (u32 i = 0; i < ports.size(); ++i)
+  {
+    const u32 entry = FIGHT_ENTRIES + 0x244 * i;
+    const u32 owner = FIGHT_OWNERS + 0x2000 * i;
+    for (u32 at = 0; at < 0x244; ++at)
+      m.bytes[entry + at] = 0;
+    m.Write32(entry + 0x58, ports[i]);
+    m.Write32(entry + 0x28, owner);
+    m.Write32(owner, owner + 0x100);
+    m.Write32(owner + 0x100, 0);
+    m.Write32(owner + 0x100 + 0x24, std::bit_cast<u32>(10.75f * static_cast<float>(i + 1)));
+    m.Write32(owner + 0x100 + 0x8F0, i + 1);
+  }
+  m.writes = 0;
+  return m;
+}
+}
+
+TEST(OrcaRankedSet, ReadsEveryPortsPercentAndEdgeGrabs)
+{
+  using Orca::Engine::PlayerStats;
+  FakeMemory m = Fighters({0, 1});
+  EXPECT_EQ(RankedSet::ReadPlayerStats(m), (PlayerStats{{10, 21, -1, -1}, {1, 2, -1, -1}}));
+  EXPECT_EQ(m.writes, 0);
+  EXPECT_EQ(RankedSet::ReadPlayerStats(Fighters({3, 0, 2, 1})),
+            (PlayerStats{{21, 43, 32, 10}, {2, 4, 3, 1}}));
+  // A gap in the ports; a port's first entry counts.
+  EXPECT_EQ(RankedSet::ReadPlayerStats(Fighters({1, 3, 1})),
+            (PlayerStats{{-1, 10, -1, 21}, {-1, 1, -1, 2}}));
+
+  // Port 1's owner can't be followed, port 2's numbers make no sense.
+  m.Write32(FIGHT_ENTRIES + 0x28, 0x81234567);
+  m.Write32(FIGHT_OWNERS + 0x2000 + 0x100 + 0x24, std::bit_cast<u32>(-1.0f));
+  m.Write32(FIGHT_OWNERS + 0x2000 + 0x100 + 0x8F0, 0x80000000);
+  EXPECT_EQ(RankedSet::ReadPlayerStats(m), PlayerStats{});
+  EXPECT_EQ(RankedSet::ReadPlayerStats(FakeMemory{}), PlayerStats{});
+}
+
+TEST(OrcaRankedSet, TheSetsEndWaitsForTheResultsScreen)
+{
+  for (const bool recorded : {true, false})
+  {
+    ResultsTracker t;
+    const SetState won_one = Play({}, Ruleset::Brawl, 50, Result(0, 1));
+    SetState s = won_one;
+    int frame = 995;
+    std::vector<GameResult> out;
+    std::vector<ResultsTracker::DecidedLater> later;
+    int plug = 10;
+    const auto run = [&](Scene scene, bool game_set, const ResultBlock& block) {
+      RankedSet::Facts f = At(scene);
+      f.block = block;
+      f.decision = static_cast<u8>(block.decision);
+      if (scene == Scene::Fight)
+        f.live = LiveAt(false, 1, 1, 0, 0);
+      s = RankedSet::Step(s, Ruleset::Brawl, f, static_cast<u32>(frame));
+      Reading r;
+      r.scene = scene;
+      r.set = s;
+      r.header = RANKED;
+      if (scene == Scene::Fight)
+        r.end = game_set ? GameSet(block) : EndRead{};
+      // The set's own record has no such numbers: they don't make it disagree.
+      if (game_set)
+        r.end->stats.edge_grabs = {3, 1, -1, -1};
+      t.Store(frame, r, 0);
+      EarlyGate gate;
+      gate.session = gate.seats_plugged = plug == 10;
+      gate.final_frame = frame;
+      t.SetEarlyGate(gate);
+      for (GameResult& g : t.Confirm(frame, plug))
+        out.push_back(std::move(g));
+      for (auto& l : t.TakeDecidedLater())
+        later.push_back(std::move(l));
+      ++frame;
+    };
+    const ResultBlock won = Result(0, 1);
+    for (int i = 0; i < 5; ++i)
+      run(Scene::Other, false, won);
+    for (int i = 0; i < 20; ++i)
+      run(Scene::Fight, false, won);
+    EXPECT_TRUE(t.OpenGameStart());
+    run(Scene::Fight, true, won);
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_TRUE(out[0].early && out[0].from_set_block);
+    EXPECT_EQ(out[0].number, 2);
+    EXPECT_EQ(out[0].start, 1000);
+    EXPECT_EQ(out[0].frame, 1000);
+    EXPECT_EQ(out[0].decided_frame, 1020);
+    EXPECT_EQ(out[0].set_done, 0);
+    EXPECT_FALSE(t.OpenGameStart());
+    // The other player leaves: nobody is plugged any more.
+    plug = 0x7FFFFFFF;
+    run(Scene::Fight, true, won);
+    ResultBlock last = won;
+    if (!recorded)
+      last.decision = 9;
+    run(Scene::Results, false, last);
+    run(Scene::Results, false, last);
+    EXPECT_EQ(out.size(), 1u);
+    ASSERT_EQ(later.size(), 2u);
+    EXPECT_EQ(later[0].kind, ResultsTracker::DecidedLater::Kind::FightLeft);
+    EXPECT_EQ(later[0].game.end_frame, 1022);
+    EXPECT_EQ(later[1].kind, ResultsTracker::DecidedLater::Kind::Over);
+    EXPECT_EQ(later[1].agrees, recorded);
+    EXPECT_EQ(later[1].set_done, 1);
+    EXPECT_EQ(later[1].set_winner, 0);
   }
 }

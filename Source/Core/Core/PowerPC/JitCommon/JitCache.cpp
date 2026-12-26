@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -20,6 +21,7 @@
 #include "Core/Host.h"
 #include "Core/Orca/JitWarm.h"
 #include "Core/Orca/PanicDiag.h"
+#include "Core/Orca/Profile.h"
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
@@ -84,6 +86,7 @@ void JitBaseBlockCache::Clear()
 #endif
   if (Rollback::Diag::g_jit_code_log)
     Rollback::Diag::JitCodeCleared("blocks");
+  const Rollback::Diag::BlockGoneScope gone(Rollback::Diag::BlockGone::Cleared);
   m_jit.js.fifoWriteAddresses.clear();
   m_jit.js.pairedQuantizeAddresses.clear();
   m_jit.js.noSpeculativeConstantsAddresses.clear();
@@ -219,6 +222,14 @@ void JitBaseBlockCache::FinalizeBlock(JitBlock& block, bool block_link,
   }
 
   Orca::JitWarm::OnBlockFinalized(block);
+  if (Rollback::Diag::CostProfile())
+  {
+    std::vector<std::pair<u32, u32>> words;
+    words.reserve(block.originalSize);
+    for (u32 i = 0; i < block.originalSize; ++i)
+      words.emplace_back(code_buffer[i].address, code_buffer[i].inst.hex);
+    Rollback::Diag::NoteBlockFinalized(block.effectiveAddress, block.feature_flags, words);
+  }
 }
 
 JitBlock* JitBaseBlockCache::GetBlockFromStartAddress(u32 addr, CPUEmuFeatureFlags feature_flags)
@@ -324,6 +335,41 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
 {
   if (Rollback::Diag::g_jit_code_log)
     Rollback::Diag::JitCodeInvalidated(address, length, forced);
+  // Orca (Orca::KeepUnchangedCodeOn): a guest invalidation keeps every block whose code bytes
+  // still hash to what was compiled, as a rollback load does (EraseChangedCode). Brawl's module
+  // loader flushes and invalidates whole modules it reloads unchanged at the same address, and
+  // dcbf/dcbst on data next to code hit code lines too; Dolphin erased and recompiled all of it
+  // (the early-fight JIT stalls). A kept block starts where a recompiled one would, with the
+  // same code, so block boundaries and emulated time are the same either way. valid_block bits
+  // stay set (a stale bit only costs a lookup that finds nothing).
+  if (!forced && Orca::KeepUnchangedCodeOn())
+  {
+    if (length == 32 && (physical_address & 0x1fu) == 0 && !valid_block.Test(physical_address / 32))
+      return;
+    RestoreResult result;
+    const Rollback::Diag::BlockGoneScope gone(Rollback::Diag::BlockGone::GuestChanged, address,
+                                              length);
+    const auto check_start = std::chrono::steady_clock::now();
+    EraseChangedCode(physical_address, address, length, &result, false);
+    if (result.kept != 0 || result.erased != 0)
+    {
+      const auto check_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - check_start)
+                                .count();
+      Rollback::Diag::CostNoteGuestInvalidation(result.kept, result.erased,
+                                                static_cast<u64>(check_ns));
+    }
+    if (result.erased != 0)
+    {
+      for (u32 i = address; i < address + length; i += 4)
+      {
+        m_jit.js.fifoWriteAddresses.erase(i);
+        m_jit.js.pairedQuantizeAddresses.erase(i);
+        m_jit.js.noSpeculativeConstantsAddresses.erase(i);
+      }
+    }
+    return;
+  }
   // Optimization for the case of invalidating a single cache line, which is used by the dcb*
   // instructions. If the valid_block bit for that cacheline is not set, we can safely skip
   // the remaining invalidation logic.
@@ -349,6 +395,8 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
   if (destroy_block)
   {
     // destroy JIT blocks
+    const Rollback::Diag::BlockGoneScope gone(Rollback::Diag::BlockGone::GuestInvalidated, address,
+                                              length);
     ErasePhysicalRange(physical_address, length);
 
     // If the code was actually modified, we need to clear the relevant entries from the
@@ -365,6 +413,83 @@ void JitBaseBlockCache::InvalidateICacheInternal(u32 physical_address, u32 addre
       }
     }
   }
+}
+
+JitBaseBlockCache::RestoreResult JitBaseBlockCache::InvalidateRestoredCode(u32 initial_address,
+                                                                          u32 initial_length)
+{
+  // Same page walk as InvalidateICache.
+  RestoreResult result;
+  const Rollback::Diag::BlockGoneScope gone(Rollback::Diag::BlockGone::RestoreChanged,
+                                            initial_address, initial_length);
+  u32 address = initial_address;
+  u32 length = initial_length;
+  while (length > 0)
+  {
+    const auto translated = m_jit.m_mmu.JitCache_TranslateAddress(address);
+
+    const bool address_from_bat = translated.valid && translated.translated && translated.from_bat;
+    const int shift = address_from_bat ? PowerPC::BAT_INDEX_SHIFT : PowerPC::HW_PAGE_INDEX_SHIFT;
+    const u32 mask = ~((1u << shift) - 1u);
+    const u32 first_address = address;
+    const u32 last_address = address + (length - 1u);
+    if ((first_address & mask) == (last_address & mask))
+    {
+      if (translated.valid)
+        EraseChangedCode(translated.address, address, length, &result);
+      return result;
+    }
+
+    const u32 end_of_page = (first_address + (1u << shift)) & mask;
+    const u32 length_this_page = end_of_page - first_address;
+    if (translated.valid)
+      EraseChangedCode(translated.address, address, length_this_page, &result);
+    address = address + length_this_page;
+    length = length - length_this_page;
+  }
+  return result;
+}
+
+void JitBaseBlockCache::EraseChangedCode(u32 physical_address, u32 address, u32 length,
+                                         RestoreResult* result, bool log)
+{
+  if (log && Rollback::Diag::g_jit_code_log)
+    Rollback::Diag::JitCodeInvalidated(address, length, true);
+  // valid_block bits are left set on purpose: kept blocks still cover those cache lines, and a
+  // cleared bit would make a later single-line icbi skip them. A stale set bit only costs a
+  // lookup that finds nothing.
+  // The fifo / paired-quantize / speculative-constant address sets are the caller's to forget
+  // (a forced invalidation never touches them either).
+  const Orca::PanicDiag::GuestRam ram = Orca::PanicDiag::RamOf(m_jit.m_system);
+  std::vector<JitBlock*> stale;
+  std::vector<const JitBlock*> checked;
+  // Collect first, erase after: erasing edits the block_range_map sets being walked.
+  auto start = block_range_map.lower_bound(physical_address & BLOCK_RANGE_MAP_MASK);
+  const auto end = block_range_map.lower_bound(physical_address + length);
+  for (; start != end; ++start)
+  {
+    for (JitBlock* block : start->second)
+    {
+      if (!block->OverlapsPhysicalRange(physical_address, length))
+        continue;
+      // A block spanning several macro blocks is listed in each of them.
+      if (std::ranges::find(checked, block) != checked.end())
+        continue;
+      checked.push_back(block);
+      if (block->orca_code_hash != 0 &&
+          Orca::PanicDiag::CodeHash(ram, block->physical_addresses) == block->orca_code_hash)
+      {
+        ++result->kept;
+      }
+      else
+      {
+        stale.push_back(block);
+        ++result->erased;
+      }
+    }
+  }
+  for (JitBlock* block : stale)
+    EraseSingleBlock(*block);
 }
 
 void JitBaseBlockCache::ErasePhysicalRange(u32 address, u32 length)
@@ -525,6 +650,7 @@ void JitBaseBlockCache::UnlinkBlock(const JitBlock& block)
 
 void JitBaseBlockCache::DestroyBlock(JitBlock& block)
 {
+  Rollback::Diag::NoteBlockDestroyed(block.effectiveAddress, block.feature_flags);
   if (m_entry_points_ptr)
   {
     if (m_entry_points_ptr[block.fast_block_map_index] == block.normalEntry)

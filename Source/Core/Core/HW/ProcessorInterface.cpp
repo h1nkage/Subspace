@@ -289,9 +289,9 @@ void ProcessorInterfaceManager::IOSNotifyPowerButtonCallback(Core::System& syste
     std::static_pointer_cast<IOS::HLE::STMEventHookDevice>(stm)->PowerButton();
 }
 
-void ProcessorInterfaceManager::ResetButton_Tap()
+void ProcessorInterfaceManager::ResetButton_Tap(bool own_restart)
 {
-  if (Orca::SessionActive())
+  if (Orca::SessionActive() && !own_restart)
     return;
   if (!Core::IsRunning(m_system))
     return;

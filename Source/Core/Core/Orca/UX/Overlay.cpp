@@ -186,8 +186,9 @@ LinkView ViewOf(const Events::LinkStats& stats)
 
 void OverlayModel::OnPorts(int frame, const std::vector<Events::PortInfo>& ports, double now_ms)
 {
-  (void)now_ms;
   std::vector<std::string> notices;
+  // SetEnd's messages after a leave say it already.
+  const bool leave_said = SetEnd::Current().CoversLeave(now_ms);
   std::unique_lock lk(m_lock);
   (void)frame;
   const auto find = [](const std::vector<Events::PortInfo>& list, int port) {
@@ -211,7 +212,7 @@ void OverlayModel::OnPorts(int frame, const std::vector<Events::PortInfo>& ports
     if (!p.remote)
       continue;
     const auto now = find(ports, p.port);
-    if (now == ports.end() || now->name != p.name)
+    if ((now == ports.end() && !leave_said) || (now != ports.end() && now->name != p.name))
       notices.push_back(fmt::format("{} left", NameOf(p)));
   }
   m_ports = ports;
@@ -2266,6 +2267,7 @@ void DrawReplayControls()
       dl->AddRectFilled(min, max, white(0.16f), 6 * k);
     dl->AddRect(min, max, white(0.7f), 6 * k, 0, std::max(1.0f, 1.5f * k));
     const float cx = (r.x0 + r.x1) / 2, cy = (r.y0 + r.y1) / 2;
+    const float lit = view.render_locked ? 0.35f : 1.0f;
     if (view.clip_busy && view.clip_render)
     {
       dl->AddRectFilled(ImVec2(cx - 6 * k, cy - 6 * k), ImVec2(cx + 6 * k, cy + 6 * k),
@@ -2275,7 +2277,7 @@ void DrawReplayControls()
     {
       const float stroke = std::max(1.5f, 1.8f * k);
       const ImVec2 body_min(cx - 10 * k, cy - 2 * k), body_max(cx + 10 * k, cy + 9 * k);
-      dl->AddRect(body_min, body_max, white(1.0f), 1.5f * k, 0, stroke);
+      dl->AddRect(body_min, body_max, white(lit), 1.5f * k, 0, stroke);
       const ImVec2 hinge(cx - 10 * k, cy - 3.5f * k);
       const ImVec2 arm(20 * k, -5.5f * k);
       const ImVec2 thick(0.9f * k, 3.4f * k);
@@ -2284,9 +2286,9 @@ void DrawReplayControls()
         const ImVec2 at = along(t);
         return ImVec2(at.x - thick.x, at.y - thick.y);
       };
-      dl->AddQuad(along(0), along(1), lifted(1), lifted(0), white(1.0f), stroke);
+      dl->AddQuad(along(0), along(1), lifted(1), lifted(0), white(lit), stroke);
       for (const float t : {0.2f, 0.5f, 0.8f})
-        dl->AddLine(along(t - 0.08f), lifted(t + 0.08f), white(1.0f), stroke);
+        dl->AddLine(along(t - 0.08f), lifted(t + 0.08f), white(lit), stroke);
     }
   }
   if (view.overlay_menu)
@@ -2434,7 +2436,9 @@ void DrawReplayControls()
     help = !view.clip_busy ? "Create a clip" : view.clip_render ? "" : "Stop making the clip";
     break;
   case BarItem::Render:
-    help = !view.clip_busy ? "Render the whole replay" : view.clip_render ? "Stop rendering" : "";
+    help = view.clip_busy ? (view.clip_render ? "Stop rendering" : "") :
+           view.render_locked ? "Render the whole replay (after the game has finished)" :
+                                "Render the whole replay";
     break;
   case BarItem::RenderAs:
     help = "Choose a name, then render the whole replay";

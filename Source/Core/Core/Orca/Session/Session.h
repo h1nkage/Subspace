@@ -33,6 +33,10 @@ inline bool IsUnplugged(const Pad& pad)
 constexpr int NEVER = 0x3fffffff;
 constexpr int MAX_PADS_IN_PACKET = 64;
 constexpr int MAX_FRAMES_AHEAD = 240;
+// Session::SetGuardDelay: the highest guard delay, and the most it raises the delay per frame (so
+// a raise never leaves a gap wider than one packet's newest inputs, max_pads_per_packet).
+constexpr int MAX_GUARD_DELAY = 30;
+constexpr int GUARD_DELAY_STEP = 7;
 constexpr int MAX_HISTORY_IN_PACKET = 512;
 constexpr int MAX_SNAPSHOT_EVERY = 4;
 constexpr int RTT_SAMPLES = 15;
@@ -40,6 +44,33 @@ constexpr size_t MAX_DELAY_NOTES = 16;
 constexpr int SPARED_FRAMES = 4;
 constexpr int NEED_WINDOWS = 45;
 using Pads = std::array<Pad, MAX_SEATS>;
+
+// Desync report: the pads a session handed the game for each of the last 300 frames (a frame's
+// last run counts), as "pads <frame> <seat 0 hex> <seat 1 hex> ..." lines after a "padsconfirmed"
+// line with the confirmed frame at the newest of them. Frames after that one may be guesses.
+std::string RecentUsedPadsText();
+// The pads a session handed the game for `frame` at its last run, if still kept (the last 300).
+std::optional<std::array<Pad, MAX_SEATS>> UsedPadsOf(int frame);
+// The session's confirmed frame when it last handed the game pads (-1 before any).
+int UsedPadsConfirmed();
+
+// Test switches for the misprediction test (PORT_GUIDE roadmap step 2). A seat mask names copies
+// by their local seat: bit s is the copy whose own player sits in seat s.
+// - no_prediction_seats: that copy never guesses (stall limit 0 for the whole session), so it never
+//   rolls back: the run's ground truth.
+// - mispredict_frames > 0 on mispredict_seats: that copy's guess for another seat's missing input
+//   is the input from this many frames before the newest one known, not the newest. Wrong far
+//   more often, so nearly every guessed frame is rolled back.
+struct TestHooks
+{
+  unsigned no_prediction_seats = 0;
+  int mispredict_frames = 0;
+  unsigned mispredict_seats = 0;
+};
+void SetTestHooks(const TestHooks& hooks);
+const TestHooks& GetTestHooks();
+// Guesses taken from the older input since the process began (per seat guessed, per frame run).
+u64 TestForcedGuesses();
 
 class Game
 {
@@ -167,13 +198,18 @@ struct Stats
   int rollbacks = 0;
   int resimulated_frames = 0;
   int deepest_rollback = 0;
+  // Rollbacks by depth (frames re-run): [d - 1] for d = 1..7, [7] for 8 or more.
+  std::array<int, 8> rollback_depths{};
   int idle_rollbacks = 0;
   int saves = 0;
   int snapshot_every = 1;
   int stalls = 0;
   int checksums_matched = 0;
   int confirmed_frame = -1;
+  // The match's delay; in a guard window, the one the window ends with (guard_delay is the
+  // delay in use there, 0 outside one).
   int delay = 0;
+  int guard_delay = 0;
   bool delay_fixed = false;
   bool delay_automatic = false;
   int delay_raises = 0;
@@ -197,6 +233,58 @@ struct Stats
   int checksums_made = 0;
   double checksum_ms = 0;
   double checksum_max_ms = 0;
+  // Two-PC checks (PORT_GUIDE "Logs each step needs", step 1). The frames whose checksums were
+  // compared with another seat's; the other seats' checksums still waiting for this side's; the
+  // mismatch if there was one; a running hash of this side's checksums, marked every
+  // CHAIN_EVERY of them (the two sides' marks are equal while they agree and began together);
+  // and how far time sync moved the speed.
+  static constexpr int CHAIN_EVERY = 5;
+  int first_compared_frame = -1;
+  int last_compared_frame = -1;
+  int peer_checksums_waiting = 0;
+  int desync_frame = -1;
+  u64 desync_here = 0;
+  u64 desync_there = 0;
+  u64 checksum_chain = 0;
+  int chain_count = 0;
+  int chain_frame = -1;
+  u64 chain_mark = 0;
+  double speed_least = 1.0;
+  double speed_most = 1.0;
+  int speed_steered = 0;
+  int speed_steps = 0;
+  // Dropped inputs (PORT_GUIDE roadmap step 2). The
+  // local player's pad as the session was offered it, a boundary or an early/late read at a time:
+  // stored for a frame; offered again for the newest frame stored (a stall or a wait reads the
+  // same frame again, and an early read is read again at the boundary: local_repolls); refused
+  // because its frame is older than the newest stored (the frames after a guard delay ends were
+  // sent already: local_refused); either of those while differing from the pad kept; frames that
+  // got the held pad because the delay rose; and button presses that were only ever in pads not
+  // stored (down in one, up in the pad kept before it and in the next pad stored): the game never
+  // saw those.
+  int local_stored = 0;
+  int local_repolls = 0;
+  int local_refused = 0;
+  int local_refused_changed = 0;
+  int local_held_frames = 0;
+  int local_lost_presses = 0;
+  int local_lost_last_frame = -1;
+  // Wall time between one stored pad and the next, in frame periods: under 0.5 (two frames read
+  // nearly the same instant of the controller: a repeated sample), 0.5 to 1.5 (as it should be),
+  // 1.5 to 2.5 and over 2.5 (controller time no frame read: a skipped sample).
+  std::array<int, 4> local_sample_gaps{};
+};
+
+// Step 5 measurement logging (Rollback/Step5Log.h): counts only, kept apart from Stats. Never
+// read by the session, never in a packet.
+// guess_age[n - 1]: rollbacks whose wrong guess was n frames old (n = 1..10), [10] for 11 or more.
+// cause: what differed between the pads used and the pads that arrived, on the seats that are
+// not local: [0] buttons only, [1] main stick only, [2] C-stick only, [3] several or triggers,
+// [4] nothing differed (the rollback was not caused by an input).
+struct Step5Counts
+{
+  std::array<int, 11> guess_age{};
+  std::array<int, 5> cause{};
 };
 
 class Session
@@ -211,6 +299,18 @@ public:
   void OnRoundTrip(int rtt_ms);
   void SetFixedDelay(std::optional<int> frames, bool automatic = false);
   void SetPredictionWindow(int frames);
+  // No prediction: every frame waits for every seat's input (stall limit 0, as while catching up).
+  // Gameplay-only rollback uses it at match end so no rollback crosses Brawl's teardown.
+  void SetConfirmedOnly(bool on) { m_confirmed_only = on; }
+  bool ConfirmedOnly() const { return m_confirmed_only; }
+  // Gameplay-only rollback's guard windows (countdown loads, match end): every frame waits for
+  // confirmed input there, so the local input is sent this many frames ahead instead (at most
+  // MAX_GUARD_DELAY), and the frames run without waiting. The delay rises GUARD_DELAY_STEP frames
+  // per frame (the frames in between get the held pad). nullopt goes back to the match's delay at
+  // once: the next presses are dropped until the frames already sent run out (the caller ends the
+  // window where those frames do not matter: before GO, after the match).
+  void SetGuardDelay(std::optional<int> frames);
+  std::optional<int> GuardDelay() const { return m_guard_delay; }
   std::optional<int> FixedDelay() const { return m_fixed_delay; }
   void OnLocalHitch();
   void OnLoadHitch();
@@ -277,17 +377,22 @@ public:
   bool LateSeat(int seat) const;
   void EndForPeer(std::string error) { FailPeer(std::move(error)); }
   const Stats& GetStats() const { return m_stats; }
+  const Step5Counts& GetStep5() const { return m_step5; }
   int CurrentFrame() const { return m_frame; }
   bool Resimulating() const { return m_resim_until >= 0; }
   std::optional<std::chrono::steady_clock::time_point> TakeAppliedSample();
   bool InputStalled() const { return m_stalling && m_stall_ended_ms < 0; }
   std::vector<int> MissingInputSeats() const;
+  // The last frame whose input from `seat` has arrived (input-wait logs).
+  int InputsKnownThrough(int seat) const { return KnownThrough(seat); }
   int Delay() const { return m_delay; }
   double SpeedScale() const { return m_speed_scale; }
   bool NeedsBoundarySample() const;
   bool LateSampleDue() const;
   bool SampleLate(const Pads& pads, double ms_after_boundary);
   int ConfirmedFrame() const;
+  // The pads the session holds for a frame (final once the frame is confirmed). For traces only.
+  Pads TracePads(int frame) const { return PadsFor(frame); }
   int FinalFrame() const { return std::min({m_frame, ConfirmedFrame() + 1, m_dirty}); }
   const std::map<int, u64>& LocalChecksums() const { return m_local_checksums; }
 
@@ -319,6 +424,9 @@ private:
   bool LocalPlanned(int target) const;
   void AdaptDelay();
   void RaiseToLink();
+  void StepGuardDelay();
+  // The delay that plug and unplug frames leave room for: max_delay, or the guard delay above it.
+  int PlanDelay() const;
   void NoteDelay(int from, std::string why);
   int DelayOfInput(int frame) const;
   std::optional<int> LatencyDelay(double margin_ms) const;
@@ -379,6 +487,10 @@ private:
   std::optional<int> m_pending_checksum;
   int m_last_sent_newest = -1;
   bool m_stalling = false;
+  bool m_confirmed_only = false;
+  // Buttons down in refused local pads and not yet seen in a stored one (Stats::local_lost_presses).
+  u16 m_refused_bits = 0;
+  std::optional<std::chrono::steady_clock::time_point> m_last_stored_time;
   int m_last_saved = -1;
   std::set<int> m_saved;
   int m_snapshot_every = 1;
@@ -386,6 +498,9 @@ private:
   int m_delay;
   std::optional<int> m_fixed_delay;
   bool m_fixed_delay_automatic = false;
+  std::optional<int> m_guard_delay;
+  int m_guard_saved_delay = 0;
+  bool m_guard_skip_window = false;
   int m_window_start = 0;
   int m_guessed_frames = 0;
   int m_window_resimulated = 0;
@@ -464,6 +579,7 @@ private:
   std::vector<std::string> m_delay_notes;
 
   Stats m_stats;
+  Step5Counts m_step5;  // log only (Step5Counts above)
   std::string m_error;
   bool m_error_from_peer = false;
 };

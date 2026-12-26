@@ -1013,10 +1013,10 @@ void AchievementManager::LoadGameCallback(int result, const char* error_message,
   instance.m_loading_volume.reset(nullptr);
   if (result == RC_API_FAILURE)
   {
-    WARN_LOG_FMT(ACHIEVEMENTS, "Load data request rejected for old Dolphin version.");
-    OSD::AddMessage("RetroAchievements no longer supports this version of Dolphin.",
+    WARN_LOG_FMT(ACHIEVEMENTS, "Load data request rejected for old Subspace version.");
+    OSD::AddMessage("RetroAchievements no longer supports this version of Subspace.",
                     OSD::Duration::VERY_LONG, OSD::Color::RED);
-    OSD::AddMessage("Please update Dolphin to a newer version.", OSD::Duration::VERY_LONG,
+    OSD::AddMessage("Please update Subspace to a newer version.", OSD::Duration::VERY_LONG,
                     OSD::Color::RED);
     return;
   }

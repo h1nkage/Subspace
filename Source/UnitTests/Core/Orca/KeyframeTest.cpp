@@ -34,6 +34,7 @@
 #include "Common/IOFile.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
+#include "Core/Orca/Local/LocalProto.h"
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Orca/SafeJson.h"
@@ -96,9 +97,10 @@ void U32(std::vector<u8>& raw, size_t offset, u32 value)
 TEST(OrcaKeyframe, ReplayRoundTripsInputsAndTypedEvents)
 {
   auto original = Replay(4321);
-  original.frames[42].header = ReplayHeader{1, 2, 0, 3, 55};
+  original.frames[42].header = ReplayHeader{1, 1, 0, 3, 55};
   original.frames[42].room_teams = 12;
   original.frames[43].room_teams = 10;
+  original.frames[44].header = ReplayHeader{2, 1, 1, 7, 55};
   original.boundary.room_teams = 0;
   original.frames[99].clear_ready = true;
   const auto blob = PackKeyframe(4321, original);
@@ -167,7 +169,7 @@ TEST(OrcaKeyframe, BoundsCountsSeatsAndPayloadLengthsBeforeAllocation)
                                                                         {60, 0xffffffff},
                                                                         {64, 4},
                                                                         {68, 129},
-                                                                        {78, 65},
+                                                                        {78, static_cast<u32>(MAX_CONTROLS + 1)},
                                                                         {99, 0}})
   {
     auto raw = original;
@@ -186,7 +188,8 @@ TEST(OrcaKeyframe, BoundsDecompressionAndTypedHeaderValues)
   replay.boundary.ports = std::make_shared<const std::vector<Orca::Events::PortInfo>>();
   const auto original = Raw(PackKeyframe(0, replay));
   for (const auto [offset, value] : std::vector<std::pair<size_t, u32>>{
-           {64, 2}, {68, 3}, {72, 3}, {76, 2}, {80, 4}, {88, 2}, {92, 24}, {92, 26}, {92, 255}})
+           {64, 2}, {68, 3}, {72, 2}, {72, 3}, {76, 2}, {80, 8}, {88, 2}, {92, 24}, {92, 26},
+           {92, 255}})
   {
     auto raw = original;
     U32(raw, offset, value);
@@ -637,7 +640,10 @@ TEST(OrcaKeyframe, ASmallReplayTravelsInTheOffer)
   wire["t"] = picojson::value("msg");
   wire["to"] = picojson::value(std::string(64, 'p'));
   wire["d"] = picojson::value(KeyframeOfferToJson(big));
-  EXPECT_LT(picojson::value(wire).serialize().size(), 56u * 1024);
+  // The room server, the lobby gateway and the client's WebSocket each take messages up to 1 MiB.
+  const size_t wire_size = picojson::value(wire).serialize().size();
+  EXPECT_LT(wire_size, 128u * 1024);
+  EXPECT_LT(wire_size, Orca::Local::MAX_TEXT_BYTES / 4);
 }
 
 TEST(OrcaKeyframe, AnInlineReplayIsBoundedAndChecked)
@@ -1088,7 +1094,7 @@ TEST(OrcaReplayStream, HeaderBytesMatchRoomsGoldenFixture)
   EXPECT_EQ(chunked.size(), 1516u);
   EXPECT_EQ(Orca::Mod::Sha256Hex(
                 std::string_view(reinterpret_cast<const char*>(chunked.data()), chunked.size())),
-            "36d2a4e821fd27739e20fcd4726b42be65d1c3420b2e7a47bc47ea79f2222c7e");
+            "fc1cb5706081a96e862540124d322b698117586569de75ecc7619bc119ff0e81");
   RecordProperty("chunked_fixture_hex", Common::BytesToHexString(chunked));
 }
 
@@ -1097,7 +1103,7 @@ TEST(OrcaReplayStream, RepackedPiecesKeepTheWholeHistory)
   auto original = Replay(8200, 500);
   original.frames[0].seed = 77;
   original.frames[0].menu_exit = MENU_EXIT_RANKED;
-  original.frames[42].header = ReplayHeader{1, 2, 0, 3, 55};
+  original.frames[42].header = ReplayHeader{1, 1, 0, 3, 55};
   original.frames[99].clear_ready = true;
   original.frames[0].room_teams = 12;
   original.frames[43].room_teams = 10;
@@ -1287,7 +1293,7 @@ TEST(OrcaReplayStream, RoundTripsWholeOrInPieces)
   auto original = Replay(1000, 500);
   original.frames[0].seed = 77;
   original.frames[0].menu_exit = MENU_EXIT_RANKED;
-  original.frames[42].header = ReplayHeader{1, 2, 0, 3, 55};
+  original.frames[42].header = ReplayHeader{1, 1, 0, 3, 55};
   original.frames[99].clear_ready = true;
   const std::vector<u8> bytes = Stream(original, 7);
   for (const size_t piece : {bytes.size(), size_t{1}, size_t{13}, size_t{4096}})
@@ -1353,7 +1359,7 @@ TEST(OrcaReplayStream, ResumesWithARepackedBacklog)
   auto original = Replay(1407, 500);
   original.frames[0].seed = 77;
   original.frames[0].menu_exit = MENU_EXIT_RANKED;
-  original.frames[42].header = ReplayHeader{1, 2, 0, 3, 55};
+  original.frames[42].header = ReplayHeader{1, 1, 0, 3, 55};
   original.frames[99].clear_ready = true;
   auto ports = std::make_shared<std::vector<Orca::Events::PortInfo>>(*original.frames[735].ports);
   ports->at(0).name = "new name";
@@ -1488,7 +1494,7 @@ TEST(OrcaReplayStream, RefusesAChangedOverlappingFrame)
       ports->at(0).port = 1;
       break;
     case 5:
-      frame.header = ReplayHeader{1, 2, 0, 3, 55};
+      frame.header = ReplayHeader{1, 1, 0, 3, 55};
       break;
     case 6:
       frame.clear_ready = true;
@@ -1919,7 +1925,18 @@ TEST(OrcaKeyframe, TagAssignmentsAreBoundedAndRoundTripWithoutNames)
     U32(raw, raw.size() - 12, value);
     EXPECT_FALSE(UnpackKeyframe(Compressed(raw), &frame, &decoded));
   }
+  // A player's saved tags are made together, so one port can have several in a frame.
   replay.boundary.tag_assignments = {{0, 1, false, false}, {0, 2, false, false}};
+  const auto several = PackKeyframe(0, replay);
+  ASSERT_FALSE(several.empty());
+  ASSERT_TRUE(UnpackKeyframe(several, &frame, &decoded));
+  EXPECT_EQ(decoded.boundary.tag_assignments, replay.boundary.tag_assignments);
+  replay.boundary.tag_assignments = std::vector<TagAssignment>(120, TagAssignment{0, 1});
+  const auto most = PackKeyframe(0, replay);
+  ASSERT_FALSE(most.empty());
+  ASSERT_TRUE(UnpackKeyframe(most, &frame, &decoded));
+  EXPECT_EQ(decoded.boundary.tag_assignments, replay.boundary.tag_assignments);
+  replay.boundary.tag_assignments = std::vector<TagAssignment>(121, TagAssignment{0, 1});
   EXPECT_TRUE(PackKeyframe(0, replay).empty());
   replay.boundary.tag_assignments = {{0, 120, false, false}};
   EXPECT_TRUE(PackKeyframe(0, replay).empty());

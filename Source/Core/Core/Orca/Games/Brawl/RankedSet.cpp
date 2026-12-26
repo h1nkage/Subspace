@@ -41,6 +41,8 @@ constexpr u32 RULE_MODE = 0x02;
 constexpr u32 RULE_STOCKS = 0x04;
 constexpr u32 RULE_STOCK_MINUTES = 0x08;
 constexpr u8 DECISION_TIME_UP = 1;
+constexpr u8 DECISION_WIN = 2;
+constexpr u8 DECISION_TEAM_WIN = 3;
 constexpr u8 DECISION_NO_CONTEST = 9;
 
 u32 SetRule(const GuestMemory& m)
@@ -215,7 +217,8 @@ SetState Step(SetState s, Ruleset ruleset, const Facts& f, u32 frame, bool best_
                                         SetBlock::FIGHT_SUDDEN);
       }
       s.fight_flags |= SetBlock::FIGHT_SEEN;
-      if (!(s.fight_flags & (SetBlock::FIGHT_SUDDEN | SetBlock::FIGHT_TIMEUP)))
+      // Not during "GAME!" either, or the record made there and the results screen's would differ.
+      if (!(s.fight_flags & (SetBlock::FIGHT_SUDDEN | SetBlock::FIGHT_TIMEUP)) && !f.live.game_won)
       {
         for (int i = 0; i < 2; ++i)
         {
@@ -294,6 +297,28 @@ SetState Step(SetState s, Ruleset ruleset, const Facts& f, u32 frame, bool best_
   return s;
 }
 
+bool JudgesTimeOut(Ruleset ruleset)
+{
+  return Judged(RulesOf(ruleset));
+}
+
+std::optional<SetState> StepAsResults(SetState set, Ruleset ruleset, const ResultBlock& block,
+                                      u32 frame, bool best_of_5)
+{
+  // Both players out of stocks on one frame: Brawl plays a sudden death next, and the results
+  // screen's record is then a tie before the ledge limit is looked at.
+  if (TiedForFirst(block) && !(set.fight_flags & SetBlock::FIGHT_TIMEUP))
+    set.fight_flags |= SetBlock::FIGHT_SUDDEN;
+  Facts facts;
+  facts.scene = Scene::Results;
+  facts.block = block;
+  facts.decision = static_cast<u8>(block.decision);
+  SetState after = Step(set, ruleset, facts, frame, best_of_5);
+  if (after.games == set.games)
+    return std::nullopt;
+  return after;
+}
+
 int WriteSetRules(GuestMemory& memory, const SetState& set, const Ranked::Ruleset& rules,
                   std::optional<std::pair<u8, u8>> stocks_minutes)
 {
@@ -331,6 +356,8 @@ constexpr u32 MODULES_LIST = 0xD8;
 constexpr u32 LIST_STATUS = 0x70;
 constexpr u32 OWNER_DATA_STOCKS = 0x34;
 constexpr u32 OWNER_DATA_DAMAGE = 0x24;
+constexpr u32 OWNER_DATA_EDGE_GRABS = 0x8F0;
+constexpr u32 MOST_EDGE_GRABS = 9999;
 constexpr u32 STATUS_KIND = 0x34;
 constexpr u32 GLOBAL_RESULT_INFO = 0x18;
 constexpr u32 RESULT_DECISION = 0x1378;
@@ -367,6 +394,22 @@ u32 SoraMeleeBss(const GuestMemory& m)
 }
 }
 
+namespace
+{
+constexpr u32 SCENE_MANAGER = 0x805A0060;
+constexpr u32 SCENE_CURRENT = 0x04;
+constexpr u32 MELEE_STATE = 0xD8;
+constexpr u8 MELEE_STATE_GAME_SET = 0x80;
+
+bool GameSetShown(const GuestMemory& m)
+{
+  const u32 manager = Ptr(m, SCENE_MANAGER);
+  const u32 scene = manager ? Ptr(m, manager + SCENE_CURRENT) : 0;
+  return scene && m.Valid(scene + MELEE_STATE) &&
+         (m.Read8(scene + MELEE_STATE) & MELEE_STATE_GAME_SET);
+}
+}
+
 Live ReadLiveFight(const GuestMemory& m)
 {
   Live live;
@@ -374,7 +417,10 @@ Live ReadLiveFight(const GuestMemory& m)
   const u32 info = global ? Ptr(m, global + GLOBAL_RESULT_INFO) : 0;
   if (!info || !m.Valid(info + RESULT_DECISION))
     return live;
-  live.time_up = m.Read8(info + RESULT_DECISION) == DECISION_TIME_UP;
+  const u8 decision = m.Read8(info + RESULT_DECISION);
+  live.time_up = decision == DECISION_TIME_UP;
+  live.game_won = (decision == DECISION_WIN || decision == DECISION_TEAM_WIN) && GameSetShown(m) &&
+                  !EarlyResultsOff();
   const u32 bss = SoraMeleeBss(m);
   const u32 manager = bss ? Ptr(m, bss + G_FT_ENTRY_MANAGER) : 0;
   const u32 entries = manager ? Ptr(m, manager) : 0;
@@ -441,10 +487,46 @@ Live ReadLiveFight(const GuestMemory& m)
   return live;
 }
 
+Orca::Engine::PlayerStats ReadPlayerStats(const GuestMemory& m)
+{
+  Orca::Engine::PlayerStats stats;
+  const u32 bss = SoraMeleeBss(m);
+  const u32 manager = bss ? Ptr(m, bss + G_FT_ENTRY_MANAGER) : 0;
+  const u32 entries = manager ? Ptr(m, manager) : 0;
+  if (!entries || !m.Valid(manager + 4))
+    return stats;
+  const u32 count = std::min<u32>(m.Read32(manager + 4), 8);
+  std::array<bool, 4> seen{};
+  for (u32 i = 0; i < count; ++i)
+  {
+    const u32 e = entries + ENTRY_SIZE * i;
+    if (!m.Valid(e + ENTRY_SIZE - 1))
+      break;
+    const u32 port = m.Read32(e + ENTRY_PLAYER_NO);
+    if (port >= seen.size() || std::exchange(seen[port], true))
+      continue;
+    const u32 owner = Ptr(m, e + ENTRY_OWNER);
+    const u32 data = owner ? Ptr(m, owner) : 0;
+    if (!data)
+      continue;
+    if (m.Valid(data + OWNER_DATA_DAMAGE) && m.Valid(data + OWNER_DATA_DAMAGE + 3))
+    {
+      const float damage = std::bit_cast<float>(m.Read32(data + OWNER_DATA_DAMAGE));
+      if (damage >= 0 && damage < 10000)
+        stats.percent[port] = static_cast<int>(damage);
+    }
+    if (m.Valid(data + OWNER_DATA_EDGE_GRABS) && m.Valid(data + OWNER_DATA_EDGE_GRABS + 3))
+    {
+      const u32 grabs = m.Read32(data + OWNER_DATA_EDGE_GRABS);
+      if (grabs <= MOST_EDGE_GRABS)
+        stats.edge_grabs[port] = static_cast<int>(grabs);
+    }
+  }
+  return stats;
+}
+
 namespace
 {
-constexpr u32 SCENE_MANAGER = 0x805A0060;
-constexpr u32 SCENE_CURRENT = 0x04;
 constexpr u32 MELEE_RULE = 0x54;
 constexpr u32 RULE_FRAMES_RUN = 0xE4;
 constexpr int PAUSED_AFTER = 2;
@@ -566,6 +648,49 @@ Facts ReadFacts(const GuestMemory& memory, bool live)
   return f;
 }
 
+namespace
+{
+std::atomic<u32> s_fight_id{0};
+}
+
+void SetFightId(u32 id)
+{
+  s_fight_id.store(id & 0x7FFFFFFFu, std::memory_order_relaxed);
+}
+
+u32 FightId()
+{
+  return s_fight_id.load(std::memory_order_relaxed);
+}
+
+namespace
+{
+// Live passes only, for the log: the counts "GAME!" froze, and whether a grab came after it.
+void NoteLedgeFrozen(const SetState& set, const Live& live, int frame)
+{
+  static bool s_frozen = false;
+  static bool s_later = false;
+  static std::array<bool, 2> s_on{};
+  if (!set.fight)
+    s_frozen = s_later = false;
+  if (!live.game_won || !set.fight)
+    return;
+  bool grab = false;
+  for (int i = 0; i < 2; ++i)
+    grab |= s_frozen && live.on_ledge[i] && !s_on[i];
+  s_on = live.on_ledge;
+  if (!s_frozen || (grab && !s_later))
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Result at game set: ledge count frozen at game set: {}/{} (later grab seen: {}), "
+                   "frame {}",
+                   set.ledge[0], set.ledge[1], grab ? "yes" : "no", frame);
+  }
+  s_frozen = true;
+  s_later |= grab;
+}
+}
+
 void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
 {
   if (!ResultsVerified() || Rules::ProfileRuleset() == Rules::Ruleset::None)
@@ -590,8 +715,30 @@ void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating)
                        std::memory_order_relaxed);
   }
   const SetState before = SetBlock::ReadSet(memory);
-  const SetState after =
+  SetState after =
       Step(before, header->ruleset, facts, static_cast<u32>(frame), header->best_of_5);
+  // Local menus: each PC counts its own frames through its own menus, so the frame this PC saw
+  // the fight begin at is not the other PC's (run 100507: 0x1a4a and 0x18d3), and the game's
+  // report id ("g<start>") and the set-over call are made from it. The two PCs agree on one
+  // number at the fight's entry (the host's) and it stands in for the frame.
+  if (const u32 id = s_fight_id.load(std::memory_order_relaxed);
+      id != 0 && after.fight && after.fight_start != id)
+  {
+    if (!resimulating)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Ranked set: game {}'s start is the number both PCs agreed on, {} (this "
+                     "PC's own frame was {}), written at frame {}{}",
+                     after.GameNumber(), id, after.fight_start, frame,
+                     (after.fight_flags & SetBlock::FIGHT_SEEN) ?
+                         "; WARNING: the fighters were already in, so the old number may have "
+                         "been reported" :
+                         "");
+    }
+    after.fight_start = id;
+  }
+  if (!resimulating)
+    NoteLedgeFrozen(after, facts.live, frame);
   if (after != before)
   {
     SetBlock::WriteSet(memory, after);

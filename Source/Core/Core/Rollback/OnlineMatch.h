@@ -18,6 +18,7 @@
 
 namespace Core
 {
+class CPUThreadGuard;
 class System;
 }
 
@@ -414,6 +415,24 @@ struct FriendsPickInputs
 FriendsPickStep DecideFriendsPick(const FriendsPickInputs& in);
 
 bool Active();
+// This game's origin (the built main menu every PC's copy must reach with the same memory at the
+// same frame) is behind it. False through the boot, where nothing may shift a frame.
+bool PastOrigin();
+// The number every PC of the room holds for this shared history: the host makes it with the history,
+// a joiner takes it over with the frames (match.replay.frames[0].seed). 0: none.
+u32 HistorySeed();
+// Gameplay-only rollback's match-end guard (Session::SetConfirmedOnly). True if it changed.
+bool SetConfirmedOnly(bool on);
+// The guard windows' input delay (Session::SetGuardDelay); nullopt ends it. True if it changed.
+bool SetGuardDelay(std::optional<int> frames);
+// The session's input delay in use now (the guard delay in a guard window), 0 without a session.
+int CurrentDelay();
+// Step 5 measurement logging (Step5Log.h; read only): the session's counts, null with no session.
+// The pointers are good until the session ends; the caller copies what it keeps.
+const Orca::Net::Stats* SessionStats();
+const Orca::Net::Step5Counts* SessionStep5();
+// Where the match's delay comes from: "My Buffer", "automatic buffer", "default buffer", … (logs).
+const char* DelaySource();
 int LocalSeat();
 int LocalOrdinal(int seat);
 int LocalSeatCount();
@@ -429,6 +448,19 @@ std::vector<Orca::Net::Pads> PumpJoinerSoloForTest(
     std::unique_ptr<Orca::Net::Session> session, int frames,
     const std::function<Orca::Net::Pad(int)>& sample);
 void LogStats(const char* when);
+// A fight has just ended: writes the rollback set's blocks to the ORCA_DESYNC_BLOCKS file.
+void FightEndBlocks(Core::System& system);
+// A fight has begun: the earlier fight's end-of-fight blocks file no longer counts for this one.
+void FightBegan();
+// Local menus (ORCA_LOCAL_MENUS=1, roadmap step 3): no session outside fights; every fight gets
+// its own, started behind a barrier. The three calls below are the main loop top's (live passes).
+bool LocalMenus();
+// After the IO wait, before the frame's boundary. `in_match`: the fight scene is the current one.
+// May hold the game here (the barriers), write the match-start state into the game's memory and
+// start the fight's session; the frame numbers may jump forward.
+void LocalFightGate(const Core::CPUThreadGuard& guard, bool in_match);
+// The fight scene has ended: the fight's session ends with it.
+void LocalFightOver();
 void End(const char* reason);
 
 bool SoloPauseAllowed();

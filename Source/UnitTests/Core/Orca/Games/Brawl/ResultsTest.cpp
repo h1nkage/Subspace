@@ -1,6 +1,8 @@
 // Copyright 2026 YouGame
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <string_view>
@@ -9,11 +11,14 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include "Common/ScopeGuard.h"
+#include "Core/Orca/Profile.h"
 #include "Core/Orca/Session/RelayRoom.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Games/Brawl/OnlineMenu.h"
 #include "Core/Orca/Games/Brawl/Results.h"
+#include "Core/Orca/Games/Brawl/ResultsSave.h"
 #include "Core/Orca/UX/MenuEvents.h"
 #include "Core/Orca/UX/Search.h"
 
@@ -243,7 +248,7 @@ TEST(OrcaResults, AGameIsAFightThatReachesItsResults)
   ASSERT_EQ(t.out.size(), 1u);
   EXPECT_EQ(t.out[0].kind, Kind::Win);
   EXPECT_EQ(t.out[0].winner_port, 1);
-  EXPECT_EQ(t.out[0].frame, 120);
+  EXPECT_EQ(t.out[0].frame, 115);  // the frame the fight was left, not the results scene's first
   EXPECT_EQ(t.out[0].start, t.starts[0]);
   t.Run(Scene::Between, 5);
   t.Run(Scene::Other, 50);
@@ -495,6 +500,108 @@ TEST(OrcaResults, AResyncForgetsWhatWasRead)
   for (int f = 50; f < 60; ++f)
     t.Store(f, At(Scene::Results, 0), 1);
   EXPECT_TRUE(t.Confirm(59, -1).empty());
+}
+
+namespace
+{
+void SetEnv(const char* name, const std::string& value)
+{
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  if (value.empty())
+    unsetenv(name);
+  else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+// Whether a Z press now is told to a launcher: only while the game just played is known.
+bool ZSaves()
+{
+  std::FILE* const out = std::tmpfile();
+  if (!out)
+  {
+    ADD_FAILURE() << "no temporary file";
+    return false;
+  }
+  Orca::Status::SetOutput(out);
+  ResultsSave::Frame(1, 1);
+  ResultsSave::NotePress(0, 0);
+  ResultsSave::Settle(2);
+  Orca::Status::SetOutput(nullptr);
+  const bool printed = std::ftell(out) > 0;
+  std::fclose(out);
+  return printed;
+}
+
+Reading SetFight(int start)
+{
+  Reading r = At(Scene::Fight);
+  r.set.emplace();
+  r.set->fight = true;
+  r.set->fight_flags = SetBlock::FIGHT_SEEN;
+  r.set->fight_start = static_cast<u32>(start);
+  return r;
+}
+}
+
+TEST(OrcaResults, OnlyANewFightInSequenceForgetsTheGameZSaves)
+{
+  const std::string session = Orca::GetEnv("ORCA_SESSION");
+  const std::string key = Orca::GetEnv("ORCA_UI_KEY");
+  const std::string source = Orca::GetEnv("ORCA_REPLAY_SOURCE");
+  const Common::ScopeGuard restore([&] {
+    ResultsSave::ResetForTest();
+    SetEnv("ORCA_SESSION", session);
+    SetEnv("ORCA_UI_KEY", key);
+    SetEnv("ORCA_REPLAY_SOURCE", source);
+  });
+  SetEnv("ORCA_SESSION", "1");
+  SetEnv("ORCA_UI_KEY", "0123456789abcdef0123456789ABCDEF");
+  SetEnv("ORCA_REPLAY_SOURCE", "");
+  ResultsSave::ResetForTest();
+  // Games read from the scenes alone.
+  {
+    Timeline t;
+    t.Run(Scene::Other, 10);
+    t.Run(Scene::Fight, 5);
+    ResultsSave::GameBegan("ROOM", "g10");
+    t.Run(Scene::Between, 2);
+    t.Run(Scene::Fight, 5);  // the sudden death
+    EXPECT_TRUE(ZSaves());
+    ResultsSave::GameBegan("ROOM", "g10");
+    t.frame += 20;
+    t.Run(Scene::Fight, 5);  // the frames jumped in the middle of the fight
+    EXPECT_TRUE(ZSaves());
+    ResultsSave::GameBegan("ROOM", "g10");
+    t.Run(Scene::Between, 2);
+    t.Run(Scene::Results, 5);
+    t.Run(Scene::Other, 5);
+    EXPECT_TRUE(ZSaves());
+    ResultsSave::GameBegan("ROOM", "g10");
+    t.Run(Scene::Fight, 5);
+    EXPECT_FALSE(ZSaves());
+  }
+  // A ranked set's fights.
+  {
+    ResultsTracker tracker;
+    Reading before = At(Scene::Other);
+    before.set.emplace();
+    ResultsSave::GameBegan("ROOM", "g10");
+    tracker.Store(20, before, 0);
+    tracker.Store(21, SetFight(21), 0);
+    tracker.Confirm(21, -1);
+    EXPECT_FALSE(ZSaves());
+    ResultsSave::GameBegan("ROOM", "g21");
+    tracker.Store(22, SetFight(21), 1);  // started over: the same fight
+    tracker.Confirm(22, -1);
+    EXPECT_TRUE(ZSaves());
+    ResultsSave::GameBegan("ROOM", "g21");
+    tracker.Store(23, SetFight(23), 1);
+    tracker.Confirm(23, -1);
+    EXPECT_FALSE(ZSaves());
+  }
 }
 
 TEST(OrcaResults, TheQueueRulesPresetBrawlsRules)
@@ -816,4 +923,525 @@ TEST(OrcaResults, NativeTeamByteMatchesTheRetainedFourMachineResultRecords)
           m.Write8(RESULT_INFO + 0x24 + port * 0x2AC + 0x06, port % 2 ? second : first);
         EXPECT_EQ(Judge(ReadResults(m).block, 9000).winning_ports, 5u);
       }
+}
+
+namespace
+{
+ResultBlock Block(int place0, int place1, int stocks0, int stocks1, int decision = 2)
+{
+  ResultBlock b;
+  b.mode = 1;
+  b.stage = 2;
+  b.end = 1;
+  b.decision = decision;
+  b.ports[0] = {true, true, 0, stocks0, place0, 0};
+  b.ports[1] = {true, true, 3, stocks1, place1, 1};
+  b.firsts = (place0 == 0) + (place1 == 0);
+  b.first_teams = 1;
+  return b;
+}
+
+// Two pairs, ports 1 and 3 against 2 and 4, with every player's own rank and each team's.
+ResultBlock Teams(std::array<int, 4> places, std::array<int, 4> stocks, int rank0, int rank1)
+{
+  ResultBlock b = Block(0, 1, 0, 0, 3);
+  b.firsts = 0;
+  for (int port = 0; port < 4; ++port)
+  {
+    b.ports[port] = {true, true, port, stocks[port], places[port], port % 2};
+    b.firsts += places[port] == 0;
+  }
+  b.teams = true;
+  b.team = {TeamResult{true, rank0}, TeamResult{true, rank1}, TeamResult{}};
+  b.first_teams = (rank0 == 0) + (rank1 == 0);
+  return b;
+}
+
+EndRead GameSet(const ResultBlock& block, std::optional<ResultBlock> sudden = std::nullopt)
+{
+  EndRead end;
+  end.state = 0x90;
+  end.game_set = true;
+  end.decision = block.decision;
+  end.block = block;
+  end.sudden = std::move(sudden);
+  return end;
+}
+
+EndVerdict Decide(const EndRead& end)
+{
+  return DecideAtGameSet(end, std::nullopt, std::nullopt, 500);
+}
+
+using Outcome = EndVerdict::Kind;
+using Later = ResultsTracker::DecidedLater::Kind;
+
+EarlyGate Open(int final_frame)
+{
+  EarlyGate gate;
+  gate.session = true;
+  gate.seats_plugged = true;
+  gate.final_frame = final_frame;
+  return gate;
+}
+
+struct Fight
+{
+  ResultsTracker tracker;
+  int frame = 0;
+  bool session = true;
+  std::vector<GameResult> out;
+  std::vector<ResultsTracker::DecidedLater> later;
+
+  void Step(const Reading& r, int frames = 1)
+  {
+    for (int i = 0; i < frames; ++i, ++frame)
+    {
+      tracker.Store(frame, r, 0);
+      if (session)
+        tracker.SetEarlyGate(Open(frame));
+      for (GameResult& g : tracker.Confirm(frame, -1))
+        out.push_back(std::move(g));
+      for (auto& l : tracker.TakeDecidedLater())
+        later.push_back(std::move(l));
+    }
+  }
+  void Play(int frames)
+  {
+    Reading r = At(Scene::Fight);
+    r.end = EndRead{};
+    Step(r, frames);
+  }
+  void Set(const EndRead& end, int frames)
+  {
+    Reading r = At(Scene::Fight);
+    r.end = end;
+    Step(r, frames);
+  }
+  void Results(const ResultBlock& block)
+  {
+    Reading r = At(Scene::Results);
+    r.block = block;
+    Step(r, 5);
+  }
+};
+}
+
+TEST(OrcaGameSet, DecidesWhatTheResultsScreenWould)
+{
+  EndVerdict v = Decide(GameSet(Block(1, 0, 0, 2)));
+  ASSERT_EQ(v.kind, Outcome::Decided);
+  EXPECT_EQ(v.result.kind, Kind::Win);
+  EXPECT_EQ(v.result.winner_port, 1);
+  EXPECT_TRUE(v.result.early);
+  EXPECT_EQ(v.result.decided_frame, 500);
+  EXPECT_EQ(v.result.DetailJson(), Judge(Block(1, 0, 0, 2), 500).DetailJson());
+
+  v = Decide(GameSet(Block(0, 1, 2, 1, 1)));
+  ASSERT_EQ(v.kind, Outcome::Decided);
+  EXPECT_EQ(v.result.winner_port, 0);
+  EXPECT_TRUE(v.result.timeout);
+
+  EXPECT_EQ(Decide(GameSet(Block(0, 0, 2, 2, 1))).kind, Outcome::Pending);
+  EXPECT_EQ(Decide(GameSet(Block(0, 0, 0, 0, 2))).kind, Outcome::Pending);
+
+  v = Decide(GameSet(Teams({1, 0, 2, 3}, {0, 1, 0, 0}, 1, 0)));
+  ASSERT_EQ(v.kind, Outcome::Decided);
+  EXPECT_EQ(v.result.winning_ports, 10u);
+
+  ResultBlock cpu = Block(0, 1, 1, 0);
+  cpu.ports[1].human = false;
+  v = Decide(GameSet(cpu));
+  ASSERT_EQ(v.kind, Outcome::Decided);
+  EXPECT_EQ(v.result.kind, Kind::Void);
+  EXPECT_EQ(v.result.why, "ports");
+}
+
+TEST(OrcaGameSet, NeverGuesses)
+{
+  for (const int decision : {0, 4, 5, 6, 7, 8, 9, 10, 255})
+    EXPECT_EQ(Decide(GameSet(Block(0, 1, 1, 0, decision))).kind, Outcome::Undecided) << decision;
+  EndRead unread = GameSet(Block(0, 1, 1, 0));
+  unread.block.reset();
+  EXPECT_EQ(Decide(unread).kind, Outcome::Undecided);
+  EXPECT_EQ(Decide(GameSet(Block(1, 2, 1, 0))).kind, Outcome::Undecided);
+  ResultBlock teams = Teams({1, 0, 2, 3}, {0, 1, 0, 0}, 1, 0);
+  teams.team[0].rank = -1;
+  EXPECT_EQ(Decide(GameSet(teams)).kind, Outcome::Undecided);
+  EXPECT_EQ(DecideAtGameSet(GameSet(Block(0, 1, 1, 0)), SetBlock::SetState{}, std::nullopt, 500).kind,
+            Outcome::Undecided);
+}
+
+TEST(OrcaGameSet, TheSuddenDeathDecidesOnlyWithOneWinner)
+{
+  const ResultBlock tie = Block(0, 0, 2, 2, 1);
+  const auto decide = [&](const EndRead& end) {
+    return DecideAtSuddenDeath(tie, end, std::nullopt, std::nullopt, 900);
+  };
+  const EndVerdict v = decide(GameSet(tie, Block(1, 0, 0, 1)));
+  ASSERT_EQ(v.kind, Outcome::Decided);
+  EXPECT_EQ(v.result.kind, Kind::Win);
+  EXPECT_EQ(v.result.winner_port, 1);
+  EXPECT_EQ(v.result.stocks[0], 2);
+  EXPECT_EQ(v.result.decided_frame, 900);
+  EXPECT_EQ(decide(GameSet(tie, Block(0, 0, 0, 0))).kind, Outcome::Undecided);
+  EXPECT_EQ(decide(GameSet(tie)).kind, Outcome::Undecided);
+  EXPECT_EQ(decide(GameSet(tie, Block(1, 0, 0, 1, 9))).kind, Outcome::Undecided);
+  ResultBlock no_contest = tie;
+  no_contest.decision = 9;
+  EXPECT_EQ(decide(GameSet(no_contest, Block(1, 0, 0, 1))).kind, Outcome::Undecided);
+  // The winner there was not tied for first before it.
+  EXPECT_EQ(DecideAtSuddenDeath(Block(0, 2, 2, 2, 1), GameSet(tie, Block(1, 0, 0, 1)), std::nullopt,
+                                std::nullopt, 900)
+                .kind,
+            Outcome::Undecided);
+}
+
+TEST(OrcaGameSet, TeamGamesFollowTheTeamsRank)
+{
+  // 3 and 0 stocks against 2 and 2: the best player is on the losing team.
+  const ResultBlock block = Teams({0, 1, 3, 1}, {3, 2, 0, 2}, 1, 0);
+  const GameResult g = Judge(block, 700);
+  EXPECT_EQ(g.kind, Kind::Win);
+  EXPECT_EQ(g.winning_ports, 10u);
+  EXPECT_EQ(g.winner_port, 1);
+  EXPECT_EQ(Decide(GameSet(block)).result.winning_ports, 10u);
+
+  // The players' ranks stay tied after a team sudden death; only the teams' are merged.
+  EXPECT_EQ(Judge(Teams({0, 0, 0, 0}, {1, 1, 1, 1}, 1, 0), 700).winning_ports, 10u);
+  const ResultBlock tie = Teams({0, 0, 0, 0}, {1, 1, 1, 1}, 0, 0);
+  EXPECT_EQ(Judge(tie, 700).kind, Kind::Draw);
+  EXPECT_EQ(Decide(GameSet(tie)).kind, Outcome::Pending);
+  const EndVerdict v = DecideAtSuddenDeath(
+      tie, GameSet(tie, Teams({0, 1, 2, 3}, {1, 0, 0, 0}, 0, 1)), std::nullopt, std::nullopt, 900);
+  ASSERT_EQ(v.kind, Outcome::Decided);
+  EXPECT_EQ(v.result.winning_ports, 5u);
+
+  ResultBlock unread = block;
+  unread.team[1].rank = -1;
+  EXPECT_EQ(Judge(unread, 700).why, "teams");
+}
+
+TEST(OrcaGameSet, ReadsTheTeamsAndBothResultInfos)
+{
+  FakeMemory m = Game("scMelee");
+  constexpr u32 SCENE = 0x80910000, INFO = 0x80930000, RULE = 0x80940000, SUDDEN = 0x80950000;
+  m.Fill(SCENE + 4, 0x100);
+  m.Fill(INFO, 0x120);
+  m.Fill(RULE, 0xD0);
+  m.Fill(RESULT_INFO, 0x137C);
+  m.Fill(SUDDEN, 0x137C);
+  m.Write32(SCENE + 0x58, RULE);
+  m.Write32(SCENE + 0x68, INFO);
+  m.Write32(RULE + 0xCC, SUDDEN);
+  EXPECT_FALSE(ReadEnd(m)->game_set);
+  m.Write8(SCENE + 0xD8, 0x90);
+  // The bit alone is the fight before's (no rule operator at +0x54 yet): not a game set.
+  EXPECT_FALSE(ReadEnd(m)->game_set);
+  m.Write32(SCENE + 0x54, RULE);
+  m.Write8(INFO + 0x11B, 0x10);
+  m.Write8(RESULT_INFO + 0x02, 1);
+  m.Write8(RESULT_INFO + 0x0F, 2);
+  m.Write8(RESULT_INFO + 0x10, 1);
+  m.Write8(RESULT_INFO + 0x12D8 + 0x30 + 0x2C, 1);
+  m.Write8(RESULT_INFO + 0x12D8 + 0x30 + 0x2E, 1);
+  m.Write8(RESULT_INFO + 0x1378, 3);
+  m.Write8(SUDDEN + 0x1378, 2);
+  m.writes = 0;
+  const auto end = ReadEnd(m);
+  ASSERT_TRUE(end && end->game_set && end->block && end->sudden);
+  EXPECT_TRUE(end->quit);
+  EXPECT_EQ(end->decision, 3);
+  EXPECT_TRUE(end->block->teams);
+  EXPECT_EQ(end->block->firsts, 2);
+  EXPECT_EQ(end->block->first_teams, 1);
+  EXPECT_EQ(end->block->team[1], (TeamResult{true, 1}));
+  EXPECT_EQ(end->sudden->decision, 2);
+  EXPECT_EQ(m.writes, 0);
+  EXPECT_FALSE(ReadEnd(Game("scVsResult")));
+}
+
+TEST(OrcaGameSet, AGameIsReportedOnceAndFollowedToItsResultsScreen)
+{
+  const ResultBlock won = Block(0, 1, 2, 0);
+  Fight f;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  ASSERT_TRUE(f.tracker.OpenGameStart());
+  f.Set(GameSet(won), 1);
+  ASSERT_EQ(f.out.size(), 1u);
+  EXPECT_TRUE(f.out[0].early);
+  EXPECT_EQ(f.out[0].decided_frame, 55);
+  EXPECT_EQ(f.out[0].start, 5);
+  EXPECT_FALSE(f.tracker.OpenGameStart());
+  EXPECT_TRUE(f.tracker.DecidedGame());
+  // The other player leaves; the game goes on alone.
+  f.session = false;
+  f.Set(GameSet(won), 100);
+  f.tracker.Shift(1000);
+  f.frame += 1000;
+  EXPECT_TRUE(f.later.empty());
+  f.Step(At(Scene::Between), 5);
+  f.Results(won);
+  EXPECT_EQ(f.out.size(), 1u);
+  ASSERT_EQ(f.later.size(), 2u);
+  EXPECT_EQ(f.later[0].kind, Later::FightLeft);
+  EXPECT_EQ(f.later[0].game.end_frame, 1156);
+  EXPECT_EQ(f.later[0].game.decided_frame, 1055);
+  EXPECT_EQ(f.later[1].kind, Later::Over);
+  EXPECT_TRUE(f.later[1].agrees);
+  EXPECT_FALSE(f.tracker.DecidedGame());
+  // The next game is a new one.
+  f.session = true;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  f.Set(GameSet(Block(1, 0, 0, 1)), 10);
+  ASSERT_EQ(f.out.size(), 2u);
+  EXPECT_EQ(f.out[1].winner_port, 1);
+}
+
+TEST(OrcaGameSet, ALaterReadingNeverReplacesTheResult)
+{
+  Fight f;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  f.Set(GameSet(Block(0, 1, 2, 0)), 10);
+  EndRead quit = GameSet(Block(0, 1, 2, 0, 9));
+  quit.quit = true;
+  f.Set(quit, 10);
+  f.Results(Block(0, 1, 2, 0, 9));
+  ASSERT_EQ(f.out.size(), 1u);
+  ASSERT_EQ(f.later.size(), 2u);
+  EXPECT_FALSE(f.later[1].agrees);
+  EXPECT_EQ(f.later[1].game.winner_port, 0);
+
+  Fight skipped;
+  skipped.Step(At(Scene::Other), 5);
+  skipped.Play(50);
+  skipped.Set(GameSet(Block(0, 1, 2, 0)), 10);
+  skipped.Step(At(Scene::Other), 5);
+  EXPECT_EQ(skipped.out.size(), 1u);
+  EXPECT_EQ(skipped.later.size(), 2u);
+}
+
+TEST(OrcaGameSet, ATieWaitsForItsSuddenDeath)
+{
+  const ResultBlock tie = Block(0, 0, 2, 2, 1);
+  Fight f;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  f.Set(GameSet(tie), 20);
+  EXPECT_TRUE(f.out.empty());
+  EXPECT_TRUE(f.tracker.OpenGameStart());
+  f.Play(30);
+  EXPECT_TRUE(f.out.empty());
+  f.Set(GameSet(tie, Block(1, 0, 0, 1)), 20);
+  ASSERT_EQ(f.out.size(), 1u);
+  EXPECT_EQ(f.out[0].winner_port, 1);
+  EXPECT_EQ(f.out[0].decided_frame, 105);
+  f.Results(Block(1, 0, 2, 2, 1));
+  ASSERT_EQ(f.later.size(), 2u);
+  EXPECT_TRUE(f.later[1].agrees);
+
+  // Drawn there as well: the results screen's own order decides, as before.
+  Fight drawn;
+  drawn.Step(At(Scene::Other), 5);
+  drawn.Play(50);
+  drawn.Set(GameSet(tie), 20);
+  drawn.Play(30);
+  drawn.Set(GameSet(tie, tie), 20);
+  EXPECT_TRUE(drawn.out.empty());
+  drawn.Results(Block(1, 0, 2, 2, 1));
+  ASSERT_EQ(drawn.out.size(), 1u);
+  EXPECT_FALSE(drawn.out[0].early);
+  EXPECT_TRUE(drawn.later.empty());
+}
+
+TEST(OrcaGameSet, OnlyFramesEveryPlayerPlayedDecide)
+{
+  const ResultBlock won = Block(0, 1, 2, 0);
+  const auto finish = [&](Fight& f) {
+    EXPECT_TRUE(f.out.empty());
+    EXPECT_TRUE(f.tracker.OpenGameStart());
+    f.Results(won);
+    ASSERT_EQ(f.out.size(), 1u);
+    EXPECT_FALSE(f.out[0].early);
+    EXPECT_TRUE(f.later.empty());
+  };
+  {
+    Fight f;
+    f.Step(At(Scene::Other), 5);
+    f.Play(50);
+    f.session = false;
+    f.Set(GameSet(won), 1);
+    // A session that comes back doesn't make up for it.
+    f.session = true;
+    f.Set(GameSet(won), 10);
+    finish(f);
+  }
+  {
+    // Alone before game set, then a session again.
+    Fight f;
+    f.Step(At(Scene::Other), 5);
+    f.Play(50);
+    f.session = false;
+    f.Play(5);
+    f.session = true;
+    f.Set(GameSet(won), 10);
+    finish(f);
+  }
+  {
+    Fight f;
+    f.Step(At(Scene::Other), 5);
+    f.Play(50);
+    f.tracker.CloseEarly("test");
+    f.Set(GameSet(won), 10);
+    finish(f);
+  }
+  for (const bool plugged : {false, true})
+  {
+    Fight f;
+    f.Step(At(Scene::Other), 5);
+    f.Play(50);
+    Reading r = At(Scene::Fight);
+    r.end = GameSet(won);
+    f.tracker.Store(f.frame, r, 0);
+    EarlyGate gate = Open(f.frame);
+    gate.seats_plugged = plugged;
+    gate.stop_frame = f.frame;
+    f.tracker.SetEarlyGate(gate);
+    EXPECT_TRUE(f.tracker.Confirm(f.frame, -1).empty());
+    ++f.frame;
+    finish(f);
+  }
+}
+
+TEST(OrcaGameSet, AFrameARollbackCanStillChangeIsNotConsumed)
+{
+  Fight f;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  // The pad used at frame 55 was wrong: 56 and later were made from it.
+  Reading set = At(Scene::Fight);
+  set.end = GameSet(Block(0, 1, 2, 0));
+  Reading play = At(Scene::Fight);
+  play.end = EndRead{};
+  f.tracker.Store(55, play, 0);
+  f.tracker.Store(56, set, 0);
+  f.tracker.Store(57, set, 0);
+  f.tracker.SetEarlyGate(Open(55));
+  EXPECT_TRUE(f.tracker.Confirm(57, -1).empty());
+  EXPECT_FALSE(f.tracker.DecidedGame());
+  // The re-run has no game set until 58, and the other player wins it.
+  f.tracker.Store(56, play, 0);
+  f.tracker.Store(57, play, 0);
+  set.end = GameSet(Block(1, 0, 0, 1));
+  f.tracker.Store(58, set, 0);
+  f.tracker.SetEarlyGate(Open(58));
+  const auto out = f.tracker.Confirm(58, -1);
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].winner_port, 1);
+  EXPECT_EQ(out[0].decided_frame, 58);
+}
+
+namespace
+{
+using Orca::Engine::PlayerStats;
+
+EndRead WithStats(EndRead end, const PlayerStats& stats)
+{
+  end.stats = stats;
+  return end;
+}
+}
+
+TEST(OrcaGameSet, TheNumbersAreThoseOfTheGameSetFrame)
+{
+  const ResultBlock won = Block(0, 1, 2, 0);
+  const PlayerStats stats{{85, 120, -1, -1}, {3, 1, -1, -1}};
+  const PlayerStats other{{0, 0, -1, -1}, {9, 9, -1, -1}};
+  for (const bool session : {true, false})
+  {
+    Fight f;
+    f.Step(At(Scene::Other), 5);
+    f.Play(50);
+    f.session = session;
+    f.Set(WithStats(GameSet(won), stats), 1);
+    f.Set(WithStats(GameSet(won), other), 20);
+    f.Results(won);
+    ASSERT_EQ(f.out.size(), 1u);
+    EXPECT_EQ(f.out[0].early, session);
+    EXPECT_EQ(f.out[0].stats, stats);
+  }
+}
+
+TEST(OrcaGameSet, TheNumbersNeverDecideWhetherTwoResultsAgree)
+{
+  const ResultBlock won = Block(0, 1, 2, 0);
+  Fight f;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  f.Set(WithStats(GameSet(won), {{85, 120, -1, -1}, {3, 1, -1, -1}}), 10);
+  // A game set read anew after the decision changes nothing.
+  f.Set(WithStats(GameSet(won), {{1, 2, -1, -1}, {3, 4, -1, -1}}), 10);
+  f.Results(won);
+  ASSERT_EQ(f.later.size(), 2u);
+  EXPECT_TRUE(f.later[1].agrees);
+  // And they are not in the report.
+  ASSERT_NE(f.out[0].stats, PlayerStats{});
+  GameResult without = f.out[0];
+  without.stats = {};
+  EXPECT_EQ(f.out[0].DetailJson(), without.DetailJson());
+}
+
+TEST(OrcaGameSet, AReRunReplacesTheNumbers)
+{
+  const ResultBlock won = Block(0, 1, 2, 0);
+  const PlayerStats stats{{85, 120, -1, -1}, {3, 1, -1, -1}};
+  Fight f;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  Reading set = At(Scene::Fight);
+  set.end = WithStats(GameSet(won), {{80, 120, -1, -1}, {2, 1, -1, -1}});
+  f.tracker.Store(55, set, 0);
+  f.tracker.SetEarlyGate(Open(54));
+  EXPECT_TRUE(f.tracker.Confirm(55, -1).empty());
+  set.end = WithStats(GameSet(won), stats);
+  f.tracker.Store(55, set, 0);
+  f.tracker.SetEarlyGate(Open(55));
+  const auto out = f.tracker.Confirm(55, -1);
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].stats, stats);
+}
+
+TEST(OrcaGameSet, ASuddenDeathGivesThePercentAndTheGameBeforeItTheGrabs)
+{
+  const ResultBlock tie = Block(0, 0, 2, 2, 1);
+  for (const bool drawn : {false, true})
+  {
+    Fight f;
+    f.Step(At(Scene::Other), 5);
+    f.Play(50);
+    f.Set(WithStats(GameSet(tie), {{40, 88, -1, -1}, {5, 6, -1, -1}}), 20);
+    f.Play(30);
+    const EndRead sudden = GameSet(tie, drawn ? tie : Block(1, 0, 0, 1));
+    f.Set(WithStats(sudden, {{0, 312, -1, -1}, {0, 1, -1, -1}}), 20);
+    f.Results(Block(1, 0, 2, 2, 1));
+    ASSERT_EQ(f.out.size(), 1u);
+    EXPECT_EQ(f.out[0].early, !drawn);
+    EXPECT_EQ(f.out[0].stats, (PlayerStats{{0, 312, -1, -1}, {5, 6, -1, -1}}));
+  }
+}
+
+TEST(OrcaGameSet, ANoContestHasNoNumbers)
+{
+  const ResultBlock none = Block(0, 1, 2, 0, 9);
+  Fight f;
+  f.Step(At(Scene::Other), 5);
+  f.Play(50);
+  f.Set(WithStats(GameSet(none), {{85, 120, -1, -1}, {3, 1, -1, -1}}), 10);
+  f.Results(none);
+  ASSERT_EQ(f.out.size(), 1u);
+  EXPECT_EQ(f.out[0].kind, Kind::Void);
+  EXPECT_EQ(f.out[0].stats, PlayerStats{});
 }

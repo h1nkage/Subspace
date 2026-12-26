@@ -5,6 +5,9 @@
 
 #include <QDialog>
 
+#include <vector>
+
+#include "Core/NetPlayClient.h"
 #include "Core/NetPlayProto.h"
 
 class QCheckBox;
@@ -43,6 +46,6 @@ private:
   std::array<QComboBox*, 4> m_gc_boxes;
   std::array<QCheckBox*, 4> m_gba_boxes;
   std::array<QComboBox*, 4> m_wii_boxes;
-  std::vector<const NetPlay::Player*> m_players;
+  std::vector<NetPlay::Player> m_players;
   QDialogButtonBox* m_button_box;
 };

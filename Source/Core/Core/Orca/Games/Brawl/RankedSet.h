@@ -31,6 +31,7 @@ struct Live
 {
   bool valid = false;
   bool time_up = false;
+  bool game_won = false;  // "GAME!" is up: a last stock was lost
   std::array<u8, 2> stocks{0, 0};
   std::array<u16, 2> percent{0, 0};
   std::array<bool, 2> on_ledge{false, false};
@@ -55,14 +56,29 @@ std::optional<SetBlock::GameRecord> Judge(SetBlock::Ruleset ruleset, const SetBl
 SetBlock::SetState Step(SetBlock::SetState set, SetBlock::Ruleset ruleset, const Facts& facts,
                         u32 frame, bool best_of_5 = false);
 
+// Whether the set's ruleset judges a time-out itself (Brawl's sudden death doesn't count then).
+bool JudgesTimeOut(SetBlock::Ruleset ruleset);
+// The set as its results screen would leave it, from a block read earlier. A copy: nothing is
+// written to the game. None when that screen would record no game.
+std::optional<SetBlock::SetState> StepAsResults(SetBlock::SetState set, SetBlock::Ruleset ruleset,
+                                                const ResultBlock& block, u32 frame,
+                                                bool best_of_5 = false);
+
 int WriteSetRules(GuestMemory& memory, const SetBlock::SetState& set, const Ranked::Ruleset& rules,
                   std::optional<std::pair<u8, u8>> stocks_minutes = std::nullopt);
 
 Live ReadLiveFight(const GuestMemory& memory);
+// Every port's percent and Brawl's own count of its edge grabs, tether hangs included.
+Orca::Engine::PlayerStats ReadPlayerStats(const GuestMemory& memory);
 
 Facts ReadFacts(const GuestMemory& memory, bool live);
 
 void Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating);
+// Local menus: the number that stands for the current fight's start in the set block in place of
+// this PC's own frame count (0: none, the frame is used). Set at the fight's entry on both PCs
+// to the same value, cleared when the fight scene is left.
+void SetFightId(u32 id);
+u32 FightId();
 
 std::string ScoreLine(const SetBlock::SetState& set, int local_port, bool results = false);
 std::string ResultToast(std::string_view out, int mine, int theirs);

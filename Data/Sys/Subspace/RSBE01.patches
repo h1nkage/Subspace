@@ -1739,3 +1739,29 @@ when 806BB558 == 80068C40
 end
 
 8004B140 38A0000C 38A00000
+
+# --- Fights: no snapshot on the pause screen -------------------------------------------------------
+
+# Z on the pause screen starts the game's snapshot (IfPhoto's update around 0x800F1560-0x800F1738:
+# press test at 0x800F16D0, then `bl 0x800F0954`, the only caller of the snapshot start). The
+# snapshot runs a helper thread whose records and work memory lie in the MenuInstance heap, which a
+# rollback restores: a load during it sets the thread back or removes it. Seen 2026-12-24 in five of
+# five fights with one such press: a crash, a file request that never ends, or a pause that never
+# ends (also with no rollback near it). The branch that skips the start when nothing was pressed is
+# made unconditional, so a snapshot never starts; the press test itself still runs. Emulated code:
+# both players run it (the file is in the lobby key), re-runs and playback run it too.
+800F16D8 41820050 48000050    # beq 0x800F1728 -> b 0x800F1728
+
+# --- Fights: the HOME menu's file is not loaded again at an unpause ------------------------------
+
+# The game frees the HOME menu's file (/system/homebutton/home_eng.pac, 852576 bytes, heap
+# "Network") when a pause begins and asks for it again when the pause ends (sora_melee
+# 0x80961928-0x80961940: unban, then gfHomeMenu's load 0x800377D4). The file request lies in memory
+# a rollback restores; the menu's own state and the Network heap do not. A rollback load right after
+# the unpause step takes the request away and leaves the file in the heap: the next pause frees the
+# wrong block, and the unpause after it cannot allocate a second copy ("Alloc Buffer failed"), reads
+# the file to address 0 and crashes. Seen 2026-12-24 in 13 fights, 7 of them with no switch set.
+# The call is removed, so the menu stays "not
+# loaded" after a fight's first pause, as it is before it. Emulated code: both players run it (the
+# file is in the lobby key). The load at a fight's end is left as it is.
+80961940 4B6D5E95 60000000    # bl 0x800377D4 -> nop

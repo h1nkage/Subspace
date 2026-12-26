@@ -85,12 +85,36 @@ static int GetAudioDMACallbackPeriod(u32 cpu_core_clock, u32 aid_sample_rate_div
 
 void SystemTimersManager::AudioDMACallback(Core::System& system, u64 userdata, s64 cycles_late)
 {
-  system.GetDSP().UpdateAudioDMA();  // Push audio to speakers.
+  // Gameplay-only rollback's unthrottled load wait (Rollback::SetLoadWait) holds the audio: its
+  // emulated time (up to 0.8 s) passes in a few host ms, and the audio pushed for it would be
+  // heard as a burst. The event keeps its period, so emulated event timing is unchanged.
+  if (!Rollback::IsLoadWait())
+    system.GetDSP().UpdateAudioDMA();  // Push audio to speakers.
   auto& system_timers = system.GetSystemTimers();
   const int callback_period = GetAudioDMACallbackPeriod(
       system_timers.m_cpu_core_clock, system.GetAudioInterface().GetAIDSampleRateDivisor());
   system.GetCoreTiming().ScheduleEvent(callback_period - cycles_late,
                                        system_timers.m_event_type_audio_dma);
+  system_timers.m_audio_dma_due =
+      system.GetCoreTiming().GetTicks() + static_cast<u64>(callback_period - cycles_late);
+}
+
+s64 SystemTimersManager::TicksToAudioDMA() const
+{
+  const u64 now = m_system.GetCoreTiming().GetTicks();
+  if (m_audio_dma_due == 0 || m_audio_dma_due < now)
+    return -1;
+  return static_cast<s64>(m_audio_dma_due - now);
+}
+
+void SystemTimersManager::SetTicksToAudioDMA(s64 ticks)
+{
+  if (ticks < 0 || !m_event_type_audio_dma)
+    return;
+  auto& core_timing = m_system.GetCoreTiming();
+  core_timing.RemoveEvent(m_event_type_audio_dma);
+  core_timing.ScheduleEvent(ticks, m_event_type_audio_dma);
+  m_audio_dma_due = core_timing.GetTicks() + static_cast<u64>(ticks);
 }
 
 void SystemTimersManager::IPC_HLE_UpdateCallback(Core::System& system, u64 userdata,
@@ -308,6 +332,7 @@ void SystemTimersManager::Init()
   const int audio_dma_callback_period = GetAudioDMACallbackPeriod(
       m_cpu_core_clock, m_system.GetAudioInterface().GetAIDSampleRateDivisor());
   core_timing.ScheduleEvent(audio_dma_callback_period, m_event_type_audio_dma);
+  m_audio_dma_due = core_timing.GetTicks() + static_cast<u64>(audio_dma_callback_period);
 
   core_timing.ScheduleEvent(vi.GetTicksPerField(), m_event_type_patch_engine);
 

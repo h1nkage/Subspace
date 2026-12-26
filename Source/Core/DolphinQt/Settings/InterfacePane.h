@@ -27,6 +27,7 @@ public:
 private:
   void CreateLayout();
   void CreateUI();
+  void CreateTint();
   void CreateInGame();
   void AddDescriptions();
   void ConnectLayout();
@@ -40,7 +41,6 @@ private:
   QVBoxLayout* m_main_layout;
   ConfigStringChoice* m_combobox_language;
 
-  ConfigStringChoice* m_combobox_theme;
   ToolTipComboBox* m_combobox_userstyle;
   QLabel* m_label_userstyle;
   ConfigBool* m_checkbox_top_window;
@@ -56,6 +56,8 @@ private:
   ConfigBool* m_checkbox_use_panic_handlers;
   ConfigBool* m_checkbox_show_active_title;
   ConfigBool* m_checkbox_pause_on_focus_lost;
+  ConfigRadioInt* m_radio_tint_aperture;
+  ConfigRadioInt* m_radio_tint_cove;
   ConfigRadioInt* m_radio_cursor_visible_movement;
   ConfigRadioInt* m_radio_cursor_visible_never;
   ConfigRadioInt* m_radio_cursor_visible_always;

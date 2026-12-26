@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Common/FileUtil.h"
+#include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
 
 namespace Orca::UX::ReplayInfo
@@ -104,6 +105,38 @@ u64 Get64(const std::vector<u8>& b, std::size_t at)
   return u64(Get32(b, at)) << 32 | Get32(b, at + 4);
 }
 
+// `at`: where the result trailer ends. The checks and the seeds come first, if there are any.
+Orca::Engine::PlayerStats ReadStats(const std::vector<u8>& file, std::size_t at)
+{
+  using namespace ReplayPlayback;
+  const std::string_view bytes(reinterpret_cast<const char*>(file.data()), file.size());
+  const auto is_at = [&](std::string_view magic, u8 version, std::size_t size) {
+    return at + magic.size() + 1 + size <= file.size() && bytes.substr(at).starts_with(magic) &&
+           file[at + magic.size()] == version;
+  };
+  if (is_at(CHECKS_MAGIC, CHECKS_VERSION, 2))
+  {
+    at += CHECKS_MAGIC.size() + 1;
+    at += 2 + std::size_t{Get16(file, at)} * CHECK_BYTES;
+  }
+  if (is_at(SEEDS_MAGIC, SEEDS_VERSION, SEEDS_BYTES))
+    at += SEEDS_MAGIC.size() + 1 + SEEDS_BYTES;
+  Orca::Engine::PlayerStats stats;
+  if (!is_at(STATS_MAGIC, STATS_VERSION, STATS_BYTES))
+    return stats;
+  at += STATS_MAGIC.size() + 1;
+  const auto value = [&](std::size_t offset) {
+    const u16 word = Get16(file, at + offset);
+    return word == 0xFFFF ? -1 : int{word};
+  };
+  for (std::size_t port = 0; port < stats.percent.size(); ++port)
+  {
+    stats.percent[port] = value(port * 4);
+    stats.edge_grabs[port] = value(port * 4 + 2);
+  }
+  return stats;
+}
+
 std::optional<Result> ReadResult(const std::vector<u8>& file)
 {
   std::size_t at = (FILE_HEADER + std::size_t{Get32(file, 0x1C)} + 0x1F) & ~std::size_t{0x1F};
@@ -138,8 +171,36 @@ std::optional<Result> ReadResult(const std::vector<u8>& file)
   for (int i = 0; i < 4; ++i)
     r.stocks[i] = static_cast<s8>(file[at + 4 + i]);
   r.mode = file[at + 3];
+  r.stops_at_game_set =
+      file[at] < 2 && (file[at + 1] & ReplayCapture::RESULT_STOPS_AT_GAME_SET) != 0;
+  r.stats = ReadStats(file, at + RESULT_SIZE);
   return r;
 }
+}
+
+Info FromBody(const std::vector<u8>& body)
+{
+  Info info;
+  const std::size_t settings = BODY_SETTINGS;
+  if (body.size() < settings + SETTINGS_PLAYERS + 4 * PLAYER_SIZE)
+    return info;
+  info.readable = true;
+  info.frames = Get16(body, BODY_FRAMES);
+  info.stage = Get16(body, settings + SETTINGS_STAGE);
+  info.teams = body[settings + SETTINGS_TEAMS] != 0;
+  for (std::size_t i = 0; i < 4; ++i)
+  {
+    const std::size_t p = settings + SETTINGS_PLAYERS + i * PLAYER_SIZE;
+    const u8 character = body[p + PLAYER_CHARACTER];
+    const u8 slot = body[p + PLAYER_SLOT];
+    Player& player = info.players[i];
+    player.present = (slot == SLOT_HUMAN || slot == SLOT_CPU) && character < CHARACTER_LIMIT;
+    player.cpu = slot == SLOT_CPU;
+    player.character = character;
+    player.colour = body[p + PLAYER_COLOUR];
+    player.team = body[p + PLAYER_TEAM];
+  }
+  return info;
 }
 
 Info Read(const std::string& path)
@@ -153,28 +214,13 @@ Info Read(const std::string& path)
   if (!File::ReadFileToString(path, bytes))
     return info;
   const std::vector<u8> file(bytes.begin(), bytes.end());
-  const std::size_t settings = BODY_SETTINGS;
-  if (body->size() < settings + SETTINGS_PLAYERS + 4 * PLAYER_SIZE)
+  info = FromBody(*body);
+  if (!info.readable)
     return info;
-  info.readable = true;
   info.os_time = Get64(file, 0x08);
-  info.frames = Get16(*body, BODY_FRAMES);
-  info.stage = Get16(*body, settings + SETTINGS_STAGE);
-  info.teams = (*body)[settings + SETTINGS_TEAMS] != 0;
   const std::array<std::string, 4> names = ReplayPlayback::ReadNames(path);
   for (std::size_t i = 0; i < 4; ++i)
-  {
-    const std::size_t p = settings + SETTINGS_PLAYERS + i * PLAYER_SIZE;
-    const u8 character = (*body)[p + PLAYER_CHARACTER];
-    const u8 slot = (*body)[p + PLAYER_SLOT];
-    Player& player = info.players[i];
-    player.present = (slot == SLOT_HUMAN || slot == SLOT_CPU) && character < CHARACTER_LIMIT;
-    player.cpu = slot == SLOT_CPU;
-    player.character = character;
-    player.colour = (*body)[p + PLAYER_COLOUR];
-    player.team = (*body)[p + PLAYER_TEAM];
-    player.name = names[i];
-  }
+    info.players[i].name = names[i];
   info.result = ReadResult(file);
   return info;
 }
@@ -222,6 +268,8 @@ int BodyCharacter(const std::vector<u8>& body, int port)
 
 int StageFrame(int stage)
 {
+  if (stage == CUSTOM_STAGE)
+    return CUSTOM_STAGE_FRAME;
   std::size_t mu = STAGES.size();
   const auto over = std::ranges::find_if(STAGE_OVERRIDES, [stage](const auto& o) {
     return o[0] == stage;

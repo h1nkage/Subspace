@@ -37,9 +37,11 @@
 #include "Core/HW/MMIO.h"
 #include "Core/HW/Memmap.h"
 #include "Core/HW/ProcessorInterface.h"
+#include "Core/Orca/HostMusic.h"
 #include "Core/Orca/Music.h"
 #include "Core/Orca/Voices.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/SoundDiag.h"
 #include "Core/Rollback/WriteMarks.h"
 #include "Core/System.h"
 
@@ -432,15 +434,12 @@ void DSPManager::UpdateAudioDMA()
     // Read audio at g_audioDMA.current_source_address in RAM and push onto an
     // external audio fifo in the emulator, to be mixed with the disc
     // streaming output.
-    auto& memory = m_system.GetMemory();
     const u32 source = m_audio_dma.current_source_address;
-    const void* address = memory.GetPointerForRange(source, 32);
-    if (address && (!Orca::Music::On() || Orca::Voices::Active()))
-    {
-      if (const u8* quiet = Orca::Music::GetShadow().Find(source, static_cast<const u8*>(address)))
-        address = quiet;
-    }
-    AudioCommon::SendAIBuffer(m_system, static_cast<const short*>(address), 8);
+    const short* const block = SpeakerBlock(source);
+    // Sound rollback: after a re-run the speakers first get the audio that was already mixed for
+    // them before the load, then carry on from the first buffer mixed live (SoundDiag.h).
+    if (Rollback::SoundDiag::OnSpeakerBlock(m_system, source, block))
+      AudioCommon::SendAIBuffer(m_system, block, 8);
 
     if (m_audio_dma.remaining_blocks_count != 0)
     {
@@ -460,6 +459,38 @@ void DSPManager::UpdateAudioDMA()
   {
     AudioCommon::SendAIBuffer(m_system, &zero_samples[0], 8);
   }
+}
+
+const short* DSPManager::SpeakerBlock(u32 source)
+{
+  auto& memory = m_system.GetMemory();
+  const void* address = memory.GetPointerForRange(source, 32);
+  // The speaker copy carries what this PC changes: music off, JP voices, host music (added in
+  // host mode; in calibration also the game's music taken out).
+  if (address && (!Orca::Music::On() || Orca::Voices::Active() || Orca::HostMusic::On()))
+  {
+    if (const u8* quiet = Orca::Music::GetShadow().Find(source, static_cast<const u8*>(address)))
+      address = quiet;
+  }
+  return static_cast<const short*>(address);
+}
+
+DSPManager::AudioDMAState DSPManager::GetAudioDMAState() const
+{
+  return {m_audio_dma.AudioDMAControl.Enable != 0, m_audio_dma.current_source_address,
+          m_audio_dma.SourceAddress, m_audio_dma.AudioDMAControl.NumBlocks,
+          m_audio_dma.remaining_blocks_count};
+}
+
+void DSPManager::SetAudioDMARemaining(u32 remaining)
+{
+  const u32 blocks = m_audio_dma.AudioDMAControl.NumBlocks;
+  const u32 now = m_audio_dma.remaining_blocks_count;
+  if (blocks == 0 || remaining == 0 || remaining > blocks || now == 0 || now > blocks)
+    return;
+  const u32 base = m_audio_dma.current_source_address - (blocks - now) * 32;
+  m_audio_dma.remaining_blocks_count = static_cast<u16>(remaining);
+  m_audio_dma.current_source_address = base + (blocks - remaining) * 32;
 }
 
 void DSPManager::Do_ARAM_DMA()

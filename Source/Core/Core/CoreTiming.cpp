@@ -421,7 +421,7 @@ TimePoint CoreTimingManager::CalculateTargetHostTimeInternal(s64 target_cycle)
 bool CoreTimingManager::IsSpeedUnlimited() const
 {
   return m_throttle_adj_clock_per_sec == 0 || Core::GetIsThrottlerTempDisabled() ||
-         Rollback::IsResimulating();
+         Rollback::IsResimulating() || Rollback::IsLoadWait();
 }
 
 std::pair<s64, TimePoint> CoreTimingManager::GetThrottleReference() const
@@ -561,8 +561,14 @@ void CoreTimingManager::Throttle(const s64 target_cycle)
   UpdateVISkip(time, target_time);
 
   SleepUntil(target_time);
-  m_throttle_slept_ms +=
-      std::chrono::duration<double, std::milli>(Clock::now() - time).count();
+  const TimePoint woke = Clock::now();
+  const double slept_ms = std::chrono::duration<double, std::milli>(woke - time).count();
+  m_throttle_slept_ms += slept_ms;
+  if (slept_ms >= 1.0)
+  {
+    ++m_long_sleeps;
+    m_last_long_sleep_end = woke;
+  }
 }
 
 bool CoreTimingManager::BoundaryPacing(TimePoint now) const

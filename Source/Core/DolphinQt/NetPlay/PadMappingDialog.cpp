@@ -3,6 +3,8 @@
 
 #include "DolphinQt/NetPlay/PadMappingDialog.h"
 
+#include <algorithm>
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -73,7 +75,7 @@ int PadMappingDialog::exec()
   const auto client = Settings::Instance().GetNetPlayClient();
   const auto server = Settings::Instance().GetNetPlayServer();
   // Load Settings
-  m_players = client->GetPlayers();
+  m_players = client->GetPlayersCopy();
   m_pad_mapping = server->GetPadMapping();
   m_gba_config = server->GetGBAConfig();
   m_wii_mapping = server->GetWiimoteMapping();
@@ -85,7 +87,7 @@ int PadMappingDialog::exec()
   for (const auto& player : m_players)
   {
     players.append(
-        QStringLiteral("%1 (%2)").arg(QString::fromStdString(player->name)).arg(player->pid));
+        QStringLiteral("%1 (%2)").arg(QString::fromStdString(player.name)).arg(player.pid));
   }
 
   for (auto& combo_group : {m_gc_boxes, m_wii_boxes})
@@ -99,9 +101,12 @@ int PadMappingDialog::exec()
       combo->clear();
       combo->addItems(players);
 
-      const auto index = gc ? m_pad_mapping[i] : m_wii_mapping[i];
+      // The player's place in the list, not the number: numbers have gaps once somebody left.
+      const NetPlay::PlayerId pid = gc ? m_pad_mapping[i] : m_wii_mapping[i];
+      const auto player = std::ranges::find(m_players, pid, &NetPlay::Player::pid);
 
-      combo->setCurrentIndex(index);
+      combo->setCurrentIndex(
+          player != m_players.end() ? static_cast<int>(player - m_players.begin()) + 1 : 0);
     }
   }
 
@@ -137,8 +142,8 @@ void PadMappingDialog::OnMappingChanged()
     const int gc_id = m_gc_boxes[i]->currentIndex();
     const int wii_id = m_wii_boxes[i]->currentIndex();
 
-    m_pad_mapping[i] = gc_id > 0 ? m_players[gc_id - 1]->pid : 0;
+    m_pad_mapping[i] = gc_id > 0 ? m_players[gc_id - 1].pid : 0;
     m_gba_config[i].enabled = m_gba_boxes[i]->isChecked();
-    m_wii_mapping[i] = wii_id > 0 ? m_players[wii_id - 1]->pid : 0;
+    m_wii_mapping[i] = wii_id > 0 ? m_players[wii_id - 1].pid : 0;
   }
 }

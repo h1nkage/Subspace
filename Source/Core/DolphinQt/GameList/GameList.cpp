@@ -51,6 +51,7 @@
 #include "Core/HW/EXI/EXI.h"
 #include "Core/HW/EXI/EXI_Device.h"
 #include "Core/HW/WiiSave.h"
+#include "Core/Orca/Profile.h"
 #include "Core/System.h"
 #include "Core/WiiUtils.h"
 
@@ -303,11 +304,28 @@ void GameList::UpdateColumnVisibility()
   SetVisiblity(Column::Tags, Config::Get(Config::MAIN_GAMELIST_COLUMN_TAGS));
 }
 
+QString GameList::EmptyMessage()
+{
+  return tr("Drag your Brawl file here, or double-click to set a games directory.");
+}
+
+void GameList::ChooseGamesFolder()
+{
+  auto current_dir = QDir::currentPath();
+  const QString games =
+      QDir::fromNativeSeparators(QString::fromStdString(File::GetExeDirectory())) +
+      QStringLiteral("/Games");
+  if (QDir(games).exists())
+    current_dir = games;
+  auto dir = DolphinFileDialog::getExistingDirectory(this, tr("Select a Directory"), current_dir);
+  if (!dir.isEmpty())
+    Settings::Instance().AddPath(dir);
+}
+
 void GameList::MakeEmptyView()
 {
   const QString refreshing_msg = tr("Refreshing...");
-  const QString empty_msg =
-      tr("Drag your Brawl file here, or double-click to set a games directory.");
+  const QString empty_msg = EmptyMessage();
 
   m_empty = new QLabel(this);
   m_empty->setText(refreshing_msg);
@@ -316,17 +334,8 @@ void GameList::MakeEmptyView()
 
   auto event_filter = new DoubleClickEventFilter{m_empty};
   m_empty->installEventFilter(event_filter);
-  connect(event_filter, &DoubleClickEventFilter::doubleClicked, [this] {
-    auto current_dir = QDir::currentPath();
-    const QString games =
-        QDir::fromNativeSeparators(QString::fromStdString(File::GetExeDirectory())) +
-        QStringLiteral("/Games");
-    if (QDir(games).exists())
-      current_dir = games;
-    auto dir = DolphinFileDialog::getExistingDirectory(this, tr("Select a Directory"), current_dir);
-    if (!dir.isEmpty())
-      Settings::Instance().AddPath(dir);
-  });
+  connect(event_filter, &DoubleClickEventFilter::doubleClicked, this,
+          &GameList::ChooseGamesFolder);
 
   QSizePolicy size_policy{m_empty->sizePolicy()};
   size_policy.setRetainSizeWhenHidden(true);
@@ -893,6 +902,13 @@ void GameList::DeleteFile()
 
 void GameList::ChangeDisc()
 {
+  // A disc change on one machine only would desync an online match.
+  if (Orca::SessionActive())
+  {
+    Core::DisplayMessage("Changing the disc is disabled in online sessions", 3000);
+    return;
+  }
+
   const auto game = GetSelectedGame();
   if (!game)
     return;

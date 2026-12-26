@@ -10,6 +10,7 @@
 
 #include <fmt/format.h>
 
+#include "Common/Logging/Log.h"
 #include "DiscIO/DiscExtractor.h"
 #include "DiscIO/Filesystem.h"
 #include "DiscIO/Volume.h"
@@ -20,9 +21,24 @@ namespace Orca::UX::ReplayArt
 namespace
 {
 constexpr std::string_view STAGE_FILE = "menu/collection/Replay_en.brres";
+// The stage select screen's pictures of the stages: 176x176, where the replay list's are 112x88.
+// A picture's number is the replay list's number of the same stage. Read and used only with
+// STAGE_ART_PREVIEWS (ReplayArt.h).
+constexpr std::string_view PREVIEW_FILE = "menu/selmap_common/Selmap_common_en.brres";
+constexpr std::string_view PREVIEW_PREFIX = "MenSelmapPrevbase.";
+// A number the stage select screen has no picture for holds an empty one of this size.
+constexpr int PREVIEW_EMPTY_SIDE = 4;
+// From this number on the file's pictures are not stages (.100 is the main menu's).
+constexpr int PREVIEW_NOT_A_STAGE = 100;
 constexpr std::string_view STOCK_FILE = "menu/common/StockFaceTex_en.brres";
 constexpr std::string_view INFO_FILE = "info2/info_en.pac";
 constexpr std::string_view PORT_STOCK_FIRST = "InfStcCol.0";
+constexpr std::string_view FACE_PREFIX = "MenReplayChr.";
+constexpr std::string_view NO_FACE = "MenReplayChr.000";
+constexpr std::string_view MENU_FILE = "menu/main/MenuMain_en.pac";
+constexpr std::string_view MENU_CIRCLE = "MenMainSg11";
+constexpr std::string_view AVATAR_FILE = "menu/wifi/wifi_friend_list_en.brres";
+constexpr std::string_view AVATAR_PREFIX = "MenWifiListIcn.";
 constexpr int PORT_STOCKS = 5;
 constexpr u8 LZ10_MARK = 0x10;
 constexpr std::size_t MOST_UNPACKED = 16 * 1024 * 1024;
@@ -50,6 +66,7 @@ constexpr int MAX_SIDE = 1024;
 std::mutex s_mutex;
 bool s_loaded = false;
 std::vector<u8> s_stages;
+std::vector<u8> s_previews;
 std::vector<u8> s_stocks;
 std::vector<u8> s_port_stocks;
 
@@ -105,6 +122,32 @@ std::optional<std::size_t> Entry(const std::vector<u8>& b, std::string_view fold
   const std::size_t root = Get16(b, ROOT_OFFSET);
   const std::optional<std::size_t> group = Find(b, root + ROOT_GROUP, folder);
   return group ? Find(b, *group, name) : std::nullopt;
+}
+
+// How many textures have a name starting like this; only for the log.
+int CountTextures(const std::vector<u8>& b, std::string_view prefix)
+{
+  const std::size_t root = Get16(b, ROOT_OFFSET);
+  const std::optional<std::size_t> group = Find(b, root + ROOT_GROUP, TEXTURES);
+  if (!group)
+    return 0;
+  const u32 count = Get32(b, *group + 4);
+  if (*group + 8 + GROUP_ENTRY * (std::size_t{count} + 1) > b.size())
+    return 0;
+  int found = 0;
+  for (u32 i = 1; i <= count; ++i)
+  {
+    const s32 name_at = static_cast<s32>(Get32(b, *group + 8 + GROUP_ENTRY * i + ENTRY_NAME));
+    if (name_at <= 0)
+      continue;
+    const std::size_t n = *group + static_cast<std::size_t>(name_at);
+    if (n >= b.size())
+      continue;
+    const char* text = reinterpret_cast<const char*>(b.data() + n);
+    if (std::string_view(text, strnlen(text, b.size() - n)).starts_with(prefix))
+      ++found;
+  }
+  return found;
 }
 
 std::optional<Image> Decode(const std::vector<u8>& b, std::string_view name)
@@ -204,9 +247,9 @@ std::vector<u8> Lz10Unpacked(const std::vector<u8>& packed)
   return out;
 }
 
-std::vector<u8> PortStockFile(const std::vector<u8>& packed)
+// The file in an archive that holds this texture.
+static std::vector<u8> FileWithTexture(const std::vector<u8>& arc, std::string_view texture)
 {
-  const std::vector<u8> arc = Lz10Unpacked(packed);
   if (arc.size() < ARC_HEADER)
     return {};
   const int count = std::min<int>(Get16(arc, ARC_COUNT), MOST_ARC_FILES);
@@ -218,11 +261,16 @@ std::vector<u8> PortStockFile(const std::vector<u8>& packed)
     if (size > arc.size() - data)
       return {};
     std::vector<u8> file(arc.begin() + data, arc.begin() + data + size);
-    if (Entry(file, TEXTURES, PORT_STOCK_FIRST))
+    if (Entry(file, TEXTURES, texture))
       return file;
     at = (data + size + ARC_ENTRY - 1) / ARC_ENTRY * ARC_ENTRY;
   }
   return {};
+}
+
+std::vector<u8> PortStockFile(const std::vector<u8>& packed)
+{
+  return FileWithTexture(Lz10Unpacked(packed), PORT_STOCK_FIRST);
 }
 
 bool Load(const std::string& disc_path)
@@ -233,14 +281,40 @@ bool Load(const std::string& disc_path)
   s_loaded = true;
   const std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(disc_path);
   if (!volume)
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: no portraits: the disc can't be opened: {}", disc_path);
     return false;
+  }
   const DiscIO::Partition partition = volume->GetGamePartition();
   const DiscIO::FileSystem* fs = volume->GetFileSystem(partition);
   if (!fs)
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: no portraits: the disc's files can't be listed: {}",
+                   disc_path);
     return false;
+  }
   s_stages = ReadDiscFile(*volume, partition, *fs, STAGE_FILE);
   s_stocks = ReadDiscFile(*volume, partition, *fs, STOCK_FILE);
   s_port_stocks = PortStockFile(ReadDiscFile(*volume, partition, *fs, INFO_FILE));
+  if (s_stages.empty())
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: no portraits: {} is not on the disc {}", STAGE_FILE,
+                   disc_path);
+  }
+  else
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: {} portraits loaded from {} on the disc {}",
+                   CountTextures(s_stages, FACE_PREFIX), STAGE_FILE, disc_path);
+  }
+  // The stages' larger pictures, when the build is switched to them. Without them Stage() gives
+  // the replay list's: what Load() answers does not depend on them.
+  s_previews.clear();
+  if (STAGE_ART_PREVIEWS)
+  {
+    s_previews = ReadDiscFile(*volume, partition, *fs, PREVIEW_FILE);
+    NOTICE_LOG_FMT(COMMON, "Replays: {} stage previews found in {} on the disc ({} bytes)",
+                   CountTextures(s_previews, PREVIEW_PREFIX), PREVIEW_FILE, s_previews.size());
+  }
   return !s_stages.empty() || !s_stocks.empty();
 }
 
@@ -249,6 +323,16 @@ std::optional<Image> Stage(int frame)
   std::lock_guard lock(s_mutex);
   if (frame <= 0)
     return std::nullopt;
+  // With the switch: the stage select screen's picture of it; the replay list's smaller one where
+  // that file or that number is missing (the custom stage, the special modes).
+  if (STAGE_ART_PREVIEWS && frame < PREVIEW_NOT_A_STAGE)
+  {
+    if (auto image = Decode(s_previews, fmt::format("{}{:02}", PREVIEW_PREFIX, frame));
+        image && image->width > PREVIEW_EMPTY_SIDE && image->height > PREVIEW_EMPTY_SIDE)
+    {
+      return image;
+    }
+  }
   return Decode(s_stages, fmt::format("MenCollReplaySt.{:02}", frame));
 }
 
@@ -262,11 +346,57 @@ std::optional<Image> Stock(int number, int colour)
   return Decode(s_stocks, fmt::format("InfStc.{:03}", number * 10 + 1));
 }
 
+std::optional<Image> Face(int number)
+{
+  std::lock_guard lock(s_mutex);
+  if (number >= 0)
+  {
+    if (auto image = Decode(s_stages, fmt::format("{}{:03}", FACE_PREFIX, number * 10 + 1)))
+      return image;
+  }
+  return Decode(s_stages, NO_FACE);
+}
+
 std::optional<Image> PortStock(int index)
 {
   std::lock_guard lock(s_mutex);
   if (index < 0 || index >= PORT_STOCKS)
     return std::nullopt;
   return Decode(s_port_stocks, fmt::format("InfStcCol.{}", index));
+}
+
+HomeImages Home(const std::string& disc_path)
+{
+  const std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(disc_path);
+  if (!volume)
+    return {};
+  const DiscIO::Partition partition = volume->GetGamePartition();
+  const DiscIO::FileSystem* fs = volume->GetFileSystem(partition);
+  if (!fs)
+    return {};
+  return {Decode(FileWithTexture(ReadDiscFile(*volume, partition, *fs, MENU_FILE), MENU_CIRCLE),
+                 MENU_CIRCLE),
+          std::nullopt};  // the background is the app's own picture now, not read from the disc
+}
+
+std::vector<std::optional<Image>> Avatars(const std::string& disc_path,
+                                          const std::vector<int>& numbers)
+{
+  const std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(disc_path);
+  if (!volume)
+    return {};
+  const DiscIO::Partition partition = volume->GetGamePartition();
+  const DiscIO::FileSystem* fs = volume->GetFileSystem(partition);
+  if (!fs)
+    return {};
+  // A plain BRRES: no archive around it and not packed.
+  const std::vector<u8> file = ReadDiscFile(*volume, partition, *fs, AVATAR_FILE);
+  if (file.empty())
+    return {};
+  std::vector<std::optional<Image>> images;
+  images.reserve(numbers.size());
+  for (const int number : numbers)
+    images.push_back(Decode(file, fmt::format("{}{:03}", AVATAR_PREFIX, number)));
+  return images;
 }
 }

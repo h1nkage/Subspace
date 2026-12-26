@@ -3,13 +3,15 @@
 
 #pragma once
 
+#include <string>  // [accounts W3]
+
 #include <QDialog>
 
 #include "DolphinQt/GameList/GameListModel.h"
 
+class QAction;
 class QCheckBox;
 class QComboBox;
-class QDialogButtonBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -34,6 +36,14 @@ public:
 
   static bool Spectate();
 
+  // [accounts W3] For an invitation (DolphinQt/Account/AccountHooks): joins the room with this
+  // host code through the traversal server, as a spectator with `watch`; hosts the chosen game
+  // through the traversal server. `only_check`: only says whether a game is chosen to host.
+  bool JoinByCode(const std::string& code, bool watch);
+  // Without a chosen game it returns false and gives `why_not` a sentence for the player; it
+  // shows no box of its own.
+  bool HostForInvite(bool only_check = false, QString* why_not = nullptr);
+
 signals:
   bool Join();
   bool Host(const UICommon::GameFile& game);
@@ -48,11 +58,14 @@ private:
 
   void OnConnectionTypeChanged(int index);
   void OnTabChanged(int index);
+  void UpdatePrivateRoom();
 
   // Main Widget
-  QDialogButtonBox* m_button_box;
+  // The window's Close button follows this (it was a QDialogButtonBox with "Cancel").
+  QAction* m_close;
+  // Of the Online Now tab, and shown with it only.
+  QWidget* m_refresh_button;
   QComboBox* m_connection_type;
-  QLineEdit* m_nickname_edit;
   QGridLayout* m_main_layout;
   QTabWidget* m_tab_widget;
   QPushButton* m_reset_traversal_button;
@@ -79,6 +92,8 @@ private:
   QLineEdit* m_host_server_name;
   QLineEdit* m_host_server_password;
   QComboBox* m_host_server_region;
+  QCheckBox* m_host_private;
+  QLabel* m_host_private_note;
 
 #ifdef USE_UPNP
   QCheckBox* m_host_upnp;

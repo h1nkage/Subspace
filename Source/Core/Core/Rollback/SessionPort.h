@@ -51,6 +51,18 @@ public:
   bool Resimulating() const { return m_resimulating; }
   bool LoadImage(MachineImage image, int frame);
 
+  // Gameplay-only rollback (SnapshotRing::BeginRegionMode).
+  bool BeginRegionMode() { return m_ring.BeginRegionMode(m_system); }
+  void EndRegionMode() { m_ring.EndRegionMode(); }
+  bool RegionMode() const { return m_ring.RegionMode(); }
+  // A fight of this session began before the newest frame run. By the frame number, so the same on
+  // every PC and in a re-run (Region::RunMenuIoWait).
+  bool AfterFirstFight() const { return m_ring.AfterFirstMatchFrame(m_pads_frame); }
+  void RefreshRegion() { m_ring.RefreshRegion(m_system); }
+  // For the IO probe's log lines (Region::ProbeIoReads); nothing else reads them.
+  const Region::Mask* RegionMask() const { return m_ring.RegionMask(); }
+  int PadsFrame() const { return m_pads_frame; }
+  u64 Loads() const { return m_loads; }
 
   static RingPort* Active();
 
@@ -63,7 +75,11 @@ private:
   bool m_resimulating = false;
   bool m_catching_up = false;
   int m_saved_since_run = -1;
+  int m_pads_frame = -1;  // the last frame SetPads was called for
+  u64 m_loads = 0;        // Load calls
   std::optional<std::pair<s64, TimePoint>> m_reference_before_load;
+  s64 m_ticks_before_load = 0;
+  bool m_region_load = false;
 };
 
 Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, int completed_frame,

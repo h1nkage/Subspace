@@ -1213,7 +1213,7 @@ public:
     std::string ticket, base, error;
     if (!m_tickets || !m_tickets(false, &ticket, &base, &error))
     {
-      WARN_LOG_FMT(NETPLAY, "Orca keyframe: can't delete {}: {}", id, error);
+      NOTICE_LOG_FMT(NETPLAY, "Orca keyframe: can't delete {}: {}", id, error);
       return;
     }
     std::lock_guard lock(m_deletes_mutex);
@@ -1226,7 +1226,7 @@ public:
           return;
         if (result.status != 0 && result.status != 429 && result.status < 500)
         {
-          WARN_LOG_FMT(NETPLAY, "Orca keyframe: deleting {} refused (HTTP {})", id, result.status);
+          NOTICE_LOG_FMT(NETPLAY, "Orca keyframe: deleting {} refused (HTTP {})", id, result.status);
           return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500 << attempt));
@@ -1303,7 +1303,7 @@ private:
           t_last_refusal = result.code;
         return false;
       }
-      WARN_LOG_FMT(NETPLAY, "Orca keyframe: {}; trying again", *error);
+      NOTICE_LOG_FMT(NETPLAY, "Orca keyframe: {}; trying again", *error);
     }
     return false;
   }

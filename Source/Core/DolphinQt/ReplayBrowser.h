@@ -7,11 +7,13 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
 #include <QDate>
+#include <QImage>
 #include <QPixmap>
 #include <QString>
 #include <QStringList>
@@ -19,7 +21,10 @@
 
 #include "Common/CommonTypes.h"
 #include "Core/Orca/Games/Brawl/ReplayInfo.h"
+#include "DolphinQt/Chat/SaveReplay.h"
 
+class QAbstractItemModel;
+class QAction;
 class QBoxLayout;
 class QButtonGroup;
 class QCalendarWidget;
@@ -29,13 +34,28 @@ class QFileSystemWatcher;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
+class QListView;
 class QMenu;
+class QPaintEvent;
+class QPainter;
+class QPoint;
+class QRect;
+class QStackedWidget;
+class QStyleOptionViewItem;
 class QPushButton;
 class QToolButton;
 class QResizeEvent;
 class QTimer;
 class QVBoxLayout;
 
+namespace HomeLook
+{
+class Note;
+struct CellPlayer;
+}  // namespace HomeLook
+
+// The Replays page: the lists of replays, renders and clips over the home screen's background,
+// each game a panel of its own as in the Spectate window, and under them Play and Close.
 class ReplayBrowser final : public QWidget
 {
 public:
@@ -51,6 +71,8 @@ public:
 
   void Refresh();
   void SetPlayAllowed(std::function<bool()> allowed);
+  // What the Close button does: the page is not a window of its own.
+  void SetClose(std::function<void()> close);
 
   struct Entry
   {
@@ -73,6 +95,7 @@ public:
 
 protected:
   void showEvent(QShowEvent* event) override;
+  void paintEvent(QPaintEvent* event) override;
   void changeEvent(QEvent* event) override;
   void resizeEvent(QResizeEvent* event) override;
   bool eventFilter(QObject* watched, QEvent* event) override;
@@ -97,7 +120,6 @@ private:
   bool MatchesCharacters(const Entry& entry, const QStringList& terms) const;
   void ShowChips();
   void ClearFilters();
-  void ApplyRowStyle();
   QString PickStyle() const;
   void PickDate(const QDate& date);
   void SetDates(const QDate& from, const QDate& to);
@@ -108,13 +130,29 @@ private:
   void AddCharacter(int group);
   void FillCharacterMenu();
   void FillStageMenu();
-  QWidget* MakeRow(const Entry& entry);
-  QWidget* MakeSide(const Entry& entry, const std::vector<int>& ports);
+  // The shown page's rows: the entry of one, how it is drawn, its plain line and its tool tip.
+  const Entry* RowEntry(int row) const;
+  void PaintRow(QPainter* painter, const QStyleOptionViewItem& option, int row);
+  QString RowText(int row);
+  // `place`: the row's; made the picture's when the tip is the stage's name.
+  QString RowTip(int row, const QPoint& at, QRect* place);
+  QStringList Facts(const Entry& entry, bool stage_pictured) const;
+  std::vector<HomeLook::CellPlayer> Players(const Entry& entry);
+  QString PlayersText(const Entry& entry) const;
+  QString LengthText(const Entry& entry) const;
+  void RowsChanged();
+  // The host's buttons.
+  void SetIcons();
+  void UpdatePlay();
+  void PlayChosen();
   void Click(const std::string& path, Qt::KeyboardModifiers modifiers);
   void ShowSelection();
   const Entry* Find(const std::string& path) const;
   void Play(const std::string& path);
   void ShowMenu(const std::string& path, const QPoint& where);
+  void AddSaveAction(QMenu* menu, const std::string& path);
+  QString SaveText(SaveReplay::State state) const;
+  void ShowSave(SaveReplay* save);
   void AddFolderActions(QMenu* menu, const std::vector<std::string>& paths);
   void AddPlayerFilter(const QString& name);
   void ShowInFolder(const std::string& path);
@@ -130,7 +168,11 @@ private:
   QPixmap StagePixmap(int stage);
   QPixmap FramePixmap(int frame);
   QPixmap StockPixmap(int character, int colour);
+  QPixmap FacePixmap(int character);
   QPixmap PortStockPixmap(int index);
+  // The height of a row's line of stocks: the tallest of their pictures, each drawn at its own
+  // size.
+  int StockLine();
   QPixmap NumberPixmap(int number, int colour);
   QPixmap GroupPixmap(int group);
 
@@ -139,6 +181,22 @@ private:
   ReplayBrowser* m_replays = nullptr;
   ReplayBrowser* m_renders = nullptr;
   ReplayBrowser* m_clips = nullptr;
+  // The host's: the lists, its two buttons, the app's own background picture and the background
+  // at this size.
+  QStackedWidget* m_pages = nullptr;
+  QAction* m_play = nullptr;
+  QAction* m_close = nullptr;
+  std::function<void()> m_on_close;
+  QImage m_light;
+  QPixmap m_back;
+  bool m_back_warm = false;
+  // A list's: its rows (indexes into m_entries of the shown page), the sentence of an empty list,
+  // and whom it tells that another row was chosen.
+  QListView* m_list = nullptr;
+  QAbstractItemModel* m_model = nullptr;
+  HomeLook::Note* m_empty = nullptr;
+  std::vector<std::size_t> m_page_rows;
+  std::function<void()> m_chosen_changed;
   QWidget* m_top_holder;
   QBoxLayout* m_top;
   QWidget* m_mode_part;
@@ -159,7 +217,7 @@ private:
   QHBoxLayout* m_chips;
   QComboBox* m_folder_box;
   QPushButton* m_folder_menu;
-  QVBoxLayout* m_rows;
+
   QLabel* m_page_label;
   QPushButton* m_prev;
   QPushButton* m_next;
@@ -170,7 +228,7 @@ private:
   QStringList m_folders;
   std::vector<std::string> m_shown;
   std::set<std::string> m_selected;
-  std::map<std::string, QWidget*> m_row_widgets;
+
   std::string m_anchor;
   std::map<QString, QPixmap> m_art;
   std::function<bool()> m_play_allowed;
@@ -178,11 +236,12 @@ private:
   QString m_folder;
   std::vector<int> m_characters;
   std::set<int> m_stages;
-  QString m_row_outline;
+
   QDate m_date_from;
   QDate m_date_to;
   int m_page = 0;
   int m_generation = 0;
   bool m_art_ready = false;
+  int m_stock_line = 0;  // 0: not measured yet
   bool m_dirty = true;
 };

@@ -48,6 +48,9 @@ constexpr u32 AREA_NAME_ID = 0x1C8;
 constexpr u32 PLAYER_KIND_HUMAN = 1;
 constexpr u32 NO_TAG = 0xFFFFFFFF;
 constexpr char CHARACTER_SELECT[] = "scSelctCharacter";
+constexpr char MAIN_MENU[] = "muMenuMain";
+// A slot's owner byte: 0 nobody yet, 1-4 the port, or left behind by a player who is gone.
+constexpr u8 OWNER_LEFT = 5;
 
 bool Pointer(const GuestMemory& m, u32 p)
 {
@@ -187,6 +190,23 @@ void WriteControls(GuestMemory& m, u32 tag, const std::vector<u8>& profile)
     if (current != value)
       m.Write8(tag + TAG_CONTROLS + i, value);
   }
+}
+
+// WriteControls would change nothing.
+bool ControlsMatch(const GuestMemory& m, u32 tag, const std::vector<u8>& profile)
+{
+  if (m.Read8(tag + TAG_RUMBLE) != (profile[0] != 0 ? 1 : 0))
+    return false;
+  for (u32 i = 0; i < CONTROLS_LAYOUT_SIZE; ++i)
+  {
+    const u8 current = m.Read8(tag + TAG_CONTROLS + i);
+    u8 value = LayoutByte(i, profile[1 + i], m.Read8(CONTROLS_TEMPLATE + i));
+    if (const u8 bits = FlagBits(i))
+      value = static_cast<u8>((current & ~bits) | value);
+    if (current != value)
+      return false;
+  }
+  return true;
 }
 
 std::vector<u8> TagProfile(const GuestMemory& m, u32 tag)
@@ -329,16 +349,6 @@ std::vector<u8> EncodeTags(const std::vector<SavedTag>& list)
   return blob;
 }
 
-int NthTag(const GuestMemory& m, u32 tags, std::u16string_view name, int n)
-{
-  for (int i = 0; i < TAG_SLOTS; ++i)
-  {
-    if (TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE) == name && n-- == 0)
-      return i;
-  }
-  return -1;
-}
-
 struct PortTags
 {
   int port = 0;
@@ -359,23 +369,6 @@ std::vector<PortTags> TagsByPort(const std::vector<Events::PortInfo>& ports)
   return groups;
 }
 
-int Before(const std::vector<PortTags>& groups, int port, std::u16string_view name)
-{
-  int n = 0;
-  for (const PortTags& g : groups)
-  {
-    if (g.port < port && Listed(g.tags, name))
-      ++n;
-  }
-  return n;
-}
-
-int GroupSlot(const GuestMemory& m, u32 tags, const std::vector<PortTags>& groups, int port,
-              std::u16string_view name)
-{
-  return NthTag(m, tags, name, Before(groups, port, name));
-}
-
 u8 Owner(const GuestMemory& m, u32 tags, int slot)
 {
   return m.Read8(tags + static_cast<u32>(slot) * TAG_SIZE + TAG_OWNER);
@@ -388,52 +381,139 @@ void SetOwner(GuestMemory& m, u32 tags, int slot, u8 owner)
     m.Write8(at, owner);
 }
 
-int ListSavedTags(GuestMemory& m, u32 task, u32 tags, const std::vector<Events::PortInfo>& ports,
-                  std::vector<Net::TagAssignment>* assignments)
+int OwnedTag(const GuestMemory& m, u32 tags, u8 owner, std::u16string_view name)
 {
   for (int i = 0; i < TAG_SLOTS; ++i)
   {
+    if (Owner(m, tags, i) == owner && TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE) == name)
+      return i;
+  }
+  return -1;
+}
+
+bool InPorts(const std::vector<Events::PortInfo>& ports, int port)
+{
+  return std::ranges::any_of(ports, [&](const Events::PortInfo& p) { return p.port == port; });
+}
+
+// The tags of a player who is gone keep their slots but are nobody's: they must not pass for those
+// of whoever has that port next. They are not emptied: Options > Controls stops the game for good
+// when slot 0 is empty and another slot is used.
+void SettleOwners(GuestMemory& m, u32 tags, const std::vector<Events::PortInfo>& ports)
+{
+  for (int i = 0; i < TAG_SLOTS; ++i)
+  {
+    const u8 owner = Owner(m, tags, i);
+    if (owner == 0)
+      continue;
     if (TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE).empty())
       SetOwner(m, tags, i, 0);
+    else if (owner < OWNER_LEFT && !InPorts(ports, owner - 1))
+      SetOwner(m, tags, i, OWNER_LEFT);
   }
-  const std::vector<PortTags> groups = TagsByPort(ports);
-  int listed = 0;
-  if (TemplateReadable(m))
+}
+
+bool WornByAnother(const GuestMemory& m, u32 task, int port, int slot)
+{
+  for (int other = 0; other < 4; ++other)
   {
-    for (const PortTags& g : groups)
+    const std::optional<u32> area = other == port ? std::nullopt : JoinedArea(m, task, other);
+    if (area && m.Read32(*area + AREA_NAME_ID) == static_cast<u32>(slot))
+      return true;
+  }
+  return false;
+}
+
+// A slot left behind that `port` may take over: one of that name, or any with no name given.
+int LeftTag(const GuestMemory& m, u32 task, u32 tags, int port,
+            std::optional<std::u16string_view> name)
+{
+  for (int i = 0; i < TAG_SLOTS; ++i)
+  {
+    if (Owner(m, tags, i) == OWNER_LEFT &&
+        (!name || TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE) == *name) &&
+        !WornByAnother(m, task, port, i))
     {
-      for (const SavedTag& t : g.tags)
-      {
-        if (GroupSlot(m, tags, groups, g.port, t.name) >= 0)
-          continue;
-        const int slot = MakeTag(m, tags, t.name);
-        if (slot < 0)
-          continue;
-        WriteControls(m, tags + static_cast<u32>(slot) * TAG_SIZE, t.profile);
-        if (assignments)
-          assignments->push_back({g.port, slot, true, true});
-        ++listed;
-      }
+      return i;
     }
   }
-  for (const PortTags& g : groups)
+  return -1;
+}
+
+// A tag made by hand that is this saved one. Alone, any of that name is the player's and its
+// buttons are the newer ones; with others here only one that already has the same buttons.
+int HandMadeTag(const GuestMemory& m, u32 tags, const SavedTag& saved, bool alone)
+{
+  for (int i = 0; i < TAG_SLOTS; ++i)
   {
-    for (const SavedTag& t : g.tags)
+    const u32 tag = tags + static_cast<u32>(i) * TAG_SIZE;
+    if (Owner(m, tags, i) == 0 && TagAt(m, tag) == saved.name &&
+        (alone || ControlsMatch(m, tag, saved.profile)))
     {
-      if (const int slot = GroupSlot(m, tags, groups, g.port, t.name); slot >= 0)
-        SetOwner(m, tags, slot, static_cast<u8>(g.port + 1));
+      return i;
     }
   }
+  return -1;
+}
+
+// Decided by guest memory and `ports` only (never `remote`): both PCs and re-runs must agree.
+int ListSavedTags(GuestMemory& m, u32 task, u32 tags, const std::vector<Events::PortInfo>& ports,
+                  std::vector<Net::TagAssignment>* assignments)
+{
+  SettleOwners(m, tags, ports);
+  // Before the listing: a tag made by hand and worn is its wearer's, whoever else lists that name.
   for (int port = 0; port < 4; ++port)
   {
-    const std::optional<u32> area = JoinedArea(m, task, port);
+    const std::optional<u32> area = InPorts(ports, port) ? JoinedArea(m, task, port) : std::nullopt;
     if (!area)
       continue;
     const u32 worn = m.Read32(*area + AREA_NAME_ID);
-    if (worn < static_cast<u32>(TAG_SLOTS) && Owner(m, tags, static_cast<int>(worn)) == 0 &&
-        !TagAt(m, tags + worn * TAG_SIZE).empty())
+    if (worn >= static_cast<u32>(TAG_SLOTS) || Owner(m, tags, static_cast<int>(worn)) != 0)
+      continue;
+    const std::u16string name = TagAt(m, tags + worn * TAG_SIZE);
+    if (name.empty())
+      continue;
+    const u8 owner = static_cast<u8>(port + 1);
+    // Made again under the same name: the new one counts.
+    if (const int old = OwnedTag(m, tags, owner, name); old >= 0)
+      SetOwner(m, tags, old, OWNER_LEFT);
+    SetOwner(m, tags, static_cast<int>(worn), owner);
+  }
+  if (!TemplateReadable(m))
+    return 0;
+  int listed = 0;
+  for (const PortTags& g : TagsByPort(ports))
+  {
+    const u8 owner = static_cast<u8>(g.port + 1);
+    for (const SavedTag& t : g.tags)
     {
-      SetOwner(m, tags, static_cast<int>(worn), static_cast<u8>(port + 1));
+      // Theirs already: it may hold a change made in this game.
+      if (OwnedTag(m, tags, owner, t.name) >= 0)
+        continue;
+      if (const int made = HandMadeTag(m, tags, t, ports.size() == 1); made >= 0)
+      {
+        SetOwner(m, tags, made, owner);
+        continue;
+      }
+      int slot = LeftTag(m, task, tags, g.port, t.name);
+      const bool created = slot < 0;
+      if (created)
+      {
+        slot = MakeTag(m, tags, t.name);
+        // The table is full: over one left behind.
+        if (slot < 0)
+        {
+          if (const int left = LeftTag(m, task, tags, g.port, std::nullopt); left >= 0)
+            slot = MakeTag(m, tags, t.name, left);
+        }
+      }
+      if (slot < 0)
+        continue;
+      WriteControls(m, tags + static_cast<u32>(slot) * TAG_SIZE, t.profile);
+      SetOwner(m, tags, slot, owner);
+      if (assignments)
+        assignments->push_back({g.port, slot, created, true});
+      ++listed;
     }
   }
   return listed;
@@ -479,8 +559,15 @@ int ApplyNameTags(GuestMemory& m, const std::vector<Events::PortInfo>& ports, bo
     }
   }
   u32 task = 0, tags = 0;
-  if (ports.empty() || !CharacterSelectTask(m, &task) || !TagTable(m, &tags))
+  if (ports.empty() || !TagTable(m, &tags))
     return 0;
+  if (!CharacterSelectTask(m, &task))
+  {
+    // A player can be gone, and a guest home on port 1, with only the main menu in between.
+    if (!view_names && SceneIs(m, MAIN_MENU))
+      SettleOwners(m, tags, ports);
+    return 0;
+  }
   if (!view_names)
     return ListSavedTags(m, task, tags, ports, assignments);
   const auto tag_name = [](const Events::PortInfo& p) {
@@ -642,7 +729,7 @@ std::atomic<bool> s_keep_pending{false};
 void KeepOwnControls(const std::vector<u8>& profile)
 {
   if (!Orca::LocalStore::KeepControls(ControlsHex(profile) + "\n"))
-    WARN_LOG_FMT(ROLLBACK, "Name tags: couldn't keep this player's controls");
+    NOTICE_LOG_FMT(ROLLBACK, "Name tags: couldn't keep this player's controls");
 }
 
 std::vector<u8> Sanitized(std::vector<u8> profile)
@@ -701,7 +788,7 @@ void LoadOwnControls()
     profile = ParseControlsHex(StripWhitespace(env));
     from = "the app";
     if (!profile)
-      WARN_LOG_FMT(ROLLBACK, "Name tags: ORCA_CONTROLS isn't a controls profile; ignored");
+      NOTICE_LOG_FMT(ROLLBACK, "Name tags: ORCA_CONTROLS isn't a controls profile; ignored");
   }
   if (!profile)
   {
@@ -743,43 +830,117 @@ std::optional<std::vector<u8>> OwnControlsReader::Read(const GuestMemory& m,
       std::find_if(ports.begin(), ports.end(), [](const Events::PortInfo& p) { return !p.remote; });
   if (mine == ports.end())
     return std::nullopt;
-  m_resyncs = resyncs;
-  m_rebase = false;
-  u32 task = 0, tags = 0;
-  if (!CharacterSelectTask(m, &task) || !TagTable(m, &tags))
-    return std::nullopt;
-  const std::vector<PortTags> groups = TagsByPort(ports);
-  const u8 me = static_cast<u8>(mine->port + 1);
-  std::vector<SavedTag> waiting;
-  for (SavedTag& t : TagsOf(own))
+  // Another port or a replaced memory: what the table has there is not this player's newest.
+  if (m_port >= 0 && (mine->port != m_port || resyncs != m_resyncs))
   {
-    const int slot = GroupSlot(m, tags, groups, mine->port, t.name);
-    const bool seen = std::ranges::find(m_seen, t.name) != m_seen.end();
-    if (slot >= 0 && Owner(m, tags, slot) == me)
+    m_rebase = true;
+    m_on_page = false;
+    m_seen.clear();
+  }
+  m_port = mine->port;
+  m_resyncs = resyncs;
+  u32 task = 0, tags = 0;
+  const bool select = CharacterSelectTask(m, &task);
+  const bool page = SceneIs(m, CONTROLS_PAGE);
+  // The frame after the page too: its last change can come as the scene goes. Elsewhere the table
+  // may be empty or reloading.
+  const bool was_page = std::exchange(m_on_page, page);
+  if ((!select && !page && !was_page) || !TagTable(m, &tags))
+    return std::nullopt;
+  // Only a tag seen on this visit can be deleted on it.
+  if (page && !was_page)
+    m_seen.clear();
+  const u8 me = static_cast<u8>(mine->port + 1);
+  // Owners are set on the character select. Until then, with nobody else here, a tag made in
+  // Options is this player's.
+  const bool count_unowned =
+      !select && std::ranges::none_of(ports, [](const Events::PortInfo& p) { return p.remote; });
+  // The main menu marks this player's tags as left behind when their port changes, and only the
+  // character select gives them back. Until then such a tag of a saved name is read too.
+  std::vector<std::u16string> own_names;
+  for (const SavedTag& t : TagsOf(own))
+    own_names.push_back(t.name);
+  const auto slot_of = [&](std::u16string_view name) {
+    int slot = OwnedTag(m, tags, me, name);
+    if (slot < 0 && count_unowned)
+      slot = OwnedTag(m, tags, 0, name);
+    if (slot < 0 && count_unowned && std::ranges::find(own_names, name) != own_names.end())
+      slot = OwnedTag(m, tags, OWNER_LEFT, name);
+    return slot;
+  };
+  const auto profile_at = [&](int slot) {
+    return Sanitized(TagProfile(m, tags + static_cast<u32>(slot) * TAG_SIZE));
+  };
+  const auto see = [&](const std::u16string& name) {
+    if (std::ranges::find(m_seen, name) == m_seen.end())
+      m_seen.push_back(name);
+  };
+  std::vector<SavedTag> saved = TagsOf(own);
+  if (std::exchange(m_rebase, false))
+  {
+    m_stale.clear();
+    for (int i = 0; i < TAG_SLOTS; ++i)
     {
-      if (!seen)
-        m_seen.push_back(t.name);
-    }
-    else if (!seen)
-    {
-      waiting.push_back(std::move(t));
+      std::u16string name = TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE);
+      if (Owner(m, tags, i) != me || name.empty() || OwnedTag(m, tags, me, name) != i)
+        continue;
+      std::vector<u8> profile = profile_at(i);
+      if (std::ranges::none_of(saved, [&](const SavedTag& t) {
+            return t.name == name && t.profile == profile;
+          }))
+      {
+        m_stale.emplace_back(std::move(name), std::move(profile));
+      }
     }
   }
+  // A left-behind tag can also be one that somebody else left: only a change made on this visit is
+  // this player's.
+  if (page && !was_page)
+  {
+    for (const std::u16string& name : own_names)
+    {
+      const int slot = slot_of(name);
+      if (slot < 0 || Owner(m, tags, slot) != OWNER_LEFT)
+        continue;
+      std::erase_if(m_stale, [&](const auto& s) { return s.first == name; });
+      m_stale.emplace_back(name, profile_at(slot));
+    }
+  }
+  const auto stale = [&](const std::u16string& name, const std::vector<u8>& profile) {
+    const auto it = std::ranges::find_if(m_stale, [&](const auto& s) { return s.first == name; });
+    if (it == m_stale.end())
+      return false;
+    if (it->second == profile)
+      return true;
+    // Changed since: from here on the slot counts, also when it is set back.
+    m_stale.erase(it);
+    return false;
+  };
   std::vector<SavedTag> list;
+  for (SavedTag& t : saved)
+  {
+    if (const int slot = slot_of(t.name); slot >= 0)
+    {
+      see(t.name);
+      if (std::vector<u8> profile = profile_at(slot); !stale(t.name, profile))
+        t.profile = std::move(profile);
+    }
+    else if ((select || page) && std::ranges::find(m_seen, t.name) != m_seen.end())
+    {
+      continue;
+    }
+    list.push_back(std::move(t));
+  }
   for (int i = 0; i < TAG_SLOTS && list.size() < MAX_SAVED_TAGS; ++i)
   {
-    if (Owner(m, tags, i) != me)
+    std::u16string name = TagAt(m, tags + static_cast<u32>(i) * TAG_SIZE);
+    if (name.empty() || Listed(list, name) || slot_of(name) != i)
       continue;
-    const u32 at = tags + static_cast<u32>(i) * TAG_SIZE;
-    std::u16string name = TagAt(m, at);
-    if (name.empty() || Listed(list, name))
+    std::vector<u8> profile = profile_at(i);
+    if (stale(name, profile))
       continue;
-    list.push_back({std::move(name), Sanitized(TagProfile(m, at))});
-  }
-  for (SavedTag& t : waiting)
-  {
-    if (list.size() < MAX_SAVED_TAGS && !Listed(list, t.name))
-      list.push_back(std::move(t));
+    see(name);
+    list.push_back({std::move(name), std::move(profile)});
   }
   std::vector<u8> blob = EncodeTags(list);
   if (blob == own)
@@ -860,6 +1021,120 @@ void NameTagsFrameHook(const Core::CPUThreadGuard& guard,
   Orca::Status::Line("orca controls " + ControlsHex(*changed));
   KeepOwnControls(*changed);
   Events::SetOwnControls(std::move(*changed));
+}
+
+namespace
+{
+struct LentTag
+{
+  int slot;
+  int port;
+  std::u16string name;
+};
+// CPU thread only.
+std::vector<LentTag> s_lent;
+}  // namespace
+
+WornTag ReadWornTag(const Core::CPUThreadGuard& guard, u32 slot)
+{
+  WornTag out;
+  if (!BrawlRev2() || slot >= static_cast<u32>(TAG_SLOTS))
+    return out;
+  GuardMemory m(guard);
+  u32 tags = 0;
+  if (!TagTable(m, &tags))
+    return out;
+  const u32 tag = tags + slot * TAG_SIZE;
+  out.name = TagAt(m, tag);
+  if (out.name.empty())
+    return out;
+  out.profile = Sanitized(TagProfile(m, tag));
+  out.worn = true;
+  return out;
+}
+
+int LendTag(const Core::CPUThreadGuard& guard, int port, const WornTag& tag, std::string* note)
+{
+  GuardMemory m(guard);
+  u32 tags = 0;
+  if (!BrawlRev2() || !TagTable(m, &tags) || !TemplateReadable(m))
+  {
+    *note = "this game's name-tag table is not readable";
+    return -1;
+  }
+  if (port < 0 || port > 3 || tag.name.empty() ||
+      tag.name.size() > static_cast<size_t>(TAG_CHARS) ||
+      tag.profile.size() != CONTROLS_PROFILE_SIZE || !ProfileValid(tag.profile.data()) ||
+      std::ranges::any_of(tag.name, [](char16_t c) { return c == 0; }))
+  {
+    *note = "their name tag is not a valid one";
+    return -1;
+  }
+  const u8 owner = static_cast<u8>(port + 1);
+  int listed = -1, same_name = 0;
+  for (int i = 0; i < TAG_SLOTS; ++i)
+  {
+    const u32 at = tags + static_cast<u32>(i) * TAG_SIZE;
+    if (TagAt(m, at) != tag.name)
+      continue;
+    ++same_name;
+    if (ControlsMatch(m, at, tag.profile))
+    {
+      *note = fmt::format("slot {} already holds it with these controls (marked for port {}; {} "
+                          "slot(s) of that name)",
+                          i, Owner(m, tags, i), same_name);
+      return i;
+    }
+    if (listed < 0 && Owner(m, tags, i) == owner)
+      listed = i;
+  }
+  if (listed >= 0)
+  {
+    WriteControls(m, tags + static_cast<u32>(listed) * TAG_SIZE, tag.profile);
+    *note = fmt::format("slot {} was listed for their port with OTHER controls; controls put "
+                        "right ({} slot(s) of that name)",
+                        listed, same_name);
+    return listed;
+  }
+  const int slot = MakeTag(m, tags, tag.name);
+  if (slot < 0)
+  {
+    *note = fmt::format("no empty slot to lend ({} slot(s) of that name hold other controls)",
+                        same_name);
+    return -1;
+  }
+  WriteControls(m, tags + static_cast<u32>(slot) * TAG_SIZE, tag.profile);
+  SetOwner(m, tags, slot, owner);
+  s_lent.push_back({slot, port, tag.name});
+  *note = fmt::format("LENT into empty slot {} until the fight scene ends ({} slot(s) of that "
+                      "name hold other controls)",
+                      slot, same_name);
+  return slot;
+}
+
+int ReturnLentTags(const Core::CPUThreadGuard& guard)
+{
+  if (s_lent.empty())
+    return 0;
+  GuardMemory m(guard);
+  u32 tags = 0;
+  int returned = 0;
+  if (TagTable(m, &tags))
+  {
+    for (const LentTag& lent : s_lent)
+    {
+      const u32 tag = tags + static_cast<u32>(lent.slot) * TAG_SIZE;
+      // Only what was lent: a slot the player has since renamed or taken over stays.
+      if (TagAt(m, tag) != lent.name || Owner(m, tags, lent.slot) != static_cast<u8>(lent.port + 1))
+        continue;
+      const u32 entry = tag - RECORDS_TAGS;
+      for (u32 i = 0; i < TAG_SIZE; i += 2)
+        m.Write16(entry + i, 0);
+      ++returned;
+    }
+  }
+  s_lent.clear();
+  return returned;
 }
 
 }

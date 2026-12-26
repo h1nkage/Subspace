@@ -83,7 +83,7 @@ private:
   }
   std::string GetCubebStreamName() const override
   {
-    return fmt::format("Dolphin Emulated Logitech USB Microphone {}", m_index);
+    return fmt::format("Subspace Emulated Logitech USB Microphone {}", m_index);
   }
   s16 GetVolumeModifier() const override
   {

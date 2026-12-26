@@ -263,6 +263,14 @@ enum class ShowCursor
 };
 extern const Info<ShowCursor> MAIN_SHOW_CURSOR;
 
+// The home screen's look: Aperture has no tint, Cove a warm one; the same in light and dark styles.
+enum class Tint
+{
+  Aperture,
+  Cove,
+};
+extern const Info<Tint> MAIN_TINT;
+
 extern const Info<bool> MAIN_LOCK_CURSOR;
 extern const Info<std::string> MAIN_INTERFACE_LANGUAGE;
 extern const Info<bool> MAIN_SHOW_ACTIVE_TITLE;

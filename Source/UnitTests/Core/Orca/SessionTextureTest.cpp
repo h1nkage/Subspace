@@ -180,6 +180,25 @@ TEST_F(OrcaSessionTextures, NonSessionPlayKeepsPlayerTextures)
             PlayerOnly() + "tex1_shared\t" + m_player + "/tex1_shared.png\t0\t0\n");
 }
 
+// The Textures button's folders: tex1_ files are taken from any folder, previews never.
+TEST_F(OrcaSessionTextures, PreviewsAreNoTexturesAndFilesInDolAre)
+{
+  Session("0");
+  const std::string load = m_root + "/Textures/RSBE01/Load";
+  const std::string dol = load + "/dol/sub/tex1_x.png";
+  for (const auto& path : {load + "/fighter/mario/Previews/FitMario00.png",
+                           load + "/fighter/mario/Previews/FitMario00.part.png",
+                           load + "/stage/final/Previews/STGFINAL.png", dol})
+  {
+    ASSERT_TRUE(File::CreateFullPath(path));
+    ASSERT_TRUE(File::WriteStringToFile(path, "texture fixture; never decoded"));
+  }
+  const auto files = CollectHiresTextureFiles({load}, {});
+  ASSERT_EQ(files.size(), 1u);
+  EXPECT_EQ(files[0].id, "tex1_x");
+  EXPECT_FALSE(files[0].orca_pack);
+}
+
 TEST_F(OrcaSessionTextures, StatusIsInfoOncePerSessionEvenWithReplacementsDisabled)
 {
   const std::string old_user = File::GetUserPath(D_USER_IDX);

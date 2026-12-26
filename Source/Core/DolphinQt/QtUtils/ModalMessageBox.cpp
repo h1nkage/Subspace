@@ -5,6 +5,8 @@
 
 #include <QApplication>
 
+#include "DolphinQt/HomeLook.h"
+
 ModalMessageBox::ModalMessageBox(QWidget* parent, Qt::WindowModality modality)
     : QMessageBox(parent != nullptr ? parent->window() : nullptr)
 {
@@ -26,6 +28,10 @@ static inline int ExecMessageBox(ModalMessageBox::Icon icon, QWidget* parent, co
   msg.setWindowTitle(title);
   msg.setText(text);
   msg.setStandardButtons(buttons);
+  // A check mark in front of "OK" for a box that one of Subspace's own windows opens (the account
+  // windows, With Friends, With Anyone); Dolphin's inherited windows are not marked and keep their
+  // buttons as they were.
+  HomeLook::MarkOk(&msg, parent);
   msg.setDefaultButton(default_button);
   msg.setDetailedText(detailed_text);
 

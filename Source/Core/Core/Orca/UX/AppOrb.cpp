@@ -516,7 +516,7 @@ void ActivateHost(HostAction action)
   if (!HostEnabled())
   {
     if (action == HostAction::Feedback)
-      WARN_LOG_FMT(VIDEO, "Feedback request rejected: host controls unavailable");
+      NOTICE_LOG_FMT(VIDEO, "Feedback request rejected: host controls unavailable");
     return;
   }
   if (!FeedbackRequests().FeedbackDue(NowMs()))
@@ -535,7 +535,7 @@ void ActivateHost(HostAction action)
         }
         else
         {
-          WARN_LOG_FMT(VIDEO, "Feedback capture unavailable");
+          NOTICE_LOG_FMT(VIDEO, "Feedback capture unavailable");
         }
         FeedbackRequests().FeedbackFinished(NowMs());
       });

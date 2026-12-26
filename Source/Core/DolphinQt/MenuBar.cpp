@@ -295,9 +295,10 @@ void MenuBar::AddToolsMenu()
 
   // Online play is Dolphin's NetPlay again: host or join a lobby (host code or IP); games with a
   // Subspace profile then play with rollback (Core/Orca/Local).
-  tools_menu->addAction(tr("&With Friends..."), this, &MenuBar::StartNetPlay);
+  m_friends_action = tools_menu->addAction(tr("&With Friends..."), this, &MenuBar::StartNetPlay);
   tools_menu->addAction(tr("Browse &NetPlay Sessions...."), this, &MenuBar::BrowseNetPlay)->setVisible(false);
-  tools_menu->addAction(tr("With &Anyone..."), this, &MenuBar::FindMatch);
+  m_anyone_action = tools_menu->addAction(tr("With &Anyone..."), this, &MenuBar::FindMatch);
+  m_spectate_action = tools_menu->addAction(tr("&Spectate..."), this, &MenuBar::WatchGames);
 
   tools_menu->addSeparator();
 
@@ -480,8 +481,8 @@ void MenuBar::UpdateStateSlotMenu()
 
 void MenuBar::AddViewMenu()
 {
+  // Not shown in the menu bar. The rest of this class still uses its actions.
   auto* const view_menu{new QtUtils::NonAutodismissibleMenu(tr("&View"), this)};
-  addMenu(view_menu);
   QAction* show_log = view_menu->addAction(tr("Show &Log"));
   show_log->setCheckable(true);
   show_log->setChecked(Settings::Instance().IsLogVisible());
@@ -676,19 +677,10 @@ void MenuBar::AddHelpMenu()
 
   QAction* website = help_menu->addAction(tr("&Website"));
   connect(website, &QAction::triggered, this,
-          [] { QDesktopServices::openUrl(QUrl(QStringLiteral("https://dolphin-emu.org/"))); });
-  QAction* documentation = help_menu->addAction(tr("Online &Documentation"));
-  connect(documentation, &QAction::triggered, this, [] {
-    QDesktopServices::openUrl(QUrl(QStringLiteral("https://dolphin-emu.org/docs/guides")));
-  });
+          [] { QDesktopServices::openUrl(QUrl(QStringLiteral("https://thebattleshiphalberd.com/"))); });
   QAction* github = help_menu->addAction(tr("&GitHub Repository"));
   connect(github, &QAction::triggered, this, [] {
-    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/dolphin-emu/dolphin")));
-  });
-  QAction* bugtracker = help_menu->addAction(tr("&Bug Tracker"));
-  connect(bugtracker, &QAction::triggered, this, [] {
-    QDesktopServices::openUrl(
-        QUrl(QStringLiteral("https://bugs.dolphin-emu.org/projects/emulator")));
+    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/h1nkage/Subspace")));
   });
 
   if (AutoUpdateChecker::SystemSupportsAutoUpdates())
@@ -2012,4 +2004,14 @@ void MenuBar::SearchInstruction()
   }
   if (!found)
     NOTICE_LOG_FMT(POWERPC, "Opcode {} not found", op_std);
+}
+
+// Without a Brawl disc nothing can be played or watched.
+void MenuBar::SetDisc(bool found)
+{
+  for (QAction* const action : {m_friends_action, m_anyone_action, m_spectate_action})
+  {
+    if (action)
+      action->setEnabled(found);
+  }
 }

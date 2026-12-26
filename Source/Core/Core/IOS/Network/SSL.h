@@ -92,9 +92,6 @@ public:
   int GetSSLFreeID() const;
 
   static WII_SSL _SSL[NET_SSL_MAXINSTANCES];
-
-private:
-  bool m_cert_error_shown = false;
 };
 
 constexpr bool IsSSLIDValid(int id)

@@ -47,9 +47,7 @@ enum class SettingsWindowPaneIndex : int
   OnScreenDisplay,
   Audio,
   Paths,
-  GameCube,
   Wii,
-  Triforce,
   NetPlay,
   Advanced,
 };

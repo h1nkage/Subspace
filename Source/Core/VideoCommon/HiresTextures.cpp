@@ -304,7 +304,7 @@ void HiresTexture::Update()
   }
   if (Orca::SessionActive())
     INFO_LOG_FMT(VIDEO, "{}", message);
-  else
+  else if (!s_hires_texture_id_to_arbmipmap.empty())  // on by default: nothing to say without any
     OSD::AddMessage(message, 10000);
 }
 

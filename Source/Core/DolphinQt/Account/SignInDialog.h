@@ -1,0 +1,58 @@
+// Copyright 2026 Subspace
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#pragma once
+
+#include <QString>
+
+#include "DolphinQt/Account/AccountLook.h"
+
+class QAction;
+class QLabel;
+class QLineEdit;
+
+// The window with the name field (owner's layout, review F6). Three uses:
+//   First:    the first press of With Anyone or With Friends (AccountHooks::AskName). A name only;
+//             no password is asked for.
+//   Name:     "Change name". A name; the password row is for a name that has one (that signs in).
+//   Register: adds a password to the name (typed twice).
+// A password is typed here and nowhere else; it is never stored and never logged.
+class SignInDialog final : public AccountLook::Window
+{
+  Q_OBJECT
+
+public:
+  explicit SignInDialog(QWidget* parent = nullptr);
+
+  enum class Mode
+  {
+    First,
+    Name,
+    Register,
+  };
+
+  // Shows the window, the fields emptied of any password.
+  void Open(Mode mode);
+
+private:
+  void Try();
+  void Done(bool ok, const QString& error);
+  void Update();
+  void Say(const QString& text);
+  void Fit();
+
+  QLabel* m_words;
+  QLineEdit* m_name;
+  QLineEdit* m_password;
+  QLineEdit* m_repeat;
+  QLabel* m_status;
+  QLabel* m_password_label;
+  QLabel* m_repeat_label;
+  QAction* m_ok;
+  QAction* m_close;
+  Mode m_mode = Mode::Name;
+  // The password row is shown: always to register; for a name once the server said it has one,
+  // or at once when the player is changing the name.
+  bool m_ask_password = false;
+  bool m_waiting = false;
+};

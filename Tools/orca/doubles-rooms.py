@@ -19,11 +19,36 @@ checks the lobby and Subspace version at the WebSocket upgrade, as the rooms
 Worker does. --role-version ROLE=X.Y.Z supplies the page's ticket ob (the dev
 binary requests a ticket without the desktop page). --owner-relaunch also lets
 the owner reopen its empty room on another lobby, logging orca_room_started_over.
+
+Replay library (/api/replays and the /replay/<id> pages, the same code as
+Tools/subspace-server/subspace-server.py, loaded from there on the first such request): files and
+the search database go in one folder, --replay-dir or ORCA_TEST_REPLAY_DIR, else a new temporary
+folder. The upload ticket is the player id. Every room's game is stored: a --queue room's under
+its mode (casual or ranked), any other room's as "private" (With Friends), or as "casual" with
+--replay-any-room or ORCA_TEST_REPLAY_ANY_ROOM=1. Nothing is saved by the server, ranked games
+included: anyone with the id saves (POST /api/replays/<id>/save, no credential), and what nobody
+saved goes after 15 minutes (--replay-unsaved-seconds or ORCA_TEST_REPLAY_UNSAVED_SECONDS shortens
+that). A room holds the id of its next game from its first player's welcome: the roster carries
+"replay":{"id","link"} (http://127.0.0.1:<port>/replay/<id> on a loopback listener, else the
+address the request was sent to), the upload is stored under that id, and the room's players and
+watchers then get {"t":"replay","id","link"} for the next game; the id is released when the last
+member leaves and the upload grace has ended unused: a player who left a room, and the players of
+a room whose last member left, may still upload that room's replays (an unfinished game's, mostly)
+for --replay-grace-seconds (600, or ORCA_TEST_REPLAY_GRACE_SECONDS; 0: no grace, released at once). --replay-link-only-room ROOM (or ORCA_TEST_REPLAY_LINK_ONLY_ROOMS=room,room) makes
+a room's replays link-only: left out of the search, reachable by id.
+The search (GET /api/replays) lists saved replays only: an unsaved one answers by its id alone
+(its page, its download, its save), whatever is asked. One game is saved once: the first save
+saves it, every later one answers 200 with the same body, writes nothing and counts toward no
+limit (--replay-saves-per-minute counts saves of replays not saved yet). The database is opened
+WAL with synchronous FULL, and a 200 or 201 is written after its commit. --replay-search-ms sets
+the time budget of a search.
 """
 import argparse
 import base64
+import collections
 import faulthandler
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -139,15 +164,56 @@ def isolated_host(host):
         return False
 
 
-def frame(payload, masked=False):
-    data = json.dumps(payload).encode()
-    header = bytes([0x81, (0x80 if masked else 0) | (len(data) if len(data) < 126 else 126)])
-    if len(data) >= 126:
-        header += struct.pack("!H", len(data))
+def text_frame(data, masked=False):
+    """One WebSocket text frame around already-encoded text; 7, 16 or 64-bit length."""
+    flag = 0x80 if masked else 0
+    if len(data) < 126:
+        header = bytes([0x81, flag | len(data)])
+    elif len(data) < 65536:
+        header = bytes([0x81, flag | 126]) + struct.pack("!H", len(data))
+    else:
+        header = bytes([0x81, flag | 127]) + struct.pack("!Q", len(data))
     if masked:
         mask = b"test"
         return header + mask + bytes(byte ^ mask[index % 4] for index, byte in enumerate(data))
     return header + data
+
+
+def frame(payload, masked=False):
+    return text_frame(json.dumps(payload).encode(), masked)
+
+
+# The live replay feed: every seat's game sends {"t":"fd","b":<base64 of one feed block>} and, on
+# protocol v2, "fs" notes; the room uses one seat's blocks, moves to another seat when that one
+# goes quiet or leaves, and hands the open game to watchers on /watch/<room>. The rules are the
+# production server's own code (FeedRooms in Tools/subspace-server/subspace-server.py, loaded by
+# server_code below); --feed-set shortens its times, --feed-off-room makes a room unfed.
+FEED_CAP = 8 * 1024 * 1024       # stored text per room
+FEED_TEXT_MAX = 60000            # characters of one block's base64
+WATCH_PENDING_MAX = 2 * FEED_CAP  # unsent bytes before a watcher counts as too slow
+WATCH_SEND_SECONDS = 5
+WATCH_IDLE_SECONDS = 90          # nothing heard from a watcher (it pings every 15 s): removed
+FD_RESET = text_frame(b'{"t":"fd-reset"}')
+FD_END = text_frame(b'{"t":"fd-end"}')
+PRINT_LIMIT = (30, 10.0)         # lines of one event that anyone can cause, per this many seconds
+PRINT_LIMITED = {}
+PRINT_GUARD = threading.Lock()
+
+
+def limited_print(event, fields):
+    """One event line, unless too many of its kind came lately; the next one says how many were skipped."""
+    now = time.monotonic()
+    with PRINT_GUARD:
+        state = PRINT_LIMITED.setdefault(event, [now, 0, 0])  # window start, written, skipped
+        if now - state[0] > PRINT_LIMIT[1]:
+            state[0], state[1] = now, 0
+        if state[1] >= PRINT_LIMIT[0]:
+            state[2] += 1
+            return
+        state[1] += 1
+        skipped, state[2] = state[2], 0
+    print(json.dumps({"ev": event, **fields, **({"skipped_before": skipped} if skipped else {})}),
+          flush=True)
 
 
 def receive(stream):
@@ -170,9 +236,32 @@ def receive(stream):
     return json.loads(data) if opcode == 1 else {}
 
 
-class Rooms:
+SERVER_CODE = []
+
+
+def server_code():
+    """Tools/subspace-server/subspace-server.py as a module, loaded once: the feed's code
+    (FeedRooms) and the replay library are the production server's own."""
+    if not SERVER_CODE:
+        source = Path(__file__).resolve().parent.parent / "subspace-server" / "subspace-server.py"
+        spec = importlib.util.spec_from_file_location("subspace_server_replays", source)
+        code = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(code)
+        SERVER_CODE.append(code)
+    return SERVER_CODE[0]
+
+
+Watcher = server_code().Watcher     # one feed watcher's socket, with its own sending thread
+
+
+class Rooms(server_code().FeedRooms):
     def __init__(self, doubles=True, version_refusals=False, owner_relaunch=False,
                  queue_mode=None, recovery=True, queue_room=None):
+        self.lock = threading.RLock()
+        self.feed_setup()   # feeds, watchers and the feed's settings (FeedRooms)
+        self.feed_any_room = os.environ.get("ORCA_TEST_FEED_ANY_ROOM", "1") != "0"
+        self.feed_off_rooms = set()
+        self.replay_dispute = None  # called with (replay id, disputed): the Server's library marks it
         self.queue_mode = queue_mode
         self.queue_room = queue_room
         self.recovery = recovery
@@ -195,7 +284,6 @@ class Rooms:
         self.owner_relaunch = owner_relaunch
         self.lobbies = {}
         self.version_events = []
-        self.lock = threading.RLock()
         self.members = {}
         self.locals = {}  # (room, connection) -> {participant id: slot}; no extra socket.
         self.sockets = {}
@@ -213,10 +301,124 @@ class Rooms:
         self.hold_until = {}
         self.verdict_delay = 0
         self.peer_away_after_rejoin = None
+        self.replay_notes = {}      # room -> {"id", "link"} of its next game's replay (set by the Server)
+        self.replay_release = None  # called with a room when its last member has left
+        self.replay_left = None     # called with (room, player) just before a member is removed
+
+    def member_leaves(self, room, player):
+        """Under the lock, before a member's seat is removed: the Server remembers the seat for
+        the replay upload grace (a player who left may still upload that room's replays)."""
+        try:
+            if self.replay_left and (room, player) in self.members:
+                self.replay_left(room, player)
+        except Exception as error:
+            print(json.dumps({"ev": "replay_grace_fault", "room": room, "error": repr(error)}), flush=True)
+
+    def replay_frame(self, room):
+        note = self.replay_notes.get(room)
+        return frame({"t": "replay", **note}) if note else None
 
     def mode(self, room):
         return self.queue_mode if self.queue_room in (None, room) else None
 
+    # What FeedRooms (the production server's feed code, the same class) asks of this class.
+
+    def feed_seat(self, room, player):
+        return self.members.get((room, player))
+
+    def feed_conn(self, room, player):
+        return self.sockets.get((room, player))
+
+    def feed_tell(self, connection, payload):
+        try:
+            self.send(connection, payload)
+            return True
+        except OSError:
+            return False
+
+    def feed_members(self, room):
+        return {player: seat for (code, player), seat in self.members.items() if code == room}
+
+    def feed_alive_rooms(self):
+        return {code for code, _ in self.members} | {code for code, _ in self.sockets}
+
+    def feed_mode(self, room):
+        return self.mode(room) or "private"
+
+    def feed_fed(self, room):
+        """The production server feeds casual and ranked rooms only. This fixture also feeds its
+        other rooms (the harness plays in an ordinary room) unless feed_any_room is off
+        (ORCA_TEST_FEED_ANY_ROOM=0) or the room is named with --feed-off-room."""
+        if room in self.feed_off_rooms:
+            return False
+        return self.mode(room) in ("casual", "ranked") or self.feed_any_room
+
+    def feed_off_counts(self, room):
+        """A player's "watch":"off" hides a casual room. This fixture's ordinary rooms stand for casual ones."""
+        return self.mode(room) != "ranked"
+
+    def feed_dispute_replay(self, replay_id):
+        if self.replay_dispute:
+            self.replay_dispute(replay_id, True)
+
+    def feed_dispute_moved(self, old, new, keep_old):
+        self.feed_log("replay_dispute_moved", old=old, id=new, old_stays=keep_old)
+        if self.replay_dispute:
+            if not keep_old:
+                self.replay_dispute(old, False)
+            self.replay_dispute(new, True)
+
+    def feed_players(self, room):
+        return [player for _, player in sorted((seat, player) for player, seat in self.feed_members(room).items())]
+
+    def feed_ports(self, room):
+        """ORCA_TEST_HOST_PORT (0 to 3): as a With Friends host on that port; a queue's host is on port 1."""
+        asked = os.environ.get("ORCA_TEST_HOST_PORT", "")
+        host = int(asked) if asked in ("0", "1", "2", "3") else 0 if self.mode(room) else None
+        if host is None:
+            return None
+        return [host if seat == 0 else 0 if seat == host else seat for seat in sorted(self.feed_members(room).values())]
+
+    # feed_awaited is not given: a room here has no list of players who are still to come.
+
+    def feed_replay_note(self, room):
+        return self.replay_notes.get(room)
+
+    def feed_room_known(self, room):
+        return True
+
+    def feed_log(self, event, **fields):
+        print(json.dumps({"ev": event, **fields}), flush=True)
+
+    def remove_watcher(self, room, watcher, reason, drain=False):
+        try:
+            with self.lock:
+                group = self.watchers.get(room, [])
+                if watcher in group:
+                    group.remove(watcher)
+                    if not group:
+                        self.watchers.pop(room, None)
+                    self.watch_counted(watcher)
+                    print(json.dumps({"ev": "watcher_removed", "room": room, "reason": reason,
+                                      "sent": watcher.sent, "sent_bytes": watcher.sent_bytes,
+                                      "unsent": watcher.pending_bytes, "watchers": len(group),
+                                      "total": self.watch_total(), "sends": watcher.sends}),
+                          flush=True)
+            watcher.close(drain)
+        except Exception as error:
+            print(json.dumps({"ev": "feed_fault", "room": room, "error": repr(error)}), flush=True)
+
+    def drop_feed_if_empty(self, room):
+        """The room's last member left: its reserved replay id is released. Its watchers are let
+        go by the feed's tick when nobody has come back for a while (FeedRooms, T6)."""
+        try:
+            with self.lock:
+                if any(code == room for code, _ in self.members):
+                    return
+                if self.replay_release:
+                    self.replay_release(room)
+        except Exception as error:
+            print(json.dumps({"ev": "feed_fault", "room": room, "error": repr(error)}), flush=True)
     def admit(self, room, ticket):
         """Called under lock at the upgrade; refused tickets never acquire a seat."""
         player = ticket["p"]
@@ -235,6 +437,7 @@ class Rooms:
                 old = self.sockets.pop((room, player), None)
                 if old:
                     old[0].shutdown(socket.SHUT_RDWR)
+                self.member_leaves(room, player)
                 self.members.pop((room, player), None)
                 self.locals.pop((room, player), None)
                 self.joined.discard((room, player))
@@ -292,11 +495,13 @@ class Rooms:
     def expire(self, room, player):
         with self.lock:
             self.expired.add((room, player))
+            self.member_leaves(room, player)
             self.members.pop((room, player), None)
             self.locals.pop((room, player), None)
             connection = self.sockets.pop((room, player), None)
             if connection:
                 connection[0].shutdown(socket.SHUT_RDWR)
+            self.drop_feed_if_empty(room)
             for (code, name), other in list(self.sockets.items()):
                 if code == room:
                     self.send(other, self.roster(room, name, "leave", player))
@@ -340,10 +545,29 @@ class Rooms:
                     except OSError:
                         pass
 
+    def set_by_games(self, room):
+        """Under the lock, when a player left or was lost: a ranked set whose settled games have a winner
+        ends by its games, whoever left, as on the real server (games reported at "GAME!" stand).
+        True when it did."""
+        match = self.matches.get(room)
+        if not match or self.mode(room) != "ranked":
+            return False
+        rankings = [verdict["ranking"] for (match_id, game), verdict in self.receipts.items()
+                    if match_id == match and game != "$final" and len(verdict.get("ranking", ())) == 2]
+        wins = collections.Counter(ranking[0] for ranking in rankings)
+        winner = max(wins, key=wins.get, default=None)
+        if wins[winner] < server_code().SET_WINS:
+            return False
+        loser = next(ranking[1] for ranking in rankings if ranking[0] == winner)
+        self.final_result(room, {"t": "result", "matchId": match, "ranking": [winner, loser], "disposition": "games"})
+        print(json.dumps({"ev": "set_final", "room": room, "match": match, "disposition": "games", "winner": winner,
+                          "score": f"{wins[winner]}-{wins[loser]}"}), flush=True)
+        return True
+
     def forfeit(self, room, player):
         with self.lock:
             match = self.matches.get(room)
-            if not match:
+            if not match or self.set_by_games(room):
                 return
             winner = next(name for code, name in self.members if code == room and name != player)
             self.final_result(room, {"t": "result", "matchId": match,
@@ -431,7 +655,14 @@ class Rooms:
         active = [name for code, name in self.members if code == room]
         reports = {name: value for (code, name), value in self.reports.items() if code == room}
         hashes = {name: value for (code, name), value in self.hashes.items() if code == room}
+        feed = self.feeds.get(room, {})
         return {"active": active, "reports": reports,
+                "feed": {"games": feed.get("game", 0), "blocks": feed.get("blocks", 0),
+                         "bytes": feed.get("bytes", 0), "open": feed.get("state") == "live",
+                         "state": feed.get("state", "idle"), "next": feed.get("next", 0),
+                         "takeovers": feed.get("takeovers", 0), "bad": feed.get("bad", 0),
+                         "last": feed.get("last"), "id": feed.get("id", ""),
+                         "watchers": len(self.watchers.get(room, ()))},
                 "local_seats": {name: list(seats.values()) for (code, name), seats in self.locals.items()
                                 if code == room},
                 "input_activity": {name: sorted(seats) for (code, name), seats in self.activity.items()
@@ -482,6 +713,14 @@ class Rooms:
                 result["hold_ms"] = max(0, int((held - time.monotonic()) * 1000))
         if room in self.matches:
             result["matchId"] = self.matches[room]
+        # The replay id and link of the room's next game (additive: an older client ignores it).
+        if room in self.replay_notes:
+            result["replay"] = dict(self.replay_notes[room])
+        # Whether this room's games are fed to watchers (additive too), as the production server says it.
+        try:
+            result["feed"] = self.feed_offer(room)
+        except Exception as error:
+            print(json.dumps({"ev": "feed_fault", "room": room, "error": repr(error)}), flush=True)
         return result
 
     def send(self, connection, data):
@@ -524,11 +763,348 @@ class Server(ThreadingHTTPServer):
             port = int(self.turn.stdout.readline())
             self.ice = [{"urls": f"turn:{address[0]}:{port}", "username": "orca-fixture",
                          "credential": "orca-fixture-only"}]
+        self.replay_dir = os.environ.get("ORCA_TEST_REPLAY_DIR") or None
+        self.replay_any_room = os.environ.get("ORCA_TEST_REPLAY_ANY_ROOM") == "1"
+        try:
+            self.replay_unsaved_seconds = int(os.environ.get("ORCA_TEST_REPLAY_UNSAVED_SECONDS", "900"))
+        except ValueError:
+            self.replay_unsaved_seconds = 900
+        self.replay_saves_per_hour = 2000
+        self.replay_saves_per_minute = 600      # one test machine makes every room's saves
+        self.replay_search_seconds = None       # None: the library's own time budget for a search
+        self.replay_code = None    # subspace-server.py as a module, once loaded
+        self.replays = None         # its ReplayLibrary over this fixture's one folder
+        self.replay_guard = threading.Lock()
+        self.replay_closed = False
+        # Room names repeat from run to run and a replay folder may be kept: this keeps one run's
+        # "already stored" answers apart from the next run's.
+        self.replay_boot = os.urandom(4).hex()
+        self.replay_link_only_rooms = {room for room in
+                                       os.environ.get("ORCA_TEST_REPLAY_LINK_ONLY_ROOMS", "").split(",") if room}
+        self.replay_site = ""       # the start of a replay's link when the library has no origin of its own
+        self.rooms.replay_release = self.replay_release
+        # The upload grace, as on the real server: a player who left a room, and every player of
+        # a room that closed, may still upload that room's replays for this long (the game that
+        # was cut short, mostly). For replay PUTs only. In memory: a restart loses it.
+        try:
+            self.replay_grace_seconds = float(os.environ.get("ORCA_TEST_REPLAY_GRACE_SECONDS", "600"))
+        except ValueError:
+            self.replay_grace_seconds = 600
+        self.replay_grace = {}          # (room, player) -> {"until", "left", "owner"}; under rooms.lock
+        self.replay_grace_rooms = {}    # a closed room -> when the replay id it still holds is released
+        self.replay_rooms_closed = set()    # codes whose last member left while grace records of them live
+        self.rooms.replay_left = self.replay_left
+        self.rooms.replay_dispute = self.replay_dispute
         super().__init__(address, Handler)
+        threading.Thread(target=self.rooms.feed_tick_loop, daemon=True).start()
+
+    def replay_library(self):
+        """The library, made at the first /api/replays or /replay/ request. None when it cannot be made."""
+        with self.replay_guard:
+            if self.replays or self.replay_closed:
+                return self.replays
+            source = Path(__file__).resolve().parent.parent / "subspace-server" / "subspace-server.py"
+            try:
+                code = server_code()
+                folder = self.replay_dir or tempfile.mkdtemp(prefix="orca-replays-")
+                os.makedirs(folder, exist_ok=True)
+                # One test machine sends every room's uploads and searches from one address, far
+                # more a minute than a player does: the per-room and per-address limits are wide.
+                # A replay's link: this fixture's own loopback address; on another listener (two PCs)
+                # the address each request was sent to.
+                loopback = self.server_address[0] in ("127.0.0.1", "localhost")
+                origin = f"http://127.0.0.1:{self.server_port}" if loopback else None
+                # The rules are the library's own, the same code as the production server's: the
+                # search lists saved replays only, one game is saved once (a later save is answered
+                # the same and changes nothing), the database is opened WAL with synchronous FULL.
+                options = {}
+                if self.replay_search_seconds is not None:
+                    options["search_seconds"] = self.replay_search_seconds
+                self.replays = code.ReplayLibrary(folder, os.path.join(folder, "files"),
+                                                  unsaved_seconds=self.replay_unsaved_seconds, reserve=0,
+                                                  room_attempts=600, gets_per_minute=6000,
+                                                  saves_per_minute=self.replay_saves_per_minute,
+                                                  saves_per_hour=self.replay_saves_per_hour, origin=origin,
+                                                  **options)
+                self.replay_code = code
+            except Exception as error:
+                print(json.dumps({"ev": "replay_library_failed", "source": str(source),
+                                  "folder": self.replay_dir, "error": repr(error)}), flush=True)
+                return None
+            print(json.dumps({"ev": "replay_library_ready", "folder": folder, "boot": self.replay_boot,
+                              "any_room": self.replay_any_room, "origin": origin or "the request's Host",
+                              "link_only_rooms": sorted(self.replay_link_only_rooms),
+                              "unsaved_seconds": self.replay_unsaved_seconds,
+                              "journal": self.replays.journal, "synchronous": self.replays.synchronous,
+                              "saves_per_minute": self.replay_saves_per_minute,
+                              "search_ms": round(self.replays.search_seconds * 1000)}), flush=True)
+            threading.Thread(target=self.replay_sweep, daemon=True).start()
+            return self.replays
+
+    def replay_dispute(self, replay_id, disputed):
+        with self.replay_guard:
+            library = self.replays
+        if library:
+            library.dispute(replay_id, disputed)
+
+    def replay_sweep(self):
+        # First the look at every file a start needs (missing files, strays, .part files), here
+        # and not in the request that made the library.
+        try:
+            with self.replay_guard:
+                library = self.replays
+            if library:
+                library.reconcile()
+        except Exception as error:
+            print(json.dumps({"ev": "replay_reconcile_failed", "error": repr(error)}), flush=True)
+        while not self.replay_closed:
+            time.sleep(max(0.5, min(5, self.replay_unsaved_seconds / 4, self.replay_grace_seconds or 5)))
+            self.replay_grace_sweep()
+            try:
+                with self.replay_guard:
+                    library = self.replays
+                if library:
+                    library.sweep()
+            except Exception as error:
+                print(json.dumps({"ev": "replay_sweep_failed", "error": repr(error)}), flush=True)
+
+    def replay_hold(self, room, host=None, why="a player was welcomed", welcome=False):
+        """The room holds the id of its next game's replay from its first welcome: reserved in
+        the library (made here when it is not yet) and kept for the rosters. Never raises: a
+        room runs whatever the library does.
+        welcome: a player's room socket was opened. When the code's last member had left before
+        that, this is a NEW room with the code: the upload grace of the players of the room
+        before it ends here, as on the real server (add_match), so none of them uploads into the
+        new room; the id the code still held is the new room's."""
+        try:
+            if welcome:
+                with self.rooms.lock:
+                    if room in self.replay_rooms_closed:
+                        self.replay_rooms_closed.discard(room)
+                        ended = [key for key in self.replay_grace if key[0] == room]
+                        for key in ended:
+                            del self.replay_grace[key]
+                        self.replay_grace_rooms.pop(room, None)
+                        print(json.dumps({"ev": "replay_grace_closed", "room": room, "players": [key[1] for key in ended],
+                                          "why": "a new room has the code"}), flush=True)
+            library = self.replay_library()
+            if not library:
+                return
+            if not library.origin and host and self.replay_code.REPLAY_HOST_PATTERN.fullmatch(host):
+                self.replay_site = "http://" + host
+            replay_id = library.reserve_id(f"{room}@{self.replay_boot}", why)
+            with self.rooms.lock:
+                if not replay_id:
+                    self.rooms.replay_notes.pop(room, None)
+                elif any(code == room for code, _ in self.rooms.members):
+                    self.rooms.replay_notes[room] = {
+                        "id": replay_id, "link": (library.origin or self.replay_site) + "/replay/" + replay_id}
+                else:
+                    self.replay_release(room, at_once=True)
+        except Exception as error:
+            print(json.dumps({"ev": "replay_reserve_fault", "room": room, "error": repr(error)}), flush=True)
+
+    def replay_release(self, room, at_once=False):
+        """The room's last member left with no upload under its reserved id: the id is free again,
+        at once when nobody of the room may still upload, else when the upload grace of its
+        players has ended unused (replay_grace_sweep): until then a late upload of the game that
+        was cut short is stored under the id the players were told."""
+        try:
+            self.rooms.replay_notes.pop(room, None)
+            with self.rooms.lock:
+                now = time.monotonic()
+                until = max((record["until"] for (code, _), record in self.replay_grace.items() if code == room),
+                            default=0)
+                if not at_once and until > now:
+                    self.replay_rooms_closed.add(room)
+                    self.replay_grace_rooms[room] = until
+                    return
+                self.replay_grace_rooms.pop(room, None)
+            with self.replay_guard:
+                library = self.replays
+            if library:
+                library.release_id(f"{room}@{self.replay_boot}", "the room's last member left")
+        except Exception as error:
+            print(json.dumps({"ev": "replay_reserve_fault", "room": room, "error": repr(error)}), flush=True)
+
+    def replay_seat(self, room, player):
+        """Under rooms.lock: what replay_owner answers for a player seated in the room."""
+        rooms = self.rooms
+        mode = rooms.mode(room)
+        members = sorted((seat, name) for (code, name), seat in rooms.members.items() if code == room)
+        # The key a replay is kept under is the room's, as on the real server: a ranked room's
+        # match id (the running one or the last one), else the room itself. The path's match
+        # id is only compared, and only for ranked ("match" None: the upload answers 403).
+        stored_room = f"{room}@{self.replay_boot}"
+        last = rooms.match_numbers.get(room)
+        sets = ([value for value in (rooms.matches.get(room), f"fixture-{room}-{last}" if last else None) if value]
+                if mode == "ranked" else [])
+        # Every room's game is stored: a room that is no queue match is a With Friends room ("private").
+        return {"room": stored_room, "code": room, "player": player, "name": player,
+                "mode": mode or ("casual" if self.replay_any_room else "private"),
+                "link_only": room in self.replay_link_only_rooms, "sets": sets,
+                "members": [{"slot": seat, "id": name, "name": name, "account": None} for seat, name in members]}
+
+    def replay_left(self, room, player):
+        """Under rooms.lock, just before the member's seat goes: the seat is remembered for the
+        upload grace, with the room as it is now (its members, this player among them)."""
+        if self.replay_grace_seconds <= 0:
+            return
+        now = time.monotonic()
+        self.replay_grace.pop((room, player), None)
+        while len(self.replay_grace) >= 256:
+            self.replay_grace.pop(next(iter(self.replay_grace)))
+        # "replay": the id the room holds now, for the game in progress (or its next one): the
+        # one game this player may still upload (replay_owner).
+        self.replay_grace[(room, player)] = {"until": now + self.replay_grace_seconds, "left": now,
+                                             "owner": self.replay_seat(room, player),
+                                             "replay": (self.rooms.replay_notes.get(room) or {}).get("id")}
+        print(json.dumps({"ev": "replay_grace_open", "room": room, "player": player,
+                          "seconds": self.replay_grace_seconds, "remembered": len(self.replay_grace)}), flush=True)
+
+    def replay_grace_sweep(self):
+        """Ends the grace records whose time is over and releases the replay ids closed rooms held
+        for a game that was never uploaded."""
+        try:
+            now = time.monotonic()
+            with self.rooms.lock:
+                for key in [key for key, record in self.replay_grace.items() if now >= record["until"]]:
+                    del self.replay_grace[key]
+                self.replay_rooms_closed &= {code for code, _ in self.replay_grace}
+                due = [room for room, until in self.replay_grace_rooms.items() if now >= until]
+                for room in due:
+                    del self.replay_grace_rooms[room]
+                due = [room for room in due if not any(code == room for code, _ in self.rooms.members)]
+            for room in due:
+                self.replay_release(room, at_once=True)
+        except Exception as error:
+            print(json.dumps({"ev": "replay_grace_fault", "error": repr(error)}), flush=True)
+
+    def replay_announce(self, owner, origin):
+        """After a game's replay was stored under the room's id: the room holds its next game's
+        id, and its players and watchers are told it ({"t":"replay","id","link"})."""
+        room = owner["code"]
+        self.replay_hold(room, why="the room's game before was stored")
+        with self.rooms.lock:
+            note = self.rooms.replay_notes.get(room)
+            if not note:
+                print(json.dumps({"ev": "replay_id_not_announced", "room": room,
+                                  "why": "the room has no reserved id for its next game"}), flush=True)
+                return
+            message = {"t": "replay", **note}
+            self.rooms.broadcast(room, None, message)
+            self.rooms.to_watchers(room, frame(message))
+            self.rooms.feed_replay_stored(room, owner.get("stored"), owner.get("early"))
+            print(json.dumps({"ev": "replay_id_announced", "room": room, **note,
+                              "players": sum(1 for code, _ in self.rooms.sockets if code == room),
+                              "watchers": len(self.rooms.watchers.get(room, ()))}), flush=True)
+
+    def replay_owner(self, ticket, match_id=None, said=None, game_id=None):
+        """The fixture's upload ticket is the player id (or the fixture. ticket of the version
+        checks). The room is the one the upload names (`said`, its X-Replay-Room header), else
+        the ticket's, else the one the match id names, else the player's one. `game_id`: the
+        game of the upload's path, which narrows what a player who left may still upload."""
+        player, named = ticket, None
+        if ticket.startswith("fixture."):
+            try:
+                payload = json.loads(base64.urlsafe_b64decode(ticket.removeprefix("fixture.")))
+                player, named = payload["p"], payload.get("c")
+            except (ValueError, KeyError, TypeError):
+                player = None
+        if not isinstance(said, str) or not 0 < len(said) <= 64:
+            said = None
+        rooms = self.rooms
+        record = None
+        with rooms.lock:
+            seated = [room for room, name in rooms.members if name == player]
+            hinted = re.fullmatch(r"fixture-(.+)-[0-9]+", match_id or "")
+            # The upload grace: a room this player left (or that closed) less than
+            # replay_grace_seconds ago.
+            now = time.monotonic()
+            graced = {code: record for (code, name), record in self.replay_grace.items()
+                      if name == player and now < record["until"]}
+            why = ("not a fixture player seated in one room that fits, and no room it left inside the upload "
+                   "grace")
+            if said is not None:
+                # The upload names its game's room (X-Replay-Room). The fixture's ticket is only
+                # the player id and names no room (the real server's ticket is one room's), so
+                # this is what tells the late part of a game of the room the player LEFT from a
+                # game of the room the player is in NOW. That room and no other: seated in it, or
+                # left inside the grace; never a guess.
+                room = said if said in seated else None
+                late = said if room is None and said in graced else None
+                why = ("the upload names a room (X-Replay-Room) this player is not seated in and did not leave "
+                       "inside the upload grace")
+            else:
+                # No room named: the ticket's or the match id's room, else the one room the player
+                # is seated in; a room the player left only when the ticket or the match id names
+                # it, or when the player is seated in no room that fits (then the one left last).
+                # Seated in several rooms (a seat is kept when a game's process ends with no
+                # "leave"): the one whose room socket is open. Seated somewhere and still not
+                # told which room: refused, never filed under a room the player left.
+                live = [code for code in seated if (code, player) in rooms.sockets and (code, player) not in rooms.away]
+                one = seated if len(seated) == 1 else live
+                room = (named if named in seated else hinted[1] if hinted and hinted[1] in seated else
+                        one[0] if len(one) == 1 else None)
+                wanted = named or (hinted[1] if hinted else None)
+                late = (wanted if wanted in graced and wanted not in seated else
+                        max(graced, key=lambda code: graced[code]["left"])
+                        if room is None and graced and not seated else None)
+                if room is None and late is None and seated:
+                    why = ("the upload names no room (no X-Replay-Room) and this player is seated in several: "
+                           "none, or more than one, with its room socket open")
+                if graced and (late is None or len(graced) > 1):
+                    limited_print("replay_room_assumed", {
+                        "player": player, "room": late if late is not None else room, "seated": seated,
+                        "graced": sorted(graced),
+                        "why": "the upload names no room (no X-Replay-Room) and this player also left a room "
+                               "inside the upload grace"})
+            if player not in {f"Doubles{seat}" for seat in range(4)} or (room is None and late is None):
+                print(json.dumps({"ev": "replay_ticket_refused", "player": str(player)[:32], "seated": seated,
+                                  "match": str(match_id)[:80], "graced": sorted(graced), "said": said,
+                                  "why": why}), flush=True)
+                return None
+            if late is not None:
+                record = graced[late]
+                owner = dict(record["owner"])
+                owner["grace"] = f"the player left the room {round(now - record['left'], 1)} s ago"
+            else:
+                owner = self.replay_seat(room, player)
+            owner["match"] = ((match_id if match_id in owner["sets"] else None) if owner["mode"] == "ranked"
+                              else owner["room"])
+        if record is not None:
+            # A player who left uploads the game that was in progress then, and no other: the
+            # game stored under the id the room held when the player left, or the first one to be
+            # stored under it while the room still holds it. Looked up outside the rooms' lock.
+            held, refused = record.get("replay"), None
+            with self.replay_guard:
+                library = self.replays
+            try:
+                if held and game_id and library and library.reservation(owner["room"]) != held:
+                    described = library.describe(held)
+                    if not described or described.get("game") != game_id:
+                        refused = (f"the room went on: the id it held when the player left ({held}) is "
+                                   f"{'the replay of ' + described['game'] if described else 'no longer its'}, "
+                                   f"not {game_id}'s")
+            except Exception as error:
+                refused = "the library could not be asked: " + repr(error)
+            print(json.dumps({"ev": "replay_late_ticket", "room": late, "player": player, "accepted": not refused,
+                              "left_seconds_ago": round(now - record["left"], 1), "game": game_id, "held": held,
+                              "grace": self.replay_grace_seconds, **({"why": refused} if refused else {})}),
+                  flush=True)
+            if refused:
+                return None
+        return owner
 
     def server_close(self):
+        self.rooms.feed_stop.set()
         for timer in self.rooms.timers:
             timer.cancel()
+        with self.replay_guard:
+            self.replay_closed = True
+            if self.replays:
+                self.replays.close()
+                self.replays = None
         super().server_close()
         if self.turn:
             self.turn.terminate()
@@ -553,7 +1129,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def replay(self, method):
+        """The replay library's requests. True when the path was one of them."""
+        if (self.path.split("?", 1)[0].rstrip("/") != "/api/replays" and not self.path.startswith("/api/replays/")
+                and not (method == "GET" and self.path.startswith("/replay/"))):
+            return False
+        library = self.server.replay_library()
+        if not library:
+            self.close_connection = True
+            self.reply({"error": "This fixture could not open its replay library"}, 503)
+            return True
+        # The upload's own room (X-Replay-Room) and game (the path's last part) go with the ticket:
+        # this fixture's ticket names no room (replay_owner).
+        said = self.headers.get("X-Replay-Room")
+        game_id = self.path.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] if method == "PUT" else None
+
+        def owner(ticket, match_id=None):
+            return self.server.replay_owner(ticket, match_id, said, game_id)
+
+        return self.server.replay_code.replay_request(self, method, library, owner, self.server.replay_announce)
+
     def do_POST(self):
+        if self.replay("POST"):
+            return
         if self.path.startswith(("/report/", "/expire/", "/blackout/", "/away/", "/back/", "/drop/")):
             count = int(self.headers.get("Content-Length", 0))
             if count > 4096:
@@ -590,6 +1188,28 @@ class Handler(BaseHTTPRequestHandler):
         if count > 4096:
             return self.reply({}, 413)
         body = json.loads(self.rfile.read(count))
+        if isinstance(body, dict) and ("watch" in body or "watch_id" in body):
+            # A watcher's ticket: nobody is seated. The fixture's watch ticket is the literal "watch" for
+            # a room's name and "watch-id" for an id of the list (GET /v1/watch).
+            by_id = "watch_id" in body
+            name = body["watch_id" if by_id else "watch"]
+            if not isinstance(name, str) or not 0 < len(name) <= 64 or "/" in name or "?" in name:
+                limited_print("watch_ticket", {"room": str(name)[:64], "by_id": by_id, "given": False,
+                                               "why": "not a room name"})
+                return self.reply({}, 400)
+            rooms = self.server.rooms
+            with rooms.lock:
+                room = rooms.watch_room(name) if by_id else name
+                given = room is not None and rooms.watch_allowed(room)
+                full = rooms.watch_full(server_code().watch_address(self)) if given else None
+            limited_print("watch_ticket", {"room": name, "by_id": by_id, "given": given and not full, "full": full})
+            if full:
+                return self.watch_refuse(full)
+            if not given:
+                # Not fed, hidden by a player, or every player left it (until one is back).
+                return self.reply({"error": server_code().WATCH_OVER}, 403)
+            return self.reply({"url": "http://" + self.headers["Host"], "ticket": "watch-id" if by_id else "watch",
+                               "watch": "/watch/" + name})
         room, player = body["room"], body["player_id"]
         if body.get("dev") != "orca-doubles-test" or player not in {f"Doubles{seat}" for seat in range(5)}:
             return self.reply({}, 403)
@@ -616,7 +1236,20 @@ class Handler(BaseHTTPRequestHandler):
             ticket = "fixture." + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
         self.reply({"url": "http://" + host, "ticket": ticket, "direct": True, "ice": self.server.ice})
 
+    def watch_refuse(self, full):
+        self.reply({"error": server_code().WATCH_FULL, "full": True,
+                    **({"address": True} if full == "address" else {})}, 503)
+
     def do_GET(self):
+        if self.replay("GET"):
+            return
+        if self.path.split("?", 1)[0] == "/v1/watch":
+            code, rooms, now = server_code(), self.server.rooms, time.monotonic()
+            with rooms.lock:
+                asked = rooms.watch_asked(code.replay_address_key(code.replay_address(self)), now)
+                listed = rooms.watch_list(now) if asked else None
+            return (self.reply(listed) if listed else
+                    self.reply({"error": "Too many requests, try again in a minute"}, 429))
         if self.path.startswith("/diagnostics/"):
             with self.server.rooms.lock:
                 return self.reply(self.server.rooms.diagnostics(self.path.rsplit("/", 1)[-1]))
@@ -625,6 +1258,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         room = parsed.path.rsplit("/", 1)[-1]
         raw_ticket = urllib.parse.parse_qs(parsed.query).get("ticket", [""])[0]
+        if parsed.path.startswith("/watch/"):
+            return self.watch(parsed.path[len("/watch/"):], raw_ticket)
         rooms = self.server.rooms
         ticket = None
         player = raw_ticket
@@ -653,11 +1288,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", base64.b64encode(accept).decode())
         self.end_headers()
         connection = (self.connection, threading.Lock())
+        self.server.replay_hold(room, self.headers.get("Host"), welcome=True)
         with rooms.lock:
             returning = (room, player) in rooms.joined
             rooms.away.discard((room, player))
             rooms.joined.add((room, player))
             rooms.sockets[(room, player)] = connection
+            rooms.feed_room_changed(room, player)
             welcome = rooms.roster(room, player)
             rooms.connections.append({"room": room, "player": player, "returning": returning,
                                       "slot": rooms.members[(room, player)], "at": time.monotonic(),
@@ -694,6 +1331,10 @@ class Handler(BaseHTTPRequestHandler):
                                 rooms.send(other, outgoing)
                         else:
                             rooms.broadcast(room, player, outgoing)
+                    elif message.get("t") == "fd":
+                        rooms.feed_block(room, player, message)
+                    elif message.get("t") == "fs":
+                        rooms.feed_status(room, player, message)
                     elif rooms.mode(room) and message.get("t") in {"begin", "game-start", "game-report", "finish"}:
                         rooms.match_command(room, player, message)
                     elif message.get("t") in {"local-add", "local-remove"}:
@@ -705,11 +1346,14 @@ class Handler(BaseHTTPRequestHandler):
                                 if code == room:
                                     rooms.send(other, rooms.roster(room, name, "lobby", player))
                     elif message.get("t") == "leave":
+                        rooms.member_leaves(room, player)
                         rooms.members.pop((room, player), None)
                         rooms.locals.pop((room, player), None)
+                        rooms.drop_feed_if_empty(room)
                         for (code, name), other in list(rooms.sockets.items()):
                             if code == room and name != player:
                                 rooms.send(other, rooms.roster(room, name, "leave", player))
+                        rooms.set_by_games(room)
                         departed = True
                         break
         except (EOFError, OSError, ValueError):
@@ -721,6 +1365,64 @@ class Handler(BaseHTTPRequestHandler):
                     if not departed and (room, player) in rooms.members:
                         rooms.away.add((room, player))
                         rooms.notify_away(room, player)
+                # The feed's sender left or lost its socket: another seat takes over at once (T2).
+                rooms.feed_room_changed(room, player)
+            self.close_connection = True
+
+    def watch(self, room, ticket):
+        """A feed watcher: the stored blocks of the room's game, then the live ones. It is in no
+        seat and nothing it sends reaches the room, except ping (answered) and leave."""
+        rooms = self.server.rooms
+        key = self.headers.get("Sec-WebSocket-Key")
+        status = 0
+        if ticket == "watch-id":
+            with rooms.lock:
+                room = rooms.watch_room(room) or ""
+        if ticket not in ("watch", "watch-id") or not room:
+            status = 403
+        elif not key:
+            status = 400
+        else:
+            watcher = Watcher(self.connection, room, rooms.remove_watcher)
+            watcher.address = server_code().watch_address(self)
+            with rooms.lock:
+                if rooms.feed_closed(room):
+                    status = 403
+                elif not any(code == room for code, _ in rooms.members) and room not in rooms.feeds:
+                    status = 404
+                elif not rooms.attach_watcher(room, watcher):
+                    status = 403 if watcher.refused == "gone" else 503
+        if status:
+            limited_print("watcher_refused", {"room": room[:64], "status": status,
+                                              "why": {403: "bad ticket, or the room has closed or is hidden",
+                                                      400: "not a websocket request", 404: "no such room",
+                                                      503: "too many watchers"}[status]})
+            return self.watch_refuse(watcher.refused) if status == 503 else self.reply({}, status)
+        reason = "socket closed"
+        try:
+            self.send_response(101)
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", "websocket")
+            accept = hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            self.send_header("Sec-WebSocket-Accept", base64.b64encode(accept).decode())
+            self.end_headers()
+            watcher.start()
+            while True:
+                message = receive(self.rfile)
+                watcher.heard = time.monotonic()
+                if not isinstance(message, dict):
+                    continue
+                if message.get("t") == "ping":
+                    if not watcher.pong(message.get("at")):
+                        reason = f"too slow: {watcher.pending_bytes} bytes unsent (pongs)"
+                        break
+                elif message.get("t") == "leave":
+                    reason = "left"
+                    break
+        except (EOFError, OSError, ValueError, struct.error):
+            pass
+        finally:
+            rooms.remove_watcher(room, watcher, reason)
             self.close_connection = True
 
     def keyframe(self, operation):
@@ -759,6 +1461,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_PUT(self):
+        if self.replay("PUT"):
+            return
         self.keyframe("put")
 
     def do_DELETE(self):
@@ -883,9 +1587,190 @@ def self_test(turn_binary=None):
         server.shutdown()
         server.server_close()
     version_self_test()
+    feed_self_test()
     queue_self_test()
+    set_by_games_self_test()
     receipt_self_test()
 
+
+def feed_protocol_self_test(only=""):
+    """The feed's black-box tests (the production server's own, feed_protocol_test) against this fixture."""
+    code = server_code()
+    server = Server(("127.0.0.1", 0))
+    server.replay_grace_seconds = 0
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site = f"http://127.0.0.1:{server.server_port}"
+    rooms = server.rooms
+    events, made, results = [], [], []
+    plain_log = rooms.feed_log
+
+    def keep(event, **fields):
+        events.append({"ev": event, **fields})
+        plain_log(event, **fields)
+
+    def post(body):
+        request = urllib.request.Request(site + "/api/multiplayer/ticket", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                return 200, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, {}
+
+    def new_room(mode):
+        room = f"feedt{len(made)}"
+        made.append(room)
+        if mode != "casual":
+            rooms.feed_off_rooms.add(room)      # as a With Friends room on the production server
+        return room
+
+    def room_path(room, index):
+        ticket = post({"dev": "orca-doubles-test", "room": room, "player_id": f"Doubles{index}"})[1]["ticket"]
+        return f"/room/{room}?ticket={urllib.parse.quote(ticket)}"
+
+    def watch_path(room):
+        status, reply = post({"watch": room})
+        return status, f"{reply['watch']}?ticket={reply['ticket']}&v=2" if status == 200 else None
+
+    def check(name, passed, detail=""):
+        results.append((name, bool(passed), detail))
+        if not passed:
+            print(f"FAIL: {name} [{detail}]", flush=True)
+
+    rooms.feed_log = keep
+    rooms.feed_settings(code.FEED_TEST_TIMES)
+    try:
+        code.feed_protocol_test(argparse.Namespace(
+            port=server.server_port, new_room=new_room, room_path=room_path, watch=watch_path,
+            times=rooms.feed_times, cap=rooms.feed_cap, check=check, events=lambda: list(events),
+            tune=rooms.feed_settings, upload=None, only=only))
+        failed = [name for name, passed, _ in results if not passed]
+        assert not failed, failed
+        if only:
+            return print(f"PASS: live feed v2 on the fixture, only {only}: {len(results)} black-box checks")
+        with rooms.lock:
+            assert rooms.feed_total == 0, rooms.feed_total
+        print(f"PASS: live feed v2 on the fixture, {len(results)} black-box checks (B1 to B28, P1 to P28), the same tests as "
+              "the production server's: one sender and old watchers, the next games followed, standby and "
+              "takeover, the splice equal to an undisturbed feed byte for byte, the old sender back, a garbage "
+              "second seat, caps and limits, room closed, the sender picked by health, struggles and proven stalls, "
+              "hashes and disputes, the public list, hidden rooms, watcher limits")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def feed_self_test(only=""):
+    feed_protocol_self_test(only)
+    if only:
+        return
+    code = server_code()
+    server = Server(("127.0.0.1", 0))
+    # No upload grace here: this test asks that a room's reserved replay id is free the moment its
+    # last member has left (with a grace it is free when the grace ends unused).
+    server.replay_grace_seconds = 0
+    server.rooms.feed_settings("linger=0.6,tick=0.1")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site = f"http://127.0.0.1:{server.server_port}"
+    rooms, room = server.rooms, "feed444"
+    opened = []
+
+    def fd(block):
+        return {"t": "fd", "b": base64.b64encode(block).decode()}
+
+    def watch(backlog):
+        sock = socket.create_connection(("127.0.0.1", server.server_port), timeout=10)
+        stream = sock.makefile("rb")
+        opened.append((sock, stream))
+        sock.sendall((f"GET /watch/{room}?ticket=watch HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                      "Sec-WebSocket-Key: dGVzdGRvdWJsZXNmaXh0dXJl\r\n\r\n").encode())
+        assert int(stream.readline().split()[1]) == 101
+        while stream.readline().strip():
+            pass
+        # First the state, then the open game's id and what is stored of it.
+        state = receive(stream)
+        assert state["t"] == "fd-state" and state["state"] == "live" and state["game"] == 1, state
+        assert receive(stream) == {"t": "fd-game", "game": 1, **rooms.replay_notes[room], "compat": 0}
+        assert [receive(stream) for _ in backlog] == backlog
+        # After the backlog: the id and link of the room's game, as the players' roster has them.
+        assert receive(stream) == {"t": "replay", **rooms.replay_notes[room]}
+        with rooms.lock:
+            return sock, stream, rooms.watchers[room][-1]
+
+    def closed(stream, wanted=None):
+        seen = []
+        try:
+            while True:
+                seen.append(receive(stream).get("t"))
+        except (EOFError, OSError, struct.error):
+            pass
+        assert wanted is None or wanted in seen, seen
+
+    def gone():
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with rooms.lock:
+                if room not in rooms.watchers:
+                    return
+            time.sleep(0.02)
+        raise AssertionError("the watcher was not removed")
+
+    try:
+        host = client(site, "Doubles0", room)
+        opened.append(host)
+        welcome = receive(host[1])
+        assert welcome["t"] == "welcome" and welcome["replay"] == rooms.replay_notes[room]
+        assert welcome["feed"] == {"v": 2, "accept": True, "quiet": 5, "elect": 1, "hash": 60, "chks": 15}
+        assert re.fullmatch("[23456789abcdefghjkmnpqrstuvwxyz]{8}", welcome["replay"]["id"])
+        assert welcome["replay"]["link"] == f"{site}/replay/{welcome['replay']['id']}"
+        held = welcome["replay"]["id"]
+        game = [fd(code.feed_test_head(2)), fd(code.feed_test_recs(0, 20)), fd(code.feed_test_recs(20, 18))]
+        for message in game:
+            host[0].sendall(frame(message, True))
+        host[0].sendall(frame({"t": "ping", "at": 1}, True))
+        assert receive(host[1]) == {"t": "pong", "at": 1}
+        # A watcher that comes during the game gets what is stored of it.
+        sock, stream, watcher = watch(game)
+        for at, echoed in ((None, None), ("x" * 5000, None), (7, 7)):
+            sock.sendall(frame({"t": "ping", "at": at} if at is not None else {"t": "ping"}, True))
+            assert receive(stream) == {"t": "pong", "at": echoed}
+        # Pongs count against the unsent limit like feed blocks.
+        with watcher.cond:
+            watcher.limit = 0
+        sock.sendall(frame({"t": "ping", "at": 8}, True))
+        closed(stream)
+        gone()
+        # A watcher that is not heard from is removed.
+        sock, stream, watcher = watch(game)
+        with watcher.cond:
+            watcher.idle = 0.3
+            watcher.cond.notify()
+        closed(stream)
+        gone()
+        # The last member leaves: the open game ends (lost), and when nobody is back after the
+        # wait the watcher gets the state closed, fd-end, and is closed.
+        sock, stream, watcher = watch(game)
+        host[0].sendall(frame({"t": "leave"}, True))
+        closed(stream, "fd-end")
+        gone()
+        with rooms.lock:
+            assert rooms.feed_closed(room) and rooms.feed_total == 0
+        # The room closed with no upload: its reserved replay id is released.
+        assert room not in rooms.replay_notes and held not in server.replays.held()
+        print("PASS: feed backlog of an open game, the room's replay id in the welcome and to watchers, "
+              "small pongs, pong limit, idle watcher removed, watchers let go when the room has emptied and its "
+              "replay id released")
+    finally:
+        for sock, stream in opened:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            stream.close()
+            sock.close()
+        server.shutdown()
+        server.server_close()
 
 def receipt_self_test():
     server = Server(("127.0.0.1", 0), queue_mode="ranked")
@@ -958,9 +1843,11 @@ def queue_self_test():
             assert all(receive(stream)["t"] == "game-result" for _, stream in clients)
             # Socket-only outage holds the seat and puts away/back in the other peer's roster.
             server.rooms.drop("queue354", "Doubles1", 0.05)
-            assert receive(clients[0][1])["t"] == "away"
+            # The dropped client closes its end, as a game does when its stream ends: on Windows (seen on
+            # 10.0.26300) the server's own shutdown does not wake its thread that waits in recv.
             clients[1][1].close()
             clients[1][0].close()
+            assert receive(clients[0][1])["t"] == "away"
             time.sleep(0.06)
             clients[1] = client(site, "Doubles1", "queue354")
             assert receive(clients[1][1])["matchId"] == match
@@ -978,6 +1865,43 @@ def queue_self_test():
             server.shutdown()
             server.server_close()
     print("PASS: casual/ranked welcome opt-in, legacy omission, stable match, game agreement, socket drop/rejoin, server forfeit")
+
+
+def set_by_games_self_test():
+    """A ranked set decided by its games stays decided when a player leaves, or is lost, after "GAME!"."""
+    for games, lost, wanted in ((2, False, ["Doubles1", "Doubles0"]), (2, True, ["Doubles1", "Doubles0"]),
+                                (1, True, ["Doubles0", "Doubles1"])):
+        server = Server(("127.0.0.1", 0), queue_mode="ranked")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        site = f"http://127.0.0.1:{server.server_port}"
+        clients = []
+        try:
+            for role in (0, 1):
+                clients.append(client(site, f"Doubles{role}", "games355"))
+                receive(clients[-1][1])
+            receive(clients[0][1])
+            clients[0][0].sendall(frame({"t": "begin"}, True))
+            match = [receive(stream) for _, stream in clients][0]["matchId"]
+            for game in range(games):
+                for sock, _ in clients:
+                    sock.sendall(frame({"t": "game-report", "matchId": match, "id": f"g{game}", "winner": "Doubles1"}, True))
+                assert all(receive(stream)["t"] == "game-result" for _, stream in clients)
+            if lost:
+                server.rooms.forfeit("games355", "Doubles1")
+            else:
+                clients[1][0].sendall(frame({"t": "leave"}, True))
+                assert receive(clients[0][1])["t"] == "leave"
+            verdict = receive(clients[0][1])
+            assert verdict["t"] == "result" and verdict["ranking"] == wanted, verdict
+            assert verdict["disposition"] == ("games" if games == 2 else "forfeit"), verdict
+            assert receive(clients[0][1])["t"] == "set-over" and "games355" not in server.rooms.matches
+        finally:
+            for sock, stream in clients:
+                stream.close()
+                sock.close()
+            server.shutdown()
+            server.server_close()
+    print("PASS: a ranked set decided by its games stays decided when its winner leaves or is lost; an undecided one is a forfeit")
 
 
 def version_self_test():
@@ -1679,7 +2603,71 @@ def main():
     parser.add_argument("--turn-binary", help="locally built orca-turn-fixture for --serve or --self-test")
     parser.add_argument("--transport", choices=("direct", "turn"), default="direct")
     parser.add_argument("--hold-expiry", action="store_true", help="expire role 3 halfway through the run")
+    parser.add_argument("--replay-dir", help="folder for the replay library's files and database "
+                        "(default: ORCA_TEST_REPLAY_DIR, else a new temporary folder)")
+    parser.add_argument("--replay-any-room", action="store_true",
+                        help="take replay uploads from every room as if it were a casual queue match")
+    parser.add_argument("--replay-unsaved-seconds", type=int,
+                        help="how long an unsaved replay is kept (default 900)")
+    parser.add_argument("--replay-link-only-room", action="append", default=[], metavar="ROOM",
+                        help="this room's replays are link-only: left out of the search, reachable by id")
+    parser.add_argument("--replay-grace-seconds", type=float,
+                        help="a player who left a room, and the players of a room that closed, may still upload "
+                             "that room's replays for this long (default 600, or ORCA_TEST_REPLAY_GRACE_SECONDS)")
+    parser.add_argument("--replay-saves-per-hour", type=int,
+                        help="replays that may be newly saved in an hour, all addresses together (default 2000)")
+    parser.add_argument("--replay-saves-per-minute", type=int,
+                        help="saves of replays not saved yet one address may make in a minute (default 600); a "
+                             "save of a replay that is saved already never counts")
+    parser.add_argument("--replay-search-ms", type=float,
+                        help="a replay search is stopped (503) after this long (default: the library's own)")
+    parser.add_argument("--feed-set", default=os.environ.get("ORCA_TEST_FEED_SET", ""), metavar="NAME=VALUE,...",
+                        help="the live feed's settings, as the production server's --feed-set: accept=0, its "
+                             "times in seconds (pick, pick_most, hello_wait, stall, rest_wait, lone_wait, "
+                             "struggle_gap, end_hold, quiet, quiet_legacy, away, standby_fresh, tick, end_wait, "
+                             "linger) and cap, total_cap, opens")
+    parser.add_argument("--watchers-max", type=int, default=None, metavar="N",
+                        help="watchers of the whole server, as the production server's (default 500, 0 = no limit)")
+    parser.add_argument("--feed-room-off", action="append", default=[], metavar="PLAYER",
+                        help="this player's hello counts as \"watch\":\"off\": its room is hidden, as a casual "
+                             "room whose player does not want to be watched")
+    parser.add_argument("--feed-off-room", action="append", default=[], metavar="ROOM",
+                        help="this room is not fed to watchers (its welcome says accept false), as a With "
+                             "Friends room on the production server; every other room of this fixture is fed "
+                             "unless ORCA_TEST_FEED_ANY_ROOM=0, which leaves only --queue rooms fed")
+    parser.add_argument("--feed-only", action="store_true", help="with --self-test: only the live feed's tests")
+    parser.add_argument("--only", default="", metavar="NAMES",
+                        help="with --self-test --feed-only: only these scenarios of the feed's tests, e.g. P4,P5")
     args = parser.parse_args()
+
+    def replay_settings(server):
+        if args.replay_dir:
+            server.replay_dir = args.replay_dir
+        if args.replay_any_room:
+            server.replay_any_room = True
+        if args.replay_unsaved_seconds is not None:
+            server.replay_unsaved_seconds = args.replay_unsaved_seconds
+        if args.replay_grace_seconds is not None:
+            server.replay_grace_seconds = args.replay_grace_seconds
+        if args.replay_saves_per_hour is not None:
+            server.replay_saves_per_hour = args.replay_saves_per_hour
+        if args.replay_saves_per_minute is not None:
+            server.replay_saves_per_minute = args.replay_saves_per_minute
+        if args.replay_search_ms is not None:
+            server.replay_search_seconds = args.replay_search_ms / 1000
+        server.replay_link_only_rooms.update(args.replay_link_only_room)
+        server.rooms.feed_settings(args.feed_set)
+        server.rooms.feed_off_rooms.update(args.feed_off_room)
+        server.rooms.feed_off_players.update(args.feed_room_off)
+        if args.watchers_max is not None:
+            server.rooms.watchers_max = args.watchers_max
+        rooms = server.rooms
+        print(json.dumps({"ev": "feed_settings", "accept": rooms.feed_accept, "times": rooms.feed_times,
+                          "cap": rooms.feed_cap, "total_cap": rooms.feed_total_cap,
+                          "opens": rooms.feed_opens_per_minute, "any_room": rooms.feed_any_room,
+                          "off_rooms": sorted(rooms.feed_off_rooms), "watchers_max": rooms.watchers_max,
+                          "off_players": sorted(rooms.feed_off_players)}), flush=True)
+
     versions = role_values(args.role_version)
     if any(not clean_version(version) for version in versions.values()):
         parser.error("--role-version needs X.Y.Z versions")
@@ -1695,7 +2683,7 @@ def main():
     if args.receipt_self_test:
         receipt_self_test()
     elif args.self_test:
-        self_test(args.turn_binary)
+        feed_self_test(args.only) if args.feed_only or args.only else self_test(args.turn_binary)
     elif args.serve:
         if not isolated_host(args.listen):
             parser.error("--listen must be loopback or an isolated LAN address")
@@ -1707,6 +2695,7 @@ def main():
         server.rooms.peer_away_after_rejoin = 20 if args.expect_crossed_holds else None
         server.rooms.drop_receipts = args.drop_report_receipts
         server.rooms.lose_ranked_game_receipt = args.expect_ranked_reconciliation
+        replay_settings(server)
         print(f"Dev friends-room fixture listening on port {server.server_port}", flush=True)
         try:
             server.serve_forever()
@@ -1726,6 +2715,7 @@ def main():
                 server.rooms.peer_away_after_rejoin = 20 if args.expect_crossed_holds else None
                 server.rooms.drop_receipts = args.drop_report_receipts
                 server.rooms.lose_ranked_game_receipt = args.expect_ranked_reconciliation
+                replay_settings(server)
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 args.site = f"http://127.0.0.1:{server.server_port}"
             run(args)

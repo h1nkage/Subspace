@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -399,7 +400,7 @@ std::vector<Clip> Build(Archive& us, Archive& jp)
   std::vector<Clip> clips;
   if (us.Sounds().size() != jp.Sounds().size())
   {
-    WARN_LOG_FMT(ROLLBACK, "Voices: the two sound archives have different sound lists");
+    NOTICE_LOG_FMT(ROLLBACK, "Voices: the two sound archives have different sound lists");
     return clips;
   }
 
@@ -536,7 +537,8 @@ std::string JpArchivePath()
   return from_lobby.empty() ? File::GetUserPath(D_USER_IDX) + JP_ARCHIVE_NAME : from_lobby;
 }
 
-void Load(std::string disc_path, std::string jp_path)
+void Load(std::string disc_path, std::string jp_path,
+          std::chrono::steady_clock::time_point started)
 {
   Common::ScopeGuard done([] {
     std::lock_guard lock(s_mutex);
@@ -546,19 +548,19 @@ void Load(std::string disc_path, std::string jp_path)
   std::vector<u8> jp_data = ReadHostFile(jp_path);
   if (us_data.empty())
   {
-    WARN_LOG_FMT(ROLLBACK, "Voices: couldn't read {} from the disc", ARCHIVE_PATH);
+    NOTICE_LOG_FMT(ROLLBACK, "Voices: couldn't read {} from the disc", ARCHIVE_PATH);
     return;
   }
   if (jp_data.empty())
   {
-    WARN_LOG_FMT(ROLLBACK, "Voices: couldn't read the JP sound archive at {}", jp_path);
+    NOTICE_LOG_FMT(ROLLBACK, "Voices: couldn't read the JP sound archive at {}", jp_path);
     return;
   }
   Archive us(std::move(us_data));
   Archive jp(std::move(jp_data));
   if (!us.Parse() || !jp.Parse())
   {
-    WARN_LOG_FMT(ROLLBACK, "Voices: a sound archive couldn't be read");
+    NOTICE_LOG_FMT(ROLLBACK, "Voices: a sound archive couldn't be read");
     return;
   }
   auto clips = std::make_unique<const std::vector<Clip>>(Build(us, jp));
@@ -568,6 +570,13 @@ void Load(std::string disc_path, std::string jp_path)
   if (s_clips.load(std::memory_order_acquire))
     return;
   s_clips.store(clips.get(), std::memory_order_release);
+  // How long the load took: lines that play before this are English (the match's sound check
+  // counts the audio frames of a match that came before it).
+  NOTICE_LOG_FMT(ROLLBACK, "Voices: JP voices ready, {} clips, {} ms after the load started",
+                 clips->size(),
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - started)
+                     .count());
   s_owned = std::move(clips);
 }
 
@@ -586,7 +595,7 @@ void StartLoad()
     disc_path = s_disc_path;
   }
   NOTICE_LOG_FMT(ROLLBACK, "Voices: loading JP voices from {}", jp_path);
-  std::thread(Load, std::move(disc_path), jp_path).detach();
+  std::thread(Load, std::move(disc_path), jp_path, std::chrono::steady_clock::now()).detach();
 }
 }
 
@@ -655,6 +664,38 @@ const Clip* Find(u32 end_nibble, u32 current_nibble, const std::function<u8(u32)
     }
   }
   return nullptr;
+}
+
+const Clip* NearMiss(u32 end_nibble, u32 current_nibble, const std::function<u8(u32)>& read_byte,
+                     u32* same, u32* compared)
+{
+  const Clip* best = nullptr;
+  u32 best_same = 0, best_compared = 0;
+  for (const Clip& clip : Clips())
+  {
+    for (const s32 delta : {0, 1, -1, 2, -2})
+    {
+      const u32 start = end_nibble - clip.nibbles + static_cast<u32>(delta);
+      if ((start & 15) != 0 || current_nibble < start || current_nibble > end_nibble + 2)
+        continue;
+      const u32 at = start >> 1;
+      const u32 n = std::min<u32>(NEAR_BYTES, static_cast<u32>(clip.us_data.size()));
+      u32 matched = 0;
+      for (u32 i = 0; i < n; ++i)
+        matched += read_byte(at + i) == clip.us_data[i] ? 1 : 0;
+      // Find already ruled out a full match; a quarter or more (chance is 1 in 256 a byte) is
+      // the same line stored a little differently.
+      if (n != 0 && matched * 4 >= n && matched * best_compared >= best_same * n)
+      {
+        best = &clip;
+        best_same = matched;
+        best_compared = n;
+      }
+    }
+  }
+  *same = best_same;
+  *compared = best_compared;
+  return best;
 }
 
 u32 SamplesAt(u32 nibble_offset)

@@ -395,7 +395,9 @@ TEST(OrcaOnlineMenuTextures, EveryShippedTextureIsAnIntegerMultipleOfItsName)
     EXPECT_GE(w / name->width, 1u);
     bases[stem] = *size;
   }
-  EXPECT_EQ(bases.size(), 12u + 6u + 26u + 4u + 2u - 3u);
+  // 5 labels of the Online menu and 18 relabels. The PLAY ONLINE and FRIENDS labels are off for now
+  // (Tools/orca/textures/README.md); with both back on it is 7, and one more paletted name.
+  EXPECT_EQ(bases.size(), 5u + 18u);
   std::map<std::pair<u32, u32>, std::set<std::string>> titles;
   for (const auto& [stem, size] : bases)
   {
@@ -403,14 +405,13 @@ TEST(OrcaOnlineMenuTextures, EveryShippedTextureIsAnIntegerMultipleOfItsName)
     if (name && !name->tlut.empty())
       titles[{name->width, name->height}].insert(name->hash);
   }
-  ASSERT_EQ(titles.size(), 3u);
+  ASSERT_EQ(titles.size(), 2u);
   EXPECT_EQ(titles[std::pair(132u, 48u)].size(), 1u);
-  EXPECT_EQ(titles[std::pair(128u, 56u)].size(), 1u);
-  EXPECT_EQ(titles[std::pair(352u, 36u)].size(), 2u);
+  EXPECT_EQ(titles[std::pair(352u, 36u)].size(), 1u);
   size_t marked = 0;
   for (const auto& [stem, size] : bases)
     marked += !ParseTextureName(stem)->tlut.empty();
-  EXPECT_EQ(marked, 10u);
+  EXPECT_EQ(marked, 2u + 3u);
   for (const auto& [stem, size] : bases)
   {
     SCOPED_TRACE(stem);
@@ -438,7 +439,7 @@ TEST(OrcaOnlineMenuTextures, OrcasPackKeepsItsOwnNamesAndThePlayersPackTheRest)
   const std::string player = root + "/Load/Textures/RSBE01";
   const std::string player2 = root + "/Load/Textures/RSBE01-more";
   const std::string title = "tex1_120x16_a56825159146a723_0";
-  const std::string button = "tex1_127x96_fdd5334e5af7357c_2";
+  const std::string button = "tex1_144x88_115d82941c7412cd_2";
   const std::string other = "tex1_64x64_0123456789abcdef_5";
   for (const std::string& path :
        {player + "/" + title + ".png", player + "/" + title + "_mip1.png",
@@ -462,7 +463,7 @@ TEST(OrcaOnlineMenuTextures, OrcasPackKeepsItsOwnNamesAndThePlayersPackTheRest)
 
   {
     const auto files = by_id(CollectHiresTextureFiles({player, player2}, {orca}));
-    ASSERT_EQ(files.size(), 51u);
+    ASSERT_EQ(files.size(), 24u);
     for (const auto& [id, f] : files)
     {
       SCOPED_TRACE(id);
@@ -484,7 +485,7 @@ TEST(OrcaOnlineMenuTextures, OrcasPackKeepsItsOwnNamesAndThePlayersPackTheRest)
     EXPECT_TRUE(files.at(button).has_arbitrary_mipmaps);
     EXPECT_FALSE(files.at(title).has_arbitrary_mipmaps);
   }
-  EXPECT_EQ(CollectHiresTextureFiles({}, {orca}).size(), 50u);
+  EXPECT_EQ(CollectHiresTextureFiles({}, {orca}).size(), 23u);
 }
 
 namespace

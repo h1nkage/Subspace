@@ -52,14 +52,14 @@ void NetPlayGolfUI::Display()
       client->RequestGolfControl();
     }
 
-    for (auto player : client->GetPlayers())
+    for (const NetPlay::Player& player : client->GetPlayersCopy())
     {
-      if (client->IsLocalPlayer(player->pid) || !client->PlayerHasControllerMapped(player->pid))
+      if (client->IsLocalPlayer(player.pid) || !client->PlayerHasControllerMapped(player.pid))
         continue;
 
-      if (ImGui::Button(fmt::format("Give Control to {}", player->name).c_str()))
+      if (ImGui::Button(fmt::format("Give Control to {}", player.name).c_str()))
       {
-        client->RequestGolfControl(player->pid);
+        client->RequestGolfControl(player.pid);
       }
     }
   }

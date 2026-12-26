@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include <imgui.h>
 
@@ -26,6 +28,8 @@ constexpr float NUMBER_SIZE = 6.5f;
 constexpr float COUNTDOWN_SIZE = 6.0f;
 
 ImVec2 Measure(float size, std::string_view text);
+// `text` in lines no wider than `width` (broken at spaces, and at every '\n').
+std::vector<std::string> Wrap(float size, std::string_view text, float width);
 ImVec2 MeasureTitle(float unit, std::string_view text);
 ImVec2 MeasureNumber(float unit, std::string_view digits);
 

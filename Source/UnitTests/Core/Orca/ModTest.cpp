@@ -899,15 +899,28 @@ TEST(OrcaMod, GoldenLegacyCompatibilityKey)
             fmt::format("orca2:{:016x}", XXH3_64bits(parts.data(), parts.size())));
   const std::string revision = Common::GetScmRevGitStr();
   ASSERT_TRUE(parts.starts_with("orca|" + revision + "|"));
-  parts.replace(5, revision.size(), "fixture-engine-revision");
-  ASSERT_TRUE(parts.ends_with("|ux=32.2"));
-  std::string previous = parts;
-  previous.replace(previous.size() - 8, 8, "|ux=30");
-  EXPECT_EQ(fmt::format("orca2:{:016x}", XXH3_64bits(previous.data(), previous.size())),
-            "orca2:ad4097b8dd752ca6");
-  previous.replace(previous.size() - 6, 6, "|ux=29");
-  EXPECT_EQ(fmt::format("orca2:{:016x}", XXH3_64bits(previous.data(), previous.size())),
-            "orca2:395b59606b61d7e7");
+  // The commit and the version text change with every release: fixed texts take their place.
+  const std::string head = "orca|" + revision + "|" + Common::GetScmDescStr() + "|";
+  ASSERT_TRUE(parts.starts_with(head)) << parts;
+  parts.replace(0, head.size(), "orca|fixture-engine-revision|fixture-engine-version|");
+  // Gameplay rollback is read once in a process: an earlier test with a session leaves it on, and
+  // its switches are then in the key. They are not this test's (ReadHoldTest has them).
+  if (Orca::GameplayRollback())
+  {
+    const size_t from = parts.find("|gprb=1|");
+    const size_t to = parts.find("thread=");
+    ASSERT_TRUE(from != std::string::npos && to != std::string::npos && from < to) << parts;
+    parts.erase(from, to - from);
+  }
+  ASSERT_TRUE(parts.ends_with(
+      "|ux=32.3|hostport=0|boundary=refresh|padsample=0|pads=anchor|stagedisc=real"))
+      << parts;
+  // Covers the shipped Sys files of RSBE01 too (Subspace/ .ini and .patches, GameSettings/ RSB.ini
+  // and RSBE01.ini). When one of them or the key changes on purpose, read the printed parts against
+  // CompatibilityKeyParts() before renewing the hash.
+  EXPECT_EQ(fmt::format("orca2:{:016x}", XXH3_64bits(parts.data(), parts.size())),
+            "orca2:bd679e498ca02173")  // 2026-12-26: a comment in RSBE01.patches was reworded
+      << parts;
 }
 
 namespace
@@ -1076,10 +1089,13 @@ TEST(OrcaMod, ResultsOnlyKeyEndsWithItsOwnGameCompat)
   const auto profile = Orca::LoadModProfile(results.dir, &error);
   ASSERT_TRUE(profile) << error;
   Orca::SetActiveProfile(profile);
-  EXPECT_EQ(Orca::UX::Builtin().Describe().compat, 1);
+  EXPECT_EQ(Orca::UX::Builtin().Describe().compat, 2);
   const std::string parts = Orca::Online::CompatibilityKeyParts();
   EXPECT_TRUE(parts.starts_with("orca2|")) << parts;
-  EXPECT_TRUE(parts.ends_with(fmt::format("|ux={}.1", Orca::UX::kCompatVersion))) << parts;
+  EXPECT_TRUE(parts.ends_with(fmt::format(
+      "|ux={}.2|hostport=0|boundary=refresh|padsample=0|pads=anchor|stagedisc=real",
+      Orca::UX::kCompatVersion)))
+      << parts;
   File::DeleteDirRecursively(results.dir);
 }
 
@@ -1122,11 +1138,13 @@ TEST(OrcaMod, BuiltinFixedWritersHaveExactRegions)
     return std::any_of(regions.begin(), regions.end(),
                        [&](const auto& region) { return region.Contains(address, bytes); });
   };
+  for (const u32 address : {0x805B8E24u, 0x805B8E28u})
+    EXPECT_TRUE(contains(address, 4)) << std::hex << address;
+  // Project+'s writers (My Music and the pause word) went with its support: no region left there.
   for (const u32 address : {0x80002810u, 0x80002818u, 0x8000281Cu, 0x80002820u,
                             0x80002824u, 0x80002828u, 0x80002830u, 0x80002834u,
-                            0x80002838u, 0x8000283Cu, 0x805B8A08u, 0x805B8E24u,
-                            0x805B8E28u})
-    EXPECT_TRUE(contains(address, 4)) << std::hex << address;
+                            0x80002838u, 0x8000283Cu, 0x805B8A08u})
+    EXPECT_FALSE(contains(address, 4)) << std::hex << address;
   for (const u32 address : {0x8000280Cu, 0x80002814u, 0x8000282Cu, 0x80002840u,
                             0x805B8A04u, 0x805B8A0Cu, 0x805B8E20u, 0x805B8E2Cu})
     EXPECT_FALSE(contains(address, 4)) << std::hex << address;

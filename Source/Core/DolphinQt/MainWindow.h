@@ -45,6 +45,7 @@ class MemoryWidget;
 class MenuBar;
 class NetPlayDialog;
 class MatchDialog;
+class WatchDialog;
 class NetPlaySetupDialog;
 class NetworkWidget;
 class RegisterWidget;
@@ -55,6 +56,7 @@ class SettingsWindow;
 class SkylanderPortalWindow;
 class ThreadWidget;
 class ToolBar;
+class ButtonGrid;
 class WatchWidget;
 class WiiTASInputWindow;
 class WiiSpeakWindow;
@@ -95,7 +97,6 @@ public:
   bool eventFilter(QObject* object, QEvent* event) override;
   QMenu* createPopupMenu() override;
 
-  void ShowTriforceWindow();
 
 signals:
   void ReadOnlyModeChanged(bool read_only);
@@ -145,6 +146,10 @@ private:
   void ConnectRenderWidget();
   void ConnectStack();
   void ConnectToolBar();
+  // Shows the bar that leads back to the home screen, and the row of buttons above a game.
+  void UpdateButtons();
+  // Looks for the Brawl disc, off this thread, and shows its picture or the message on the home screen.
+  void CheckDisc();
 
   void InitControllers();
   void ShutdownControllers();
@@ -181,6 +186,7 @@ private:
   void ShowNetPlaySetupDialog();
   void ShowNetPlayBrowser();
   void ShowMatchDialog();
+  void ShowWatchDialog();
   void ShowFIFOPlayer();
   void ShowSkylanderPortal();
   void ShowInfinityBase();
@@ -245,6 +251,18 @@ private:
 
   QStackedWidget* m_stack;
   ToolBar* m_tool_bar;
+  ButtonGrid* m_button_grid = nullptr;
+  enum class DiscCheck
+  {
+    None,
+    Runs,
+    Again,  // asked for once more while it ran
+  };
+  DiscCheck m_disc_check = DiscCheck::None;
+  std::string m_disc_shown;
+  int m_games_seen = -1;
+  QWidget* m_back_bar = nullptr;
+  QWidget* m_open_button = nullptr;
   MenuBar* m_menu_bar;
   SearchBar* m_search_bar;
   GameList* m_game_list;
@@ -278,6 +296,7 @@ private:
   DiscordHandler* m_netplay_discord;
   NetPlaySetupDialog* m_netplay_setup_dialog;
   MatchDialog* m_match_dialog = nullptr;
+  WatchDialog* m_watch_dialog = nullptr;
   static constexpr int num_gc_controllers = 4;
   std::array<GCTASInputWindow*, num_gc_controllers> m_gc_tas_input_windows{};
   std::array<GBATASInputWindow*, num_gc_controllers> m_gba_tas_input_windows{};

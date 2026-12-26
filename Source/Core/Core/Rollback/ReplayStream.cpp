@@ -282,7 +282,7 @@ std::vector<std::vector<u8>> RepackedPieces(const std::vector<u8>& written, int*
   if (!reader.Feed(written.data(), written.size(), &error) || !reader.Info() ||
       reader.Archive().frames.empty())
   {
-    WARN_LOG_FMT(ROLLBACK, "Replay: the written history doesn't read back ({}); no saved copy",
+    NOTICE_LOG_FMT(ROLLBACK, "Replay: the written history doesn't read back ({}); no saved copy",
                  error.empty() ? "no frames" : error);
     return {};
   }
@@ -292,7 +292,7 @@ std::vector<std::vector<u8>> RepackedPieces(const std::vector<u8>& written, int*
   {
     if (too_big)
       *too_big = bytes.size() > Orca::Net::REPLAY_PACKED_MAX;
-    WARN_LOG_FMT(ROLLBACK, "Replay: the saved copy packs to {} bytes, over 1 MiB or empty: skipped",
+    NOTICE_LOG_FMT(ROLLBACK, "Replay: the saved copy packs to {} bytes, over 1 MiB or empty: skipped",
                  bytes.size());
     return {};
   }
@@ -391,7 +391,7 @@ bool Writer::Emit(const std::vector<u8>& bytes)
     constexpr size_t MAX_WRITTEN = 24u << 20;
     if (m_written.size() + bytes.size() > MAX_WRITTEN)
     {
-      WARN_LOG_FMT(ROLLBACK, "Replay: history {} is past {} MiB: no more saved copies of it",
+      NOTICE_LOG_FMT(ROLLBACK, "Replay: history {} is past {} MiB: no more saved copies of it",
                    m_segment, MAX_WRITTEN >> 20);
       m_written_over = true;
       m_written = {};
@@ -680,8 +680,12 @@ Player::~Player()
   }
 }
 
-static std::string WatchTarget(const std::string& source, std::string* error)
+std::string WatchTarget(const std::string& source, std::string* error, int* status, bool* full)
 {
+  if (status)
+    *status = 0;
+  if (full)
+    *full = false;
   if (!source.starts_with("watch:"))
     return source;
   std::string site = Orca::GetEnv("ORCA_SITE");
@@ -694,11 +698,17 @@ static std::string WatchTarget(const std::string& source, std::string* error)
     site.pop_back();
   picojson::object request;
   request["dev"] = picojson::value(Orca::GetEnv("ORCA_TEST_DEV_GAME"));
-  request["watch"] = picojson::value(source.substr(6));
+  // '@' is never in a room code: "watch:@<id>" is a watch id of the public list.
+  if (source.starts_with("watch:@"))
+    request["watch_id"] = picojson::value(source.substr(7));
+  else
+    request["watch"] = picojson::value(source.substr(6));
   Common::HttpRequest http(std::chrono::seconds(10));
   const Common::HttpRequest::Response response =
       http.Post(site + "/api/multiplayer/ticket", picojson::value(request).serialize(),
                 {{"Content-Type", "application/json"}}, Common::HttpRequest::AllowedReturnCodes::All);
+  if (status && response)
+    *status = static_cast<int>(http.GetLastResponseCode());
   picojson::value json;
   if (!response ||
       !Orca::Json::ParseJson(std::string(response->begin(), response->end()), &json) ||
@@ -716,6 +726,11 @@ static std::string WatchTarget(const std::string& source, std::string* error)
   std::string url = str("url");
   const std::string ticket = str("ticket");
   const std::string path = str("watch");
+  if (full && http.GetLastResponseCode() == 503)
+  {
+    const auto it = reply.find("full");
+    *full = it != reply.end() && it->second.is<bool>() && it->second.get<bool>();
+  }
   if (url.empty() || ticket.empty() || !path.starts_with("/watch/"))
   {
     *error = str("error").empty() ? std::string("no watch ticket") : str("error");
@@ -765,7 +780,7 @@ void Player::WatchThread(std::string source)
     {
       if (attempt > 0)
       {
-        WARN_LOG_FMT(ROLLBACK, "Replay: the match's stream didn't answer ({}); trying again", error);
+        NOTICE_LOG_FMT(ROLLBACK, "Replay: the match's stream didn't answer ({}); trying again", error);
         std::this_thread::sleep_for(std::chrono::seconds(2));
       }
       if (!Orca::BootAudit::WaitForOnline(watch.audit, &watch.stop))
@@ -814,7 +829,7 @@ void Player::WatchThread(std::string source)
           Clock::now() - connected_at > std::chrono::seconds(drop_after))
       {
         dropped = true;
-        WARN_LOG_FMT(ROLLBACK, "Replay: test: the watch connection drops");
+        NOTICE_LOG_FMT(ROLLBACK, "Replay: test: the watch connection drops");
         socket.Close(4000);
         lost = true;
         break;
@@ -829,7 +844,7 @@ void Player::WatchThread(std::string source)
       {
         if (!socket.IsOpen())
         {
-          WARN_LOG_FMT(ROLLBACK, "Replay: the watch connection closed ({}, code {})",
+          NOTICE_LOG_FMT(ROLLBACK, "Replay: the watch connection closed ({}, code {})",
                        socket.Error(), socket.CloseCode());
           lost = true;
           break;
@@ -932,7 +947,7 @@ void Player::WatchThread(std::string source)
     fruitless = received == received_before ? fruitless + 1 : 0;
     if (fruitless >= 3)
     {
-      WARN_LOG_FMT(ROLLBACK, "Replay: the match's stream keeps closing with nothing new; it's over");
+      NOTICE_LOG_FMT(ROLLBACK, "Replay: the match's stream keeps closing with nothing new; it's over");
       std::lock_guard lock(watch.mutex);
       watch.ended = true;
       return;
@@ -1446,7 +1461,7 @@ std::optional<int> Player::Step(Core::System& system, const PlayerHost& host, in
       if (m_first_mismatch < 0)
       {
         m_first_mismatch = frame;
-        WARN_LOG_FMT(ROLLBACK, "Replay: frame {} is {:016x} here, {:016x} in the recording", frame,
+        NOTICE_LOG_FMT(ROLLBACK, "Replay: frame {} is {:016x} here, {:016x} in the recording", frame,
                      hash, it->second);
       }
     }

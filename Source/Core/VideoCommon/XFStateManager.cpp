@@ -129,7 +129,9 @@ void XFStateManager::InvalidateXFRange(int start, int end)
 
   if (start < XFMEM_POSTMATRICES_END && end > XFMEM_POSTMATRICES)
   {
-    int _start = start < XFMEM_POSTMATRICES ? XFMEM_POSTMATRICES : start - XFMEM_POSTMATRICES;
+    // Offsets into the post matrices: a transfer that starts before them starts at their first
+    // (the block's absolute address here made the constant upload write past the array).
+    int _start = start < XFMEM_POSTMATRICES ? 0 : start - XFMEM_POSTMATRICES;
     int _end = end < XFMEM_POSTMATRICES_END ? end - XFMEM_POSTMATRICES :
                                               XFMEM_POSTMATRICES_END - XFMEM_POSTMATRICES;
 
@@ -150,7 +152,8 @@ void XFStateManager::InvalidateXFRange(int start, int end)
 
   if (start < XFMEM_LIGHTS_END && end > XFMEM_LIGHTS)
   {
-    int _start = start < XFMEM_LIGHTS ? XFMEM_LIGHTS : start - XFMEM_LIGHTS;
+    // Offsets into the lights, as for the post matrices.
+    int _start = start < XFMEM_LIGHTS ? 0 : start - XFMEM_LIGHTS;
     int _end = end < XFMEM_LIGHTS_END ? end - XFMEM_LIGHTS : XFMEM_LIGHTS_END - XFMEM_LIGHTS;
 
     if (m_minmax_lights_changed[0] == -1)

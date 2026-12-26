@@ -34,6 +34,7 @@ class Packet;
 //   KfDelete   client->host  u32 req, string room, string id
 //   KfResult   host->client  u32 req, u16 status, u64 total, u64 offset, bytes...
 //   Launch     host->client  string room, string ticket, u8 joining, u8 count, u8 pid...
+//   Public     host->client  string room, string site, string ticket   (this seat's upload ticket)
 // Keyframe bodies travel in parts of at most KF_PART_BYTES on the chunked-data channel, so a
 // large one never holds up room messages; the receiver acts once offset + part reaches total.
 namespace Orca::Local
@@ -54,6 +55,7 @@ enum class Op : u8
   Watch = 12,
   Spectate = 13,
   Join = 14,
+  Public = 15,
 };
 
 constexpr u64 KF_PART_BYTES = 1 << 20;

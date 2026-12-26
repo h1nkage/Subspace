@@ -441,6 +441,18 @@ bool Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
   }();
   in.queue = !s_launcher_match && m.Read32(B::MAGIC) == B::MAGIC_VALUE &&
              m.Read8(B::VERSION) == B::VERSION_VALUE && m.Read8(B::MODE) != B::MODE_NONE;
+  // Local menus (stage 3d-3): no fresh start takes a casual or ranked room's games off the main
+  // menu together; each PC's own menu leaves when the other player's port is plugged in, exactly
+  // as a private room's does, by the exit its room's header names. The mode is Orca::LocalMenus()
+  // (Profile.cpp: ORCA_LOCAL_MENUS forces it, otherwise ranked rooms only), the same answer
+  // OnlineMatch and the frame boundary use.
+  static const bool s_local_menus = Orca::LocalMenus();
+  u32 exit = EXIT_WITH_FRIENDS;
+  if (s_local_menus && in.queue)
+  {
+    exit = m.Read8(B::MODE) == 2 ? Orca::Net::MENU_EXIT_RANKED : Orca::Net::MENU_EXIT_CASUAL;
+    in.queue = false;
+  }
   in.scene = ReadSceneName(m);
   in.step = m.Read32(manager + MANAGER_STEP);
   in.exit_code = m.Read32(manager + MANAGER_EXIT_CODE);
@@ -472,14 +484,17 @@ bool Frame(const Core::CPUThreadGuard& guard, int frame, bool resimulating,
   put8(B::FRIENDS_TAG, B::FRIENDS_TAG_VALUE);
   if (!out.move)
     return false;
-  m.Write32(manager + MANAGER_EXIT_CODE, EXIT_WITH_FRIENDS);
+  m.Write32(manager + MANAGER_EXIT_CODE, exit);
   m.Write32(manager + MANAGER_STEP, STEP_EXIT);
   if (!resimulating)
   {
     NOTICE_LOG_FMT(ROLLBACK,
-                   "Online menu: frame {}: a friend plugged in, the main menu goes to With Friends' "
+                   "Online menu: frame {}: a friend plugged in, the main menu goes to {} "
                    "character select (exit code {})",
-                   frame, EXIT_WITH_FRIENDS);
+                   frame,
+                   exit == EXIT_WITH_FRIENDS ? "With Friends'" :
+                                               "the room's own (local menus, by its header)",
+                   exit);
   }
   return true;
 }
@@ -634,7 +649,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
     }
     else
     {
-      WARN_LOG_FMT(ROLLBACK,
+      NOTICE_LOG_FMT(ROLLBACK,
                    "Online menu: frame {}: this history's seed found no random number "
                    "generators to start",
                    frame);
@@ -650,7 +665,7 @@ void Frame(const Core::CPUThreadGuard& guard, int frame)
     }
     else
     {
-      WARN_LOG_FMT(ROLLBACK, "Online menu: frame {}: a fresh start's exit code {} found no built "
+      NOTICE_LOG_FMT(ROLLBACK, "Online menu: frame {}: a fresh start's exit code {} found no built "
                              "main menu to leave",
                    frame, record->menu_exit);
     }

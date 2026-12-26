@@ -276,6 +276,15 @@ void JitInterface::InvalidateICache(u32 address, u32 size, bool forced)
     m_jit->GetBlockCache()->InvalidateICache(address, size, forced);
 }
 
+std::pair<u32, u32> JitInterface::InvalidateRestoredCode(u32 address, u32 size)
+{
+  if (!m_jit)
+    return {0, 0};
+  const JitBaseBlockCache::RestoreResult result =
+      m_jit->GetBlockCache()->InvalidateRestoredCode(address, size);
+  return {result.kept, result.erased};
+}
+
 void JitInterface::InvalidateICacheLine(u32 address)
 {
   if (m_jit)

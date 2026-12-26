@@ -46,6 +46,7 @@
 #include "Core/Orca/UX/Probe.h"
 #include "Core/Orca/UX/QueueApp.h"
 #include "Core/Orca/Games/Brawl/RankedSet.h"
+#include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/Orca/UX/SetEnd.h"
 
 namespace Orca::Net
@@ -260,6 +261,14 @@ std::string Str(const picojson::object& o, const std::string& key)
 }
 
 constexpr int MAX_FRAME = 1 << 30;
+
+// A match-sync message's tag (SyncMessage::type).
+bool SyncTypeValid(const std::string& type)
+{
+  return !type.empty() && type.size() <= 16 && std::ranges::all_of(type, [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+  });
+}
 constexpr int MAX_RESIMULATED = 1 << 20;
 constexpr int MAX_STALLS = 1 << 20;
 constexpr int MAX_ADVANTAGE = 1 << 20;
@@ -877,6 +886,88 @@ std::string EncodeInlineKeyframe(const std::vector<u8>& blob)
   return out;
 }
 
+ChatText CleanChatText(std::string_view raw)
+{
+  ChatText out;
+  std::vector<char32_t> kept;
+  for (size_t i = 0; i < raw.size();)
+  {
+    const u8 lead = static_cast<u8>(raw[i]);
+    const int size = lead < 0x80 ? 1 :
+                     lead >= 0xC2 && lead < 0xE0 ? 2 :
+                     lead >= 0xE0 && lead < 0xF0 ? 3 :
+                     lead >= 0xF0 && lead < 0xF5 ? 4 :
+                                                   0;
+    if (size == 0 || i + size > raw.size())
+      return {};
+    char32_t code = size == 1 ? lead : lead & (0x7F >> size);
+    for (int k = 1; k < size; ++k)
+    {
+      const u8 next = static_cast<u8>(raw[i + k]);
+      if ((next & 0xC0) != 0x80)
+        return {};
+      code = code << 6 | (next & 0x3F);
+    }
+    if ((size == 3 && code < 0x800) || (size == 4 && code < 0x10000) || code > 0x10FFFF ||
+        (code >= 0xD800 && code <= 0xDFFF))
+    {
+      return {};
+    }
+    i += size;
+    if (code < 0x20 || (code >= 0x7F && code < 0xA0) || code == 0x2028 || code == 0x2029)
+      code = ' ';
+    const bool removed = code == 0x061C || code == 0x180E || (code >= 0x200B && code <= 0x200F) ||
+                         (code >= 0x202A && code <= 0x202E) ||
+                         (code >= 0x2060 && code <= 0x206F) || code == 0xFEFF ||
+                         (code >= 0xE0000 && code <= 0xE007F) || code == 0xFFFC ||
+                         // Not characters; Qt's text document starts a new line at two of them.
+                         (code >= 0xFDD0 && code <= 0xFDEF) || (code & 0xFFFE) == 0xFFFE;
+    if (removed || (code == ' ' && kept.empty()))
+      continue;
+    kept.push_back(code);
+  }
+  while (!kept.empty() && kept.back() == ' ')
+    kept.pop_back();
+  for (const char32_t code : kept)
+  {
+    if (code < 0x80)
+    {
+      out.text += static_cast<char>(code);
+    }
+    else if (code < 0x800)
+    {
+      out.text += static_cast<char>(0xC0 | code >> 6);
+      out.text += static_cast<char>(0x80 | (code & 0x3F));
+    }
+    else if (code < 0x10000)
+    {
+      out.text += static_cast<char>(0xE0 | code >> 12);
+      out.text += static_cast<char>(0x80 | (code >> 6 & 0x3F));
+      out.text += static_cast<char>(0x80 | (code & 0x3F));
+    }
+    else
+    {
+      out.text += static_cast<char>(0xF0 | code >> 18);
+      out.text += static_cast<char>(0x80 | (code >> 12 & 0x3F));
+      out.text += static_cast<char>(0x80 | (code >> 6 & 0x3F));
+      out.text += static_cast<char>(0x80 | (code & 0x3F));
+    }
+  }
+  out.chars = static_cast<int>(kept.size());
+  out.valid = true;
+  return out;
+}
+
+bool ChatRate::Allow(std::chrono::steady_clock::time_point now, std::chrono::milliseconds window)
+{
+  while (!m_times.empty() && now - m_times.front() >= window)
+    m_times.pop_front();
+  if (m_times.size() >= static_cast<size_t>(CHAT_RATE_LINES))
+    return false;
+  m_times.push_back(now);
+  return true;
+}
+
 std::optional<std::vector<u8>> DecodeInlineKeyframe(std::string_view text, u64 size)
 {
   if (size == 0 || size > INLINE_KEYFRAME_MAX || text.size() > INLINE_KEYFRAME_MAX_TEXT ||
@@ -1038,8 +1129,11 @@ GameReport FromGameResult(const Engine::GameResult& r,
   report.start = r.start;
   report.number = r.number;
   report.from_set_block = !doubles_teams && r.from_set_block;
-  report.set_done = doubles_teams ? 0 : r.set_done;
-  report.set_winner_seat = doubles_teams ? -1 : r.set_winner;
+  report.early = r.early;
+  // What an early game does to its set is only known when the set record is written: ReportSetEnd.
+  const bool set_known = !doubles_teams && !r.early;
+  report.set_done = set_known ? r.set_done : 0;
+  report.set_winner_seat = set_known ? r.set_winner : -1;
   if (report.kind == GameReport::Kind::Void)
     return report;
   report.detail = r.DetailJson();
@@ -1212,6 +1306,7 @@ struct RelayRoom::Impl
     std::string name;
     bool heard = false;
     bool heard_us = false;
+    bool hello_owed = false;  // their hello asked for one of ours ("w"): sent once more
     bool announced = false;
     bool drop_in_host = false;
     bool sent_packet = false;
@@ -1223,6 +1318,10 @@ struct RelayRoom::Impl
     std::string bye;
     PeerRoomPresence presence;
     bool local_room_away = false;
+    bool away_said = false;  // SayLostPeers
+    std::optional<Clock::time_point> lost_until;  // a lost player's seat goes then (SayLostPeers)
+    u64 link_received = 0;  // what the direct link had from them, and when that last grew
+    std::optional<Clock::time_point> link_heard_at;
     bool back_hello_pending = false;
     bool resume_requested = false;
     bool resume_handled = false;
@@ -1232,19 +1331,223 @@ struct RelayRoom::Impl
     std::chrono::milliseconds resume_backoff{500};
     Clock::time_point resume_handled_until{};
     std::string run;
+    std::deque<int> chat_seen;  // the newest chat counters heard on this connection
   };
   std::map<std::string, Peer> peers;
   Clock::time_point last_send{}, last_ping{}, last_hello{};
   std::vector<PeerEvent> events;
   std::map<int, KeyframeInfo> keyframe_offers;
   std::vector<std::pair<int, std::string>> pending_drops;
+  std::vector<SyncMessage> pending_sync, sync_inbox;
+  u64 sync_sent = 0, sync_received = 0, sync_refused = 0;
+  // Chat (3.3 of the chat plan). Under mutex:
+  struct ChatLine
+  {
+    int counter = 0;
+    std::string text;
+    int chars = 0;
+    Clock::time_point at;
+    bool test = false;
+  };
+  std::deque<ChatLine> chat_out;
+  bool chat_open = false;
+  ChatRate chat_accept;
+  // A With Friends room has its own chat in the launcher: nothing is sent or printed here.
+  const bool chat_off = LocalRoom();
+  // Room thread only:
+  std::string chat_why;  // the last "chat-state" said ("" before the first)
+  ChatRate chat_pace;
+  int chat_n = 0;
+  std::map<std::string, ChatRate> chat_rates;  // by peer id: a peer that is reset keeps its count
+  int chat_sent = 0, chat_received = 0, chat_stale = 0, chat_dropped = 0;
+  // By peer id: when the launcher was told "peer-left" (SayPeerLeft is called twice for a leave).
+  std::map<std::string, Clock::time_point> left_told;
+  bool hello_late_said = false;  // ORCA_TEST_HELLO_LATE
+  // A room that is left ends in the background while the next one opens: only the room that opened
+  // last speaks of the chat's state.
+  static inline std::mutex s_chat_owner_mutex;
+  static inline const Impl* s_chat_owner = nullptr;
   std::vector<std::string> pending_retries;
   std::map<int, std::string> peer_ids;
   std::map<std::string, Clock::time_point> input_holds;
+  // Friends' rooms (HoldInputSilence, SayLostPeers): players whose inputs the game has waited for
+  // PEER_SILENCE_LIMIT, when each last came back to the room, and when a lost one's seat went.
+  std::set<std::string> input_silent;
+  std::map<std::string, Clock::time_point> room_back_at, seat_gone_at;
   Clock::time_point room_recovery_until{};
   std::optional<Clock::time_point> public_self_hold_until;
   std::map<std::string, Clock::time_point> public_peer_holds;
   bool public_socket_reachable = false;
+
+  // The room can (`why` "open") or cannot carry chat now. Never called with `mutex` held.
+  void ChatState(bool open, const std::string& why)
+  {
+    {
+      std::lock_guard lock(mutex);
+      chat_open = open;
+    }
+    if (chat_why == why || (chat_why.empty() && !open))
+      return;
+    chat_why = why;
+    std::lock_guard lock(s_chat_owner_mutex);
+    if (open)
+      s_chat_owner = this;
+    const bool ours = s_chat_owner == this;
+    NOTICE_LOG_FMT(NETPLAY, "Chat: the room is {} ({} line(s) sent, {} received so far){}", why,
+                   chat_sent, chat_received,
+                   ours ? "" : "; a newer room is open: the launcher is not told");
+    if (ours)
+    {
+      Orca::Status::Ui("chat-state", picojson::value(picojson::object{
+                                         {"open", picojson::value(open)},
+                                         {"why", picojson::value(why)}}).serialize());
+    }
+  }
+
+  static void ChatAnswer(const ChatLine& line, bool ok, const std::string& why)
+  {
+    if (line.test)
+      return;
+    Orca::Status::Ui("chat-sent",
+                     picojson::value(picojson::object{
+                         {"c", picojson::value(static_cast<double>(line.counter))},
+                         {"ok", picojson::value(ok)},
+                         {"why", picojson::value(why)}}).serialize());
+  }
+
+  // At the top of each Tick: at most one line goes out, only while the room's socket is open and a
+  // player who has heard from us is there (the relay keeps nothing for one who is not).
+  void TickChat(Clock::time_point now)
+  {
+    if (chat_off)
+      return;
+    const bool ended = State() == RoomState::Ended;
+    const bool open = !ended && welcomed_at && !reconnect.since && (test_now || ws->IsOpen());
+    if (open)
+      ChatState(true, "open");
+    else
+      ChatState(false, ended ? "closed" : "reconnecting");
+    const bool heard = open && std::ranges::any_of(peers, [](const auto& entry) {
+      const Peer& peer = entry.second;
+      return peer.announced && peer.heard_us && !peer.presence.away_since &&
+             !peer.presence.suspended;
+    });
+    std::vector<ChatLine> stale;
+    std::optional<ChatLine> line;
+    {
+      std::lock_guard lock(mutex);
+      while (!chat_out.empty() && now - chat_out.front().at >= CHAT_STALE)
+      {
+        stale.push_back(std::move(chat_out.front()));
+        chat_out.pop_front();
+      }
+      if (heard && !chat_out.empty() &&
+          (chat_out.front().test || chat_pace.Allow(now, CHAT_SEND_WINDOW)))
+      {
+        line = std::move(chat_out.front());
+        chat_out.pop_front();
+      }
+    }
+    for (const ChatLine& old : stale)
+    {
+      ++chat_stale;
+      NOTICE_LOG_FMT(NETPLAY, "Chat: a line of {} character(s) was dropped: it waited {} s and "
+                              "could not be sent (room open {}, a player who hears us {})",
+                     old.chars, CHAT_STALE.count(), open ? 1 : 0, heard ? 1 : 0);
+      ChatAnswer(old, false, "stale");
+    }
+    if (!line)
+      return;
+    picojson::object d;
+    d["k"] = picojson::value("chat");
+    d["v"] = picojson::value(1.0);
+    d["n"] = picojson::value(static_cast<double>(chat_n + 1));
+    d["m"] = picojson::value(line->text);
+    picojson::object message;
+    message["t"] = picojson::value("msg");
+    message["d"] = picojson::value(d);
+    if (!SendJson(message))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Chat: line {} was not taken by the socket; it is kept for another try",
+                     chat_n + 1);
+      std::lock_guard lock(mutex);
+      chat_out.push_front(std::move(*line));
+      return;
+    }
+    ++chat_n;
+    ++chat_sent;
+    NOTICE_LOG_FMT(NETPLAY, "Chat: line {} sent: {} character(s), waited {} ms{}", chat_n,
+                   line->chars,
+                   std::chrono::duration_cast<std::chrono::milliseconds>(now - line->at).count(),
+                   line->test ? " (TEST line)" : "");
+    ChatAnswer(*line, true, "");
+  }
+
+  // The room thread leaves its loop: what still waits is answered.
+  void ChatClosed()
+  {
+    if (chat_off)
+      return;
+    ChatState(false, "closed");
+    std::deque<ChatLine> left;
+    {
+      std::lock_guard lock(mutex);
+      left.swap(chat_out);
+    }
+    for (const ChatLine& line : left)
+      ChatAnswer(line, false, "no-room");
+    NOTICE_LOG_FMT(NETPLAY, "Chat: totals of this room: {} sent, {} received, {} received but "
+                            "dropped, {} too old to send, {} still waiting at the end",
+                   chat_sent, chat_received, chat_dropped, chat_stale, left.size());
+  }
+
+  // Another player's line. Touches no game state: not sent_packet, not the inbox.
+  void OnChat(const std::string& id, Peer& peer, const picojson::object& d)
+  {
+    if (chat_off)
+      return;
+    const auto drop = [&](std::string_view why, size_t bytes) {
+      if (++chat_dropped <= 20)
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Chat: a line from seat {} was dropped: {} ({} bytes; {} dropped so "
+                                "far{})",
+                       peer.slot + 1, why, bytes, chat_dropped,
+                       chat_dropped == 20 ? "; no more is said of them" : "");
+      }
+    };
+    const auto m = d.find("m");
+    const auto n = Int(d, "n", 1, MAX_FRAME);
+    if (m == d.end() || !m->second.is<std::string>() || !n)
+      return drop("no text or no counter", 0);
+    const std::string& raw = m->second.get<std::string>();
+    if (!peer.announced)
+      return drop("the player has not been announced yet", raw.size());
+    if (raw.size() > CHAT_MAX_RAW)
+      return drop("too long", raw.size());
+    if (std::ranges::find(peer.chat_seen, *n) != peer.chat_seen.end())
+      return drop("a repeated counter", raw.size());
+    peer.chat_seen.push_back(*n);
+    if (peer.chat_seen.size() > CHAT_REPEATS_KEPT)
+      peer.chat_seen.pop_front();
+    const ChatText text = CleanChatText(raw);
+    if (!text.valid || text.text.empty())
+      return drop("not text", raw.size());
+    if (text.chars > CHAT_MAX_CHARS || text.text.size() > CHAT_MAX_BYTES)
+      return drop("too long", raw.size());
+    if (!chat_rates[id].Allow(Now()))
+      return drop("too fast", raw.size());
+    ++chat_received;
+    NOTICE_LOG_FMT(NETPLAY, "Chat: line {} received from seat {}: {} character(s)", *n,
+                   peer.slot + 1, text.chars);
+    ChatText name = CleanChatText(peer.name.substr(0, 256));
+    if (!name.valid || name.text.empty() || name.chars > 64)
+      name.text = fmt::format("Player {}", peer.slot + 1);
+    Orca::Status::Ui("chat", picojson::value(picojson::object{
+                                 {"slot", picojson::value(static_cast<double>(peer.slot))},
+                                 {"name", picojson::value(name.text)},
+                                 {"m", picojson::value(text.text)},
+                                 {"n", picojson::value(static_cast<double>(*n))}}).serialize());
+  }
 
   bool PublicHoldAliveLocked(std::optional<Clock::time_point> deadline,
                             Clock::time_point now) const
@@ -1362,6 +1665,11 @@ struct RelayRoom::Impl
   int room_size = MAX_SEATS;
   std::string match_id;
   std::string last_match_id;
+  // The replay id and link the room reserved for its next game (under `mutex`; "" when none).
+  std::string replay_id, replay_link;
+  // The id `replay_id` replaced, the last time a different, non-empty one was replaced (under
+  // `mutex`; "" when none was). Once a game's replay is stored this is that game's id.
+  std::string replay_id_before;
   std::optional<Clock::time_point> rejoin_verdict_until;
   bool set_done = false;
   bool set_over = false;
@@ -1371,11 +1679,159 @@ struct RelayRoom::Impl
     GameReport report;
     Clock::time_point at;
     bool game_start = false;
+    bool set_end = false;  // RelayRoom::ReportSetEnd: only start, set_done and set_winner_seat count
   };
   std::deque<HeldReport> reports;
   std::deque<std::string> replay_texts;
   size_t replay_text_bytes = 0;
   bool replay_dropped = false;
+  // The live feed's blocks ("fd" messages), its own queue: sent in order, kept on a failed send.
+  // All under `mutex`.
+  struct FeedText
+  {
+    std::string text;
+    u32 tag = 0;
+    size_t block_bytes = 0;
+    bool again = false;  // put back by RequeueFeed: it went out once on a socket that was lost
+    u64 feed2 = 0;       // v2: the serial of the Feed2 it belongs to (0: a legacy block)
+  };
+  // ---- Live feed, protocol v2 (spectator slice build A; plan section 2.7) ----
+  // What the server's welcome / roster said: "feed":{"v":2,"accept":true|false,"quiet":5}.
+  std::atomic<int> feed_v{0};
+  std::atomic<bool> feed_accept{false};
+  // Room thread: accept was last seen false while a feed was open (logged on each change).
+  bool feed2_noaccept_said = false;
+  int feed_quiet = 0;
+  int feed_said = -1;             // the last state logged (L2.4): -1 none, 0 says nothing, 1/2
+  bool feed_hello_sent = false;   // P0 went out on this socket
+  // Room thread, from the same "feed" object (plan 2, section 2.1). elect 1: the server picks the
+  // sender, every seat waits. hash 60 / chks 15: hashes in the notes / CHKS blocks are wanted.
+  int feed_elect = 0;
+  int feed_hash = 0;
+  int feed_chks = 0;
+  // ACCOUNTS-HOOK W2 begin (accounts and friends, 2026-12-24)
+  // Room thread, from the same "feed" object: "unlisted":1 is a server that can hide a game from
+  // the Spectate list and still let it be watched by link. A server without it only knows "off".
+  bool feed_unlisted = false;
+  // ACCOUNTS-HOOK W2 end
+  std::optional<Clock::time_point> feed_lag_until;  // ORCA_TEST_FEED_LAGQ: nothing is sent until then
+  // The struggle rules (plan 2, section 2.15), one per game. Room thread only; it reads the
+  // session's totals and never changes anything the game uses.
+  struct FeedHealth
+  {
+    struct Sample
+    {
+      Clock::time_point at;
+      u64 late = 0, rollbacks = 0, rerun = 0;
+    };
+    std::optional<Clock::time_point> first_record;
+    bool closed = false;
+    Orca::UX::ReplayCapture::HealthCounts last;
+    // Since the game's first record. late = hitches + stalls (load hitches are not counted).
+    u64 late = 0, rollbacks = 0, rerun = 0;
+    std::deque<Sample> samples;  // half a second apart, the oldest 2 s back
+    Clock::time_point looked{};
+    bool based = false;
+    double base_late = 0, base_depth = 1.0;
+    double window_late = 0, window_depth = 0;
+    u64 window_rollbacks = 0;
+    std::string st = "base";
+    int p = 0;
+    bool futile = false;
+    bool trouble = false;
+    bool trouble_sending = false;  // the newest trouble began within 2 s of this seat's last block
+    std::string trouble_why;
+    std::optional<Clock::time_point> clean_since, paused_at, backlog_since, order_at, lone_until;
+    std::optional<Clock::time_point> deep_since;  // the 2 s window has been too deep since then
+    int deep_blips = 0;                           // times that ended before it counted
+    bool pause_counted = false;
+    bool backlog_spared_said = false;
+    // The byte bucket.
+    double bucket = 2048;
+    std::optional<Clock::time_point> bucket_at;
+    int slow_said = -1;
+    Clock::time_point held_said{}, window_said{};
+    u64 wire_bytes = 0;
+    double worst_late = 0, worst_depth = 0;
+    size_t most_q = 0;
+    std::optional<Clock::time_point> fake_since;  // ORCA_TEST_FEED_STRUGGLE
+    bool fake_over = false;
+  };
+  // One v2 feed of this game (the open one, and the last ended one). Room thread only.
+  struct Feed2
+  {
+    u64 serial = 0;
+    std::string u;
+    int n = 0;
+    std::string key;
+    std::vector<u8> head;
+    std::string role;        // "send" | "standby" | "off"
+    std::string off_why;
+    int next = 0;            // the next record this seat puts on the wire
+    int high = 0;            // the most records ever put on the wire
+    int have = 0;
+    bool head_sent = false;  // on this socket
+    bool await_order = false;  // after a socket replace: no RECS until the server orders
+    bool endf_sent = false;
+    bool ended = false;
+    bool gone = false;       // the shadow is no longer held
+    bool off_noted = false;
+    bool order_fresh = false;  // the next RECS are the first after an order (L2.6)
+    int order_from = -1;       // the last order's `from` (-1: no order yet)
+    Clock::time_point last_block{};
+    Clock::time_point last_note{};
+    Clock::time_point ended_at{};
+    Clock::time_point touched{};     // the end or the last order: served 20 s past it
+    std::optional<Clock::time_point> deep_since;
+    FeedHealth health;
+    int chks_step = 0;         // hash steps whose CHKS went out
+    int hk = 0, hh = 0;        // the shadow's newest whole step (ReplayCapture's FeedShadowView)
+    std::string hi, hs;
+    std::string noted_st;      // what the last note said
+    bool ordered = false;      // the server gave this feed an order
+    bool no_order_said = false;
+    Clock::time_point head_at{};
+    std::optional<Clock::time_point> muted_since;
+    bool mute_over = false;
+    u64 notes = 0;
+    u64 blocks = 0;
+    u64 records = 0;
+  };
+  std::optional<Feed2> feed2, feed2_last;
+  u64 feed2_serial = 0;
+  struct Feed2In
+  {
+    std::string u;
+    int n = 0;
+    std::string key;
+    std::vector<u8> head;
+  };
+  std::deque<Feed2In> feed2_in;                       // under `mutex` (FeedOpen, game thread)
+  std::atomic<bool> feed2_poke{false};                // FeedClosed: look at the shadow now
+  std::deque<FeedText> feed_texts;
+  size_t feed_text_bytes = 0;
+  bool feed_dropped = false;  // this feed passed the queue cap; the next HEAD clears it
+  bool feed_deep_logged = false;
+  u64 feed_number = 0;       // HEAD blocks queued
+  u64 feed_queued = 0;       // blocks queued for this feed
+  u64 feed_sent = 0;         // blocks of the feed being sent that went out
+  u64 feed_sent_bytes = 0;   // their message characters
+  u64 feed_sent_number = 0;  // HEAD blocks sent
+  u64 feed_total_sent = 0;
+  u64 feed_total_bytes = 0;
+  u64 feed_send_failures = 0;
+  Clock::time_point feed_failure_logged{};
+  Clock::time_point feed_retry_at{};
+  // The blocks of the feed being sent that went out, its HEAD first: a socket takes a text and
+  // can still lose it, so RequeueFeed puts them back when the room socket is replaced. Released
+  // at the next HEAD sent. Under `mutex`; only the room thread touches them.
+  static constexpr size_t FEED_KEEP_CAP = 2u << 20;
+  std::deque<FeedText> feed_kept;
+  size_t feed_kept_bytes = 0;
+  bool feed_kept_over = false;   // this feed passed FEED_KEEP_CAP: released, can't go out again
+  bool feed_sent_ended = false;  // the ENDF of the feed being sent went out
+  size_t feed_again_bytes = 0;   // characters in feed_texts that RequeueFeed put back
+  u64 feed_requeues = 0;
   std::deque<std::string> replay_packed;
   Clock::time_point packed_sent{};
   bool desync_pending = false;
@@ -1404,6 +1860,7 @@ struct RelayRoom::Impl
   int casual_mine = 0, casual_theirs = 0;
   SetTally tally;
   bool finish_sent = false;
+  bool stall_claimed = false;  // that "finish" is only this game's claim of a stalled set
   std::set<std::string> verdicts_seen;
   std::map<std::string, std::string> void_why;
   std::map<std::string, std::string> sent_detail;
@@ -1415,6 +1872,10 @@ struct RelayRoom::Impl
   };
   std::map<std::string, SetEnd> set_ends;
   std::set<std::string> block_ids;
+  // Ranked games reported at game set whose results screen has not come yet, and the end of the set
+  // the room's own tally found in such a game's verdict. The "finish" waits for ReportSetEnd.
+  std::set<std::string> early_waiting;
+  std::map<std::string, SetTally::End> held_ends;
   std::set<int> starts_sent;
   std::set<int> reports_sent;
   struct PendingReport
@@ -1562,7 +2023,7 @@ struct RelayRoom::Impl
 
   void SetStatus(std::string line)
   {
-    INFO_LOG_FMT(NETPLAY, "Orca room: {}", line);
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: {}", line);
     std::lock_guard lock(mutex);
     status = std::move(line);
   }
@@ -1601,7 +2062,7 @@ struct RelayRoom::Impl
     }
     if (reconnect.since)
       ReconnectOutcome(why, false);
-    WARN_LOG_FMT(NETPLAY, "Orca room ended: {}", why);
+    NOTICE_LOG_FMT(NETPLAY, "Orca room ended: {}", why);
     std::lock_guard lock(mutex);
     if (state == RoomState::Ended)
       return;
@@ -1656,7 +2117,7 @@ struct RelayRoom::Impl
       LogProbe(*probe, std::chrono::duration_cast<std::chrono::microseconds>(Now() - start),
                sent ? "sent" : "send-failed");
     if (!sent)
-      WARN_LOG_FMT(NETPLAY, "Orca room: send failed: {}", ws->Error());
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: send failed: {}", ws->Error());
     return sent;
   }
 
@@ -1701,7 +2162,7 @@ struct RelayRoom::Impl
     const bool use_bridge = !local && (stdio || (!bridge.empty() && !token.empty()));
     if (!use_bridge && dev.empty())
     {
-      End("Start online games from Dolphin's NetPlay window");
+      End("Start online games from Subspace's NetPlay window");
       return false;
     }
     if (!use_bridge && site.empty())
@@ -1711,7 +2172,7 @@ struct RelayRoom::Impl
     }
     if (local && !site.starts_with("http://127.0.0.1:") && !site.starts_with("http://localhost:"))
     {
-      End("Start online games from Dolphin's NetPlay window");
+      End("Start online games from Subspace's NetPlay window");
       return false;
     }
     if (use_bridge && !stdio && !LoopbackBridge(bridge))
@@ -1751,7 +2212,7 @@ struct RelayRoom::Impl
           if (response)
             break;
         }
-        WARN_LOG_FMT(
+        NOTICE_LOG_FMT(
             NETPLAY, "Orca room: no reply from {} in {} ms (HTTP {}, try {} of {})",
             stdio ? "the app" : target,
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count(),
@@ -2033,7 +2494,7 @@ struct RelayRoom::Impl
     std::string ticket, store, error;
     if (!FreshTicket(true, &ticket, &store, &error))
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: no fresh ICE servers for a direct link: {}", error);
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: no fresh ICE servers for a direct link: {}", error);
       return std::nullopt;
     }
     std::lock_guard lock(mutex);
@@ -2223,6 +2684,14 @@ struct RelayRoom::Impl
       peer.presence.suspended = false;
       return keep;
     }
+    {
+      std::lock_guard lock(mutex);
+      input_silent.erase(id);
+      room_back_at[id] = now;
+    }
+    peer.lost_until.reset();
+    if (std::exchange(peer.away_said, false))
+      Orca::UX::SetEnd::Current().OpponentBack(Orca::UX::SetEnd::NowMs());
     bool keep_session = peer.announced && !peer.presence.suspended &&
                         (!peer.presence.Deadline() || now < *peer.presence.Deadline());
     if (keep_session)
@@ -2488,6 +2957,16 @@ struct RelayRoom::Impl
       End("You were removed from the room", "kicked");
     else if (FriendsRecovery() && close_code == 4003)
       End("The room is locked", "network");
+    else if (close_code == 4005)
+    {
+      // The host left a friends' room: their launcher closes it, and no "leave" comes.
+      for (const auto& [id, peer] : peers)
+      {
+        if (peer.drop_in_host)
+          SayPeerLeft(id, peer, false);
+      }
+      End("The host closed the room", "network");
+    }
     else
       End(fmt::format("{} ({})", replaced ? "Another game of yours took over this room" :
                                            "Lost the connection to the room", why),
@@ -2599,6 +3078,7 @@ struct RelayRoom::Impl
           std::lock_guard lock(mutex);
           public_socket_reachable = true;
         }
+        RequeueFeed();
         last_ping = last_hello = {};
         RoomNotice(AwaySelf() + " retry connected-awaiting-welcome " + ReconnectContext());
       }
@@ -2795,7 +3275,7 @@ struct RelayRoom::Impl
     if (!ConnectRoom(*ws, ticket,
                     std::chrono::seconds(8), &error, [this] { return stop.load(); }))
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: {}", error);
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: {}", error);
       if (!RetryInitialRefusal(error))
       {
         End(RoomRefusalReason(error), RefusalCode(error));
@@ -2820,12 +3300,12 @@ struct RelayRoom::Impl
 
     if (net_delay)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: TEST network delay {} ms + 0..{} ms each way", *net_delay,
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: TEST network delay {} ms + 0..{} ms each way", *net_delay,
                    net_jitter);
     }
     if (net_spikes)
     {
-      WARN_LOG_FMT(NETPLAY,
+      NOTICE_LOG_FMT(NETPLAY,
                    "Orca room: TEST network spikes: dark both ways for {}-{} ms after every "
                    "{}{}-{} ms, from {} s to {} s",
                    net_spikes->length_min_ms, net_spikes->length_max_ms,
@@ -2834,13 +3314,17 @@ struct RelayRoom::Impl
     }
     if (net_uplink)
     {
-      WARN_LOG_FMT(NETPLAY,
+      NOTICE_LOG_FMT(NETPLAY,
                    "Orca room: TEST slow uplink: what it sends waits {} ms + 0..{} ms, from {} s "
                    "to {} s",
                    net_uplink->delay_ms, net_uplink->jitter_ms, net_uplink->from_s,
                    net_uplink->to_s);
     }
     auto last_read_end = Now();
+    // Used with the delay test switch only (see the read below).
+    constexpr auto TEST_DELAY_SPIN_BEFORE_DUE = std::chrono::milliseconds(2);
+    u64 test_delay_waits = 0, test_delay_spins = 0, test_delay_late = 0;
+    s64 test_delay_worst_late_us = 0;
     while (!stop && State() != RoomState::Ended)
     {
       PublishRoomRecovery();
@@ -2854,7 +3338,7 @@ struct RelayRoom::Impl
           Clock::now() < *blackout_opened + std::chrono::seconds(blackout->to_s))
       {
         blackout_started = true;
-        WARN_LOG_FMT(NETPLAY, "Orca room: TEST blackout {}-{} s, room returns {} s before direct",
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: TEST blackout {}-{} s, room returns {} s before direct",
                      blackout->from_s, blackout->to_s, blackout->room_before_s);
         dropped = true;
         if (RoomRecovery() && OnSocketClose(0, "test-blackout", false))
@@ -2866,7 +3350,7 @@ struct RelayRoom::Impl
       }
       if (test_drop.exchange(false))
       {
-        WARN_LOG_FMT(NETPLAY, "Orca room: TEST dropping the connection");
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: TEST dropping the connection");
         dropped = true;
         const unsigned test_close_code = Env("ORCA_TEST_ROOM_CLOSE_CODE") == "1013" ? 1013 : 0;
         if (RoomRecovery() && OnSocketClose(test_close_code, "test-drop", false))
@@ -2889,9 +3373,48 @@ struct RelayRoom::Impl
       if (bridged)
         SendPageCommands();
       if (net_delay)
+      {
+        // TEST PATH ONLY (net_delay is set by the ORCA_TEST_NET_* switches alone): how late
+        // the oldest held text is let go, for the end line below.
+        const auto flush_now = Now();
+        for (const auto* line : {&held_out, &held_in})
+        {
+          if (line->empty() || line->front().due > flush_now)
+            continue;
+          const auto late = std::chrono::duration_cast<std::chrono::microseconds>(
+              flush_now - line->front().due).count();
+          test_delay_worst_late_us = std::max<s64>(test_delay_worst_late_us, late);
+          if (late >= 1000)
+            ++test_delay_late;
+        }
         FlushHeld();
+      }
       const auto read_start = Now();
-      auto text = ws->ReceiveText(std::chrono::milliseconds(net_delay ? 1 : 2));
+      // Without the delay test switch: 2, as always. With it the read used to ask for 1 ms,
+      // which WebSocket::ReceiveText rounds down to no wait at all, so this thread spun and
+      // took a whole processor. Now it waits in the socket poll (2 = a poll of 1 ms, as in a
+      // normal session; it still wakes at once when the server sends) while no held text is
+      // due within TEST_DELAY_SPIN_BEFORE_DUE, and only reads without a wait (1, as before)
+      // in the last stretch before a held text is due, so no text is let go later than it was.
+      int read_wait_ms = 2;
+      if (net_delay)
+      {
+        auto next_due = Clock::time_point::max();
+        if (!held_out.empty())
+          next_due = held_out.front().due;
+        if (!held_in.empty())
+          next_due = std::min(next_due, held_in.front().due);
+        if (next_due - read_start > TEST_DELAY_SPIN_BEFORE_DUE)
+        {
+          ++test_delay_waits;
+        }
+        else
+        {
+          read_wait_ms = 1;
+          ++test_delay_spins;
+        }
+      }
+      auto text = ws->ReceiveText(std::chrono::milliseconds(read_wait_ms));
       const auto read_end = Now();
       const ProbeReceipt receipt{
           read_end, std::chrono::duration_cast<std::chrono::microseconds>(read_start - last_read_end),
@@ -2930,6 +3453,16 @@ struct RelayRoom::Impl
       }
       Tick();
     }
+    if (net_delay)
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: TEST network delay: room thread read passes: {} waited in the "
+                     "socket poll, {} without a wait (a held text due within {} ms); held texts "
+                     "let go 1 ms or more late: {}; worst {} us",
+                     test_delay_waits, test_delay_spins, TEST_DELAY_SPIN_BEFORE_DUE.count(),
+                     test_delay_late, test_delay_worst_late_us);
+    }
+    ChatClosed();
 
     if (reconnect.since)
       ReconnectOutcome("cancelled", false);
@@ -2972,6 +3505,9 @@ struct RelayRoom::Impl
     {
       if (ws->IsOpen())
         FlushLobby();
+      // Before "leave": the server ends a feed at once when its sender leaves.
+      if (ws->IsOpen())
+        FlushFeedBeforeLeave();
       if (!reason.empty() && !peers.empty() && ws->IsOpen())
       {
         picojson::object d;
@@ -3069,7 +3605,7 @@ struct RelayRoom::Impl
       return;
     Common::HttpRequest http(MIRROR_END_TIMEOUT);
     if (!PostMirror(http, picojson::value(RoomMirror(true)).serialize(), true, MIRROR_END_TIMEOUT))
-      WARN_LOG_FMT(NETPLAY, "Orca room: the app did not take the room's end");
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: the app did not take the room's end");
   }
 
   bool PostMirror(Common::HttpRequest& http, const std::string& body, bool last = false,
@@ -3224,7 +3760,7 @@ struct RelayRoom::Impl
       if (!PostMirror(http, *body, false, std::chrono::seconds(5),
                       [this] { return bridge_done.load(); }))
       {
-        WARN_LOG_FMT(NETPLAY, "Orca room: the app did not take the room update (HTTP {})",
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: the app did not take the room update (HTTP {})",
                      http.GetLastResponseCode());
       }
     }
@@ -3348,7 +3884,7 @@ struct RelayRoom::Impl
                       http_status);
         return;
       }
-      WARN_LOG_FMT(NETPLAY, "Orca room: the app's event stream ended ({}, HTTP {})",
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: the app's event stream ended ({}, HTTP {})",
                    curl_easy_strerror(result), http_status);
       backoff = std::min(backoff * 2, 10000);
       for (int waited = 0; waited < backoff && !bridge_done; waited += 50)
@@ -3556,7 +4092,7 @@ struct RelayRoom::Impl
     }
     const bool sent = ws->SendText(text, std::chrono::seconds(2));
     if (!sent)
-      WARN_LOG_FMT(NETPLAY, "Orca room: send failed: {}", ws->Error());
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: send failed: {}", ws->Error());
     return sent;
   }
 
@@ -3646,7 +4182,10 @@ struct RelayRoom::Impl
   void SendReport(const GameReport& report, const std::string& match, const std::string& room_queue)
   {
     if (QueueRecovery() && report.start >= 0 && !reports_sent.insert(report.start).second)
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: second report of game g{} not sent", report.start);
       return;
+    }
     const bool ranked = room_queue == "ranked";
     const int n = ranked ? ++ranked_sent : ++casual_sent;
     const std::string id = ranked && report.start >= 0 ? fmt::format("g{}", report.start) :
@@ -3656,14 +4195,10 @@ struct RelayRoom::Impl
       game_numbers[id] = report.number > 0 ? report.number : n;
       if (report.from_set_block)
         block_ids.insert(id);
-      if (report.set_done)
-      {
-        SetEnd end;
-        end.done = report.set_done;
-        if (report.set_done == 1)
-          end.winner = ParticipantAt(report.set_winner_seat);
-        set_ends[id] = end;
-      }
+      if (report.early && report.start >= 0)
+        early_waiting.insert(id);
+      else if (report.set_done)
+        set_ends[id] = SetEndOf(report);
     }
     std::string winner;
     GameReport r = report;
@@ -3713,6 +4248,55 @@ struct RelayRoom::Impl
     SendMatchReport(match, ranked ? id : "$final", HarnessReport(text));
   }
 
+  SetEnd SetEndOf(const GameReport& report) const
+  {
+    SetEnd end;
+    end.done = report.set_done;
+    if (report.set_done == 1)
+      end.winner = ParticipantAt(report.set_winner_seat);
+    return end;
+  }
+
+  static SetTally::End TallyEndOf(const SetEnd& end)
+  {
+    return {end.done == 1 ? end.winner : "", end.done == 1 && !end.winner.empty() ? "" : "limit"};
+  }
+
+  // The results screen of a game reported at game set. The game itself was reported and is never
+  // reported again; only the end of the set may go out now, or with the verdict when it is not in.
+  void SendSetEnd(const GameReport& report, const std::string& match,
+                  const std::string& room_queue)
+  {
+    if (room_queue != "ranked")
+      return;
+    const std::string id = fmt::format("g{}", report.start);
+    const bool waited = early_waiting.erase(id) != 0;
+    const bool seen = verdicts_seen.contains(match + "/" + id);
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: results screen of game {}: set_done {}, set winner seat {}; its "
+                   "verdict {}{}",
+                   id, report.set_done, report.set_winner_seat, seen ? "is in" : "is not in yet",
+                   waited ? "" : " (nothing waited for it)");
+    if (!waited)
+      return;
+    if (report.set_done && !doubles)
+      set_ends[id] = SetEndOf(report);
+    if (!seen)
+      return;
+    std::optional<SetTally::End> end;
+    if (const auto held = held_ends.find(id); held != held_ends.end())
+      end = held->second;
+    held_ends.erase(id);
+    if (block_ids.contains(id))
+    {
+      end.reset();
+      if (const auto it = set_ends.find(id); it != set_ends.end())
+        end = TallyEndOf(it->second);
+    }
+    if (end && !finish_sent && !verdicts_seen.contains(match + "/$final"))
+      SendFinish(match, end->winner, end->why);
+  }
+
   void SendGameStart(int start, const std::string& match, const std::string& room_queue,
                      bool decided)
   {
@@ -3734,6 +4318,7 @@ struct RelayRoom::Impl
   void SendFinish(const std::string& match, const std::string& winner, const std::string& why)
   {
     finish_sent = true;
+    stall_claimed = false;
     if (!why.empty())
       void_why["$final"] = why;
     const int team = TeamOf(winner);
@@ -3770,6 +4355,1315 @@ struct RelayRoom::Impl
       SendRaw(*piece);
   }
 
+  // The live feed's "fd" messages, oldest first. A text that can't be sent goes back to the
+  // queue's front with everything behind it and is tried again at the next Tick.
+  void FlushFeed()
+  {
+    constexpr size_t MOST_PER_TICK = 256 * 1024;
+    constexpr u32 TAG_HEAD = 0x48454144, TAG_ENDF = 0x454E4446;
+    if (feed_lag_until && Now() < *feed_lag_until)
+      return;
+    // Under the test net delay SendRaw holds the text for later and answers false.
+    const bool held = !test_now && net_delay.has_value();
+    size_t budget = 0;
+    while (budget < MOST_PER_TICK)
+    {
+      FeedText item;
+      {
+        std::lock_guard lock(mutex);
+        // After a failed send, a quarter second before the next try (a send can block 2 s).
+        if (feed_texts.empty() || Clock::now() < feed_retry_at)
+          return;
+        item = std::move(feed_texts.front());
+        feed_texts.pop_front();
+      }
+      const size_t size = item.text.size();
+      const bool open = test_now || ws->IsOpen();
+      const bool sent = open && (SendRaw(item.text) || held);
+      std::lock_guard lock(mutex);
+      if (!sent)
+      {
+        ++feed_send_failures;
+        const auto now = Clock::now();
+        if (feed_send_failures == 1 || now - feed_failure_logged >= std::chrono::seconds(5))
+        {
+          feed_failure_logged = now;
+          NOTICE_LOG_FMT(NETPLAY,
+                         "Orca room: feed: a block could not be sent ({}); kept with {} more, {} "
+                         "characters waiting; {} failed tries so far",
+                         open ? "send failed" : "socket closed", feed_texts.size(),
+                         feed_text_bytes, feed_send_failures);
+        }
+        feed_texts.push_front(std::move(item));
+        feed_retry_at = now + std::chrono::milliseconds(250);
+        return;
+      }
+      feed_text_bytes -= std::min(feed_text_bytes, size);
+      budget += size;
+      if (item.tag == TAG_HEAD)
+      {
+        ++feed_sent_number;
+        feed_sent = 0;
+        feed_sent_bytes = 0;
+      }
+      ++feed_sent;
+      feed_sent_bytes += size;
+      ++feed_total_sent;
+      feed_total_bytes += size;
+      if (item.again)
+        feed_again_bytes -= std::min(feed_again_bytes, size);
+      // Keep what went out, from the HEAD on, for RequeueFeed.
+      if (item.tag == TAG_HEAD)
+      {
+        feed_kept.clear();
+        feed_kept_bytes = 0;
+        feed_kept_over = false;
+        feed_sent_ended = false;
+      }
+      if (item.tag == TAG_ENDF)
+        feed_sent_ended = true;
+      // A v2 block is never kept: after a socket replace the server orders what it lacks and the
+      // room thread builds it again from the shadow.
+      if (item.feed2 == 0 && !feed_kept_over && (item.tag == TAG_HEAD || !feed_kept.empty()))
+      {
+        if (feed_kept_bytes + size > FEED_KEEP_CAP)
+        {
+          NOTICE_LOG_FMT(NETPLAY,
+                         "Orca room: feed {}: the copy kept for a reconnect passed its cap ({} "
+                         "blocks {} characters, cap {}); released. Sending goes on, but this feed "
+                         "can't be sent again if the room socket is replaced",
+                         feed_sent_number, feed_kept.size(), feed_kept_bytes, FEED_KEEP_CAP);
+          feed_kept.clear();
+          feed_kept_bytes = 0;
+          feed_kept_over = true;
+        }
+        else
+        {
+          feed_kept_bytes += size;
+          feed_kept.push_back({std::move(item.text), item.tag, item.block_bytes});
+        }
+      }
+      if (feed_sent == 1 || item.tag == TAG_HEAD || item.tag == TAG_ENDF)
+      {
+        NOTICE_LOG_FMT(NETPLAY,
+                       "Orca room: feed {}: sent {} (block {} of the feed, {} bytes, {} "
+                       "characters); feed {} characters, all feeds {} blocks {} characters; {} "
+                       "blocks {} characters waiting{}",
+                       feed_sent_number,
+                       item.tag == TAG_HEAD ? "HEAD" : item.tag == TAG_ENDF ? "ENDF" : "first block",
+                       feed_sent, item.block_bytes, size, feed_sent_bytes, feed_total_sent,
+                       feed_total_bytes, feed_texts.size(), feed_text_bytes,
+                       held ? " (TEST net delay holds it)" : "");
+      }
+      else if (feed_sent % 300 == 0)
+      {
+        NOTICE_LOG_FMT(NETPLAY,
+                       "Orca room: feed {}: {} blocks sent, {} characters; all feeds {} blocks {} "
+                       "characters; {} blocks {} characters waiting; {} failed tries",
+                       feed_sent_number, feed_sent, feed_sent_bytes, feed_total_sent,
+                       feed_total_bytes, feed_texts.size(), feed_text_bytes, feed_send_failures);
+      }
+      if (feed_deep_logged && feed_text_bytes < 128 * 1024)
+      {
+        feed_deep_logged = false;
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: the queue is back under 128 KiB ({} characters)",
+                       feed_text_bytes);
+      }
+    }
+  }
+
+  // The room thread calls this when it installs a new room socket. Blocks the lost socket took
+  // may never have reached the server, so the feed being sent goes back to the queue's front,
+  // HEAD first, and is sent again whole (the server clears its copy on a HEAD, a watcher skips
+  // the records it has after a byte-identical HEAD). Only the current feed: when a newer HEAD is
+  // already queued the copy is released instead.
+  // ---- Live feed, protocol v2: everything below runs on the room thread ----
+  static bool FeedTag8(const std::string& text)
+  {
+    return text.size() == 8 && std::ranges::all_of(text, [](unsigned char c) {
+      return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    });
+  }
+
+  // The v2 protocol is used: the welcome advertised it and the legacy switch is not set.
+  bool Feed2On() const
+  {
+    return feed_accept && feed_v >= 2 && Orca::UX::ReplayCapture::FeedRoomSwitch() != 1;
+  }
+
+  // ORCA_TEST_FEED_MUTE=<record>[:<seconds>]: from that record on this seat's room thread sends
+  // neither "fd" nor "fs" (for good, or for that many seconds). The feed file is still written.
+  struct FeedMute
+  {
+    int record = 0;
+    double seconds = 0;
+  };
+  static const FeedMute& FeedMuteSwitch()
+  {
+    static const FeedMute s_mute = [] {
+      FeedMute mute;
+      const std::string text = Env("ORCA_TEST_FEED_MUTE");
+      if (!text.empty())
+      {
+        mute.record = std::max(std::atoi(text.c_str()), 0);
+        if (const std::size_t colon = text.find(':'); colon != std::string::npos)
+          mute.seconds = std::max(std::atof(text.c_str() + colon + 1), 0.0);
+      }
+      return mute;
+    }();
+    return s_mute;
+  }
+
+  // "<record>:<seconds>" or "<a>:<b>": the feed's test switches. -1 when not set.
+  struct FeedPair
+  {
+    int a = -1;
+    double b = 0;
+  };
+  static FeedPair ReadFeedPair(const char* name)
+  {
+    FeedPair out;
+    const std::string text = Env(name);
+    if (text.empty())
+      return out;
+    out.a = std::max(std::atoi(text.c_str()), 0);
+    if (const std::size_t colon = text.find(':'); colon != std::string::npos)
+      out.b = std::max(std::atof(text.c_str() + colon + 1), 0.0);
+    return out;
+  }
+  // ORCA_TEST_FEED_STRUGGLE=<record>:<seconds>: late frames are counted as if they were real.
+  static const FeedPair& FeedStruggleSwitch()
+  {
+    static const FeedPair s_pair = ReadFeedPair("ORCA_TEST_FEED_STRUGGLE");
+    return s_pair;
+  }
+  // ORCA_TEST_FEED_LAGQ=<record>:<seconds>: the feed's queue is not sent for that long.
+  static const FeedPair& FeedLagSwitch()
+  {
+    static const FeedPair s_pair = ReadFeedPair("ORCA_TEST_FEED_LAGQ");
+    return s_pair;
+  }
+  // ORCA_TEST_FEED_HEALTH=<p>:<rb>: the figures the notes report.
+  static const FeedPair& FeedHealthSwitch()
+  {
+    static const FeedPair s_pair = ReadFeedPair("ORCA_TEST_FEED_HEALTH");
+    return s_pair;
+  }
+
+  // What the note says: while the server's "nobody else can" holds, a struggle is not repeated.
+  static std::string ShownState(const FeedHealth& h, Clock::time_point now)
+  {
+    return h.st == "bad" && h.lone_until && now < *h.lone_until ? "ok" : h.st;
+  }
+
+  static bool SlowFeed(const FeedHealth& h, Clock::time_point now)
+  {
+    return !h.first_record || now - *h.first_record < std::chrono::seconds(10) ||
+           (h.lone_until && now < *h.lone_until) || h.st == "rest" || h.st == "stopped";
+  }
+
+  // The bytes the bucket allows now, after its refill.
+  void RefillFeedBucket(Feed2& f, Clock::time_point now)
+  {
+    constexpr double ROOM = 2048;
+    FeedHealth& h = f.health;
+    const bool slow = !f.ended && SlowFeed(h, now);
+    const double rate = f.ended ? 16384 : slow ? 1536 : 4096;
+    if (h.bucket_at)
+    {
+      const double seconds = std::chrono::duration<double>(now - *h.bucket_at).count();
+      h.bucket = std::min(ROOM, h.bucket + rate * std::max(seconds, 0.0));
+    }
+    h.bucket_at = now;
+    if (f.role == "send" && std::exchange(h.slow_said, slow ? 1 : 0) != (slow ? 1 : 0))
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: slow start {}: at most {:.0f} bytes a second now{}; feed u {} "
+                     "n {}, state {}, next record {}, {} in the shadow",
+                     slow ? "on" : "off", rate, f.ended ? " (the game has ended here)" : "", f.u, f.n,
+                     h.st, f.next, f.have);
+    }
+  }
+
+  void SetFeedState(Feed2& f, const char* st, const std::string& why)
+  {
+    if (f.health.st == st)
+      return;
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: state {} -> {}: {}; feed u {} n {}, role {}, p {}",
+                   f.health.st, st, why, f.u, f.n, f.role, f.health.p);
+    f.health.st = st;
+  }
+
+  // Looked at on every Tick, judged twice a second.
+  void TickFeedHealth(Feed2& f, Clock::time_point now, size_t q)
+  {
+    using std::chrono::seconds;
+    FeedHealth& h = f.health;
+    if (h.closed)
+      return;
+    if (f.ended)
+    {
+      h.closed = true;
+      const double played =
+          h.first_record ? std::chrono::duration<double>(now - *h.first_record).count() : 0;
+      if (!h.based)
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: baseline cut short: the game ended {:.1f} s after "
+                                "its first record; feed u {} n {}",
+                       played, f.u, f.n);
+      }
+      if (h.st == "bad")
+        SetFeedState(f, "ok", "the game has ended here");
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: game's figures: feed u {} n {}: {:.0f} s, late {} (worst "
+                     "window {:.1f}, baseline {:.1f}), rollbacks {} depth {:.2f} (worst window "
+                     "{:.2f}, baseline {:.2f}), most waiting {} characters, {} bytes of blocks sent "
+                     "({:.0f} a second), pauses {}, futility {}, state {}",
+                     f.u, f.n, played, h.late, h.worst_late, h.base_late, h.rollbacks,
+                     h.rollbacks ? static_cast<double>(h.rerun) / static_cast<double>(h.rollbacks) : 0.0,
+                     h.worst_depth, h.base_depth, h.most_q, h.wire_bytes,
+                     played > 0 ? static_cast<double>(h.wire_bytes) / played : 0.0, h.p,
+                     h.futile ? "yes" : "no", h.st);
+      return;
+    }
+    if (f.have <= 0)
+      return;
+    if (!h.first_record)
+    {
+      h.first_record = now;
+      h.last = Orca::UX::ReplayCapture::Health();
+      h.looked = now;
+      h.window_said = now;
+      h.samples.push_back({now});
+      return;
+    }
+    h.most_q = std::max(h.most_q, q);
+    // The queue: over 8192 for a second. For 5 s after an order its catch-up is not a struggle.
+    const bool after_order = h.order_at && now - *h.order_at < seconds(5);
+    if (q <= 8192 || after_order)
+    {
+      h.backlog_since.reset();
+      if (q > 8192 && !std::exchange(h.backlog_spared_said, true))
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: backlog not counted: after an order ({} "
+                                "characters waiting); feed u {} n {}",
+                       q, f.u, f.n);
+      }
+    }
+    else if (!h.backlog_since)
+    {
+      h.backlog_since = now;
+    }
+    if (now - h.looked < std::chrono::milliseconds(500))
+      return;
+    h.looked = now;
+
+    const auto counts = Orca::UX::ReplayCapture::Health();
+    // A total below the last one: a new session, which counts from 0 again.
+    const bool restarted = counts.rollbacks < h.last.rollbacks ||
+                           counts.resimulated_frames < h.last.resimulated_frames ||
+                           counts.stalls < h.last.stalls || counts.hitches < h.last.hitches;
+    const Orca::UX::ReplayCapture::HealthCounts from =
+        restarted ? Orca::UX::ReplayCapture::HealthCounts{} : h.last;
+    h.last = counts;
+    h.late += static_cast<u64>(std::max(counts.stalls - from.stalls, 0) +
+                               std::max(counts.hitches - from.hitches, 0));
+    h.rollbacks += static_cast<u64>(std::max(counts.rollbacks - from.rollbacks, 0));
+    h.rerun += static_cast<u64>(std::max(counts.resimulated_frames - from.resimulated_frames, 0));
+    if (const FeedPair& fake = FeedStruggleSwitch(); fake.a > 0 && !h.fake_over && f.have >= fake.a)
+    {
+      if (!h.fake_since)
+      {
+        h.fake_since = now;
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: TEST switch: late frames counted from record {} "
+                                "for {} s (ORCA_TEST_FEED_STRUGGLE); feed u {} n {}",
+                       f.have, fake.b, f.u, f.n);
+      }
+      if (std::chrono::duration<double>(now - *h.fake_since).count() >= fake.b)
+        h.fake_over = true;
+      else
+        h.late += 10;
+    }
+    h.samples.push_back({now, h.late, h.rollbacks, h.rerun});
+    while (h.samples.size() > 2 && now - h.samples[1].at >= std::chrono::milliseconds(1950))
+      h.samples.pop_front();
+    const FeedHealth::Sample& old = h.samples.front();
+    const double span = std::chrono::duration<double>(now - old.at).count();
+    const bool whole = span >= 1.9;
+    // Per 2 s: a window is longer when the room thread itself was held up.
+    h.window_late = static_cast<double>(h.late - old.late) * 2.0 / std::max(span, 2.0);
+    h.window_rollbacks = h.rollbacks - old.rollbacks;
+    h.window_depth = h.window_rollbacks ? static_cast<double>(h.rerun - old.rerun) /
+                                              static_cast<double>(h.window_rollbacks) :
+                                          0;
+    const double played = std::chrono::duration<double>(now - *h.first_record).count();
+    if (!h.based && played >= 10)
+    {
+      h.based = true;
+      h.base_late = static_cast<double>(h.late) * 2.0 / played;
+      h.base_depth = h.rollbacks < 5 ?
+                         1.0 :
+                         static_cast<double>(h.rerun) / static_cast<double>(h.rollbacks);
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: baseline: late {:.2f} in 2 s, depth {:.2f} ({} rollbacks) "
+                     "over the first {:.1f} s; limits: late {:.2f}, depth {:.2f}; feed u {} n {}",
+                     h.base_late, h.base_depth, h.rollbacks, played, 2 * h.base_late + 4,
+                     h.base_depth + 1.0, f.u, f.n);
+    }
+    const bool late = h.based && whole && h.window_late > 2 * h.base_late + 4;
+    // A burst of deep rollbacks stays in the 2 s window for 2 s, so depth counts only when it goes
+    // on for 3 s: 5 to 10 rollbacks in one window are too few to judge by (runs of 2026-12-22:
+    // about 116 triggers in 34 logs, most with next to no late frames).
+    const bool deep_now = h.based && whole && h.window_rollbacks >= 5 &&
+                          h.window_depth > h.base_depth + 1.0;
+    if (!deep_now)
+    {
+      if (h.deep_since && now - *h.deep_since < seconds(3) && ++h.deep_blips <= 10)
+      {
+        NOTICE_LOG_FMT(NETPLAY,
+                       "Orca room: feed: rollback depth was high for {} ms only: no struggle "
+                       "({} so far); depth now {:.2f} of {} rollbacks; feed u {} n {}",
+                       std::chrono::duration_cast<std::chrono::milliseconds>(now - *h.deep_since)
+                           .count(),
+                       h.deep_blips, h.window_depth, h.window_rollbacks, f.u, f.n);
+      }
+      h.deep_since.reset();
+    }
+    else if (!h.deep_since)
+    {
+      h.deep_since = now;
+    }
+    const bool deep = deep_now && now - *h.deep_since >= seconds(3);
+    const bool backlog = h.based ? h.backlog_since && now - *h.backlog_since >= seconds(1) :
+                                   q > 65536;
+    if (h.based && whole)
+    {
+      h.worst_late = std::max(h.worst_late, h.window_late);
+      if (h.window_rollbacks >= 5)
+        h.worst_depth = std::max(h.worst_depth, h.window_depth);
+    }
+    const auto figures = [&] {
+      return fmt::format("late {:.1f} (limit 2 * {:.2f} + 4), depth {:.2f} of {} rollbacks (limit "
+                         "{:.2f} + 1), {} characters waiting{}",
+                         h.window_late, h.base_late, h.window_depth, h.window_rollbacks,
+                         h.base_depth, q,
+                         h.backlog_since ?
+                             fmt::format(" (over 8192 for {} ms)",
+                                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             now - *h.backlog_since).count()) :
+                             std::string());
+    };
+    if (now - h.window_said >= seconds(10))
+    {
+      h.window_said = now;
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: window: {}; bucket {:.0f}, state {}, role {}, p {}, {} "
+                     "rollbacks since the first record; feed u {} n {}, next {}, {} in the shadow",
+                     figures(), h.bucket, h.st, f.role, h.p, h.rollbacks, f.u, f.n, f.next, f.have);
+    }
+
+    // The upload was not the cause: trouble that goes on 4 s into a pause.
+    if (h.paused_at && f.role != "send" && (late || deep) && now - *h.paused_at >= seconds(4))
+    {
+      if (h.pause_counted)
+        --h.p;
+      h.futile = true;
+      h.paused_at.reset();
+      h.trouble = false;
+      h.clean_since = now;
+      SetFeedState(f, "ok",
+                   fmt::format("futility: taken back: the trouble goes on 4 s into the pause ({}), "
+                               "so sending was not its cause; late frames and rollback depth say "
+                               "no more \"bad\" in this game",
+                               figures()));
+      return;
+    }
+    const bool trouble = backlog || (!h.futile && (late || deep));
+    if (trouble)
+    {
+      h.clean_since.reset();
+      if (!std::exchange(h.trouble, true))
+      {
+        h.trouble_sending = f.role == "send" && now - f.last_block <= seconds(2);
+        h.trouble_why = fmt::format("struggle: {}{}{}: {}", late ? "late frames " : "",
+                                    deep ? "rollback depth " : "", backlog ? "backlog " : "",
+                                    figures());
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: {}; feed u {} n {}, state {}, role {}{}",
+                       h.trouble_why, f.u, f.n, h.st, f.role,
+                       h.trouble_sending ? "" : " (nothing was sent in the last 2 s: a pause for it "
+                                                "is not counted)");
+      }
+    }
+    else
+    {
+      h.trouble = false;
+      if (!h.clean_since)
+        h.clean_since = now;
+    }
+    const auto quiet_from = h.clean_since ? std::max(*h.clean_since, h.paused_at.value_or(*h.clean_since)) :
+                                            now;
+    const bool clean = h.clean_since && now - quiet_from >= seconds(5);
+    const char* const usual = h.based ? "ok" : "base";
+    if (h.st == "rest" || h.st == "stopped")
+    {
+      if (!clean)
+        return;
+      h.paused_at.reset();
+      if (h.st == "rest")
+        SetFeedState(f, usual, "clean for 5 s");
+    }
+    else if (trouble)
+    {
+      SetFeedState(f, "bad", h.trouble_why);
+    }
+    else if (h.st == "bad" ? clean : h.st != usual)
+    {
+      SetFeedState(f, usual, h.st == "bad" ? "clean for 5 s" : "the first 10 seconds are over");
+    }
+  }
+
+  // The server took the feed from this seat because it said "bad".
+  void PauseFeed(Feed2& f, Clock::time_point now)
+  {
+    FeedHealth& h = f.health;
+    if (h.closed || h.st == "rest" || h.st == "stopped")
+      return;
+    h.pause_counted = h.trouble_sending;
+    if (h.pause_counted)
+      ++h.p;
+    h.paused_at = now;
+    SetFeedState(f, h.p >= 3 ? "stopped" : "rest",
+                 h.p >= 3 ? std::string("paused (3 of 3): stopped for this game") :
+                            fmt::format("paused ({} of 3){}", h.p,
+                                        h.pause_counted ? "" : ", this one is not counted"));
+  }
+
+  // fd-note: nobody else can take over for `lone` seconds.
+  void OnFeedNote(const picojson::object& m)
+  {
+    const std::string u = Str(m, "u");
+    const std::optional<int> n = Int(m, "n", 0, std::numeric_limits<int>::max());
+    const std::optional<int> lone = Int(m, "lone", 1, 600);
+    if (!FeedTag8(u) || !n || !lone || !feed2 || feed2->u != u || feed2->n != *n || feed2->ended)
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: fd-note ignored: {} (open {})",
+                     !FeedTag8(u) || !n || !lone ? "not valid" : "not for the open game",
+                     feed2 ? fmt::format("u {} n {}{}", feed2->u, feed2->n,
+                                         feed2->ended ? ", ended" : "") :
+                             std::string("none"));
+      return;
+    }
+    feed2->health.lone_until = Now() + std::chrono::seconds(*lone);
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed: lone: nobody else can send: goes on slowly for {} s and says "
+                   "\"ok\"; feed u {} n {}, state {}, role {}, next record {}, {} in the shadow",
+                   *lone, u, *n, feed2->health.st, feed2->role, feed2->next, feed2->have);
+  }
+
+  // P0, once after every welcome that advertises the feed.
+  void SendFeedHello()
+  {
+    const std::string u = Orca::UX::ReplayCapture::FeedProcessTag();
+    const bool on = Orca::UX::ReplayCapture::FeedRoomSwitch() != -1;
+    // The player's "Disallow Spectators" box (it was "Let others watch my casual games"), set by
+    // the launcher (casual rooms only): ORCA_WATCH_ALLOW=0 when the box is ticked.
+    const bool watch = Env("ORCA_WATCH_ALLOW") != "0";
+    // ACCOUNTS-HOOK W2 begin (accounts and friends, 2026-12-24)
+    // OWNER'S RULE: "Disallow Spectators" only hides the game from the Spectate list; somebody
+    // with its link can still watch. So with the box ticked the hello says "unlisted" to a server
+    // that offered it ("unlisted":1 in its feed object), and "off" as before to any other server:
+    // stricter, never looser. false here: always "off", as before.
+    constexpr bool HIDDEN_MEANS_UNLISTED = true;
+    const char* const watch_word =
+        watch ? "on" : HIDDEN_MEANS_UNLISTED && feed_unlisted ? "unlisted" : "off";
+    // ACCOUNTS-HOOK W2 end
+    const std::string test_pc = Env("ORCA_TEST_PLAYBACK_COMPAT");
+    const int pc = test_pc.empty() ? Orca::UX::ReplayCapture::PLAYBACK_COMPAT :
+                                     std::max(std::atoi(test_pc.c_str()), 0);
+    const std::string text =
+        fmt::format(R"({{"t":"fs","hello":1,"u":"{}","feed":"{}","watch":"{}","pc":{}}})", u,
+                    on ? "on" : "off", watch_word, pc);
+    const bool held = !test_now && net_delay.has_value();
+    if (!(test_now || ws->IsOpen()) || !(SendRaw(text) || held))
+      return;
+    feed_hello_sent = true;
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: hello sent: u {}, feed {}{}, watch {}{}, pc {}{}", u,
+                   on ? "on" : "off",
+                   on ? "" : " (ORCA_REPLAY_FEED_ROOM=0: this player's game is not fed)",
+                   watch_word,
+                   watch          ? "" :
+                   feed_unlisted ? " (ORCA_WATCH_ALLOW=0, Disallow Spectators: the game is kept "
+                                   "off the Spectate list, a link still works)" :
+                                   " (ORCA_WATCH_ALLOW=0, Disallow Spectators: this server knows "
+                                   "no unlisted games, so the game is not to be watched at all)",
+                   pc, test_pc.empty() ? "" : " (TEST switch ORCA_TEST_PLAYBACK_COMPAT)");
+  }
+
+  // The "feed" object of a welcome or a roster (S1). A welcome without it is a server that does
+  // not feed: nothing new is sent to it.
+  void NoteFeed(const picojson::object& m, const std::string& t)
+  {
+    const auto it = m.find("feed");
+    const bool welcome = t == "welcome";
+    if (welcome)
+      feed_hello_sent = false;
+    if (it == m.end() || !it->second.is<picojson::object>())
+    {
+      if (!welcome)
+        return;
+      feed_v = 0;
+      feed_accept = false;
+      feed_unlisted = false;  // ACCOUNTS-HOOK W2
+      if (std::exchange(feed_said, 0) != 0)
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: the server says nothing about the feed (a "
+                                "server without it): nothing new is sent; ORCA_REPLAY_FEED_ROOM={}",
+                       Orca::UX::ReplayCapture::FeedRoomSwitch() == 1 ?
+                           "1, the legacy feed from seat 0 is on" :
+                           "not 1, no feed");
+      }
+      return;
+    }
+    const auto& feed = it->second.get<picojson::object>();
+    const int v = Int(feed, "v", 0, 1000).value_or(0);
+    const bool accept = v >= 2 && feed.count("accept") && feed.at("accept").is<bool>() &&
+                        feed.at("accept").get<bool>();
+    feed_quiet = Int(feed, "quiet", 0, 3600).value_or(0);
+    feed_v = v;
+    feed_accept = accept;
+    const int elect = Int(feed, "elect", 0, 1000).value_or(0) == 1 ? 1 : 0;
+    const int hash = Int(feed, "hash", 0, 100000).value_or(0);
+    const int chks = Int(feed, "chks", 0, 100000).value_or(0);
+    // ACCOUNTS-HOOK W2 begin: read before the hello below is sent. Only a welcome sets it: a
+    // roster's "feed" object may be a shorter one.
+    if (welcome || feed.count("unlisted"))
+    {
+      const bool unlisted = Int(feed, "unlisted", 0, 1000).value_or(0) == 1;
+      if (std::exchange(feed_unlisted, unlisted) != unlisted)
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: the server {} unlisted games (a game hidden "
+                                "from the Spectate list that a link still opens); from a '{}' "
+                                "message",
+                       unlisted ? "offers" : "does not offer", t.substr(0, 20));
+      }
+    }
+    // ACCOUNTS-HOOK W2 end
+    if (feed_elect != elect || feed_hash != hash || feed_chks != chks)
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: the server's settings: elect {} ({}), hash {} ({}), chks {} "
+                     "({}); from a '{}' message",
+                     elect, elect ? "it picks the sender" : "seat 0 starts sending", hash,
+                     hash == Orca::UX::ReplayCapture::HASH_STEP ? "hashes go in the notes" :
+                                                                  "no hashes",
+                     chks,
+                     chks == Orca::UX::ReplayCapture::CHKS_EVERY ? "the sender sends CHKS" :
+                                                                   "no CHKS",
+                     t.substr(0, 20));
+      feed_elect = elect;
+      feed_hash = hash;
+      feed_chks = chks;
+    }
+    const int said = accept ? 2 : 1;
+    if (std::exchange(feed_said, said) != said)
+    {
+      const int choice = Orca::UX::ReplayCapture::FeedRoomSwitch();
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: the server {} this room (v {}, accept {}, quiet {} s; from "
+                     "a '{}' message); this game: {}",
+                     accept ? "feeds" : "does not feed", v, accept ? "true" : "false", feed_quiet,
+                     t.substr(0, 20),
+                     choice == 1  ? "ORCA_REPLAY_FEED_ROOM=1, the legacy feed from seat 0" :
+                     choice == -1 ? "ORCA_REPLAY_FEED_ROOM=0, off" :
+                     accept       ? "prepares the feed (v2)" :
+                                    "no feed");
+    }
+    // Also while "accept" is false: the hello carries this player's "watch" wish, and the server
+    // tells only the seats that said hello when "accept" turns true.
+    if (v >= 2 && !feed_hello_sent && Orca::UX::ReplayCapture::FeedRoomSwitch() != 1)
+      SendFeedHello();
+  }
+
+  // Queued v2 texts of one feed are dropped (0: of every v2 feed). `keep_head`: its HEAD stays.
+  void PurgeFeed2(u64 serial, bool keep_head)
+  {
+    constexpr u32 TAG_HEAD = 0x48454144;
+    std::lock_guard lock(mutex);
+    for (auto it = feed_texts.begin(); it != feed_texts.end();)
+    {
+      const bool mine = it->feed2 != 0 && (serial == 0 || it->feed2 == serial) &&
+                        !(keep_head && it->tag == TAG_HEAD);
+      if (!mine)
+      {
+        ++it;
+        continue;
+      }
+      feed_text_bytes -= std::min(feed_text_bytes, it->text.size());
+      it = feed_texts.erase(it);
+    }
+  }
+
+  bool QueueFeed2(const Feed2& f, const std::vector<u8>& block, u32 tag)
+  {
+    constexpr size_t TEXT_LIMIT = 60000;
+    constexpr u32 TAG_HEAD = 0x48454144;
+    std::string text = R"({"t":"fd","b":")" + EncodeInlineKeyframe(block) +
+                       fmt::format(R"(","u":"{}","n":{})", f.u, f.n);
+    if (tag == TAG_HEAD)
+      text += fmt::format(R"(,"k":"{}")", f.key);
+    text += "}";
+    if (text.size() >= TEXT_LIMIT)
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: refused a v2 block of {} bytes (tag {:08x}): its message "
+                     "would be {} characters, the limit is {}",
+                     block.size(), tag, text.size(), TEXT_LIMIT);
+      return false;
+    }
+    std::lock_guard lock(mutex);
+    if (tag == TAG_HEAD)
+    {
+      feed_dropped = false;
+      feed_queued = 0;
+      ++feed_number;
+    }
+    feed_text_bytes += text.size();
+    ++feed_queued;
+    feed_texts.push_back({std::move(text), tag, block.size(), false, f.serial});
+    return true;
+  }
+
+  void Feed2Off(Feed2& f, const std::string& why)
+  {
+    if (f.role == "off")
+      return;
+    PurgeFeed2(f.serial, false);
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed: role now off: {}; feed u {} n {} was {}, next record {}, {} "
+                   "in the shadow, {} blocks {} records sent",
+                   why, f.u, f.n, f.role, f.next, f.have, f.blocks, f.records);
+    f.role = "off";
+    f.off_why = why;
+    f.off_noted = false;
+  }
+
+  // P2.
+  void SendFeedNote(Feed2& f, Clock::time_point now)
+  {
+    size_t waiting;
+    {
+      std::lock_guard lock(mutex);
+      waiting = feed_text_bytes;
+    }
+    const FeedPair& test = FeedHealthSwitch();
+    const int p = test.a >= 0 ? test.a : f.health.p;
+    const u64 rb = test.a >= 0 ? static_cast<u64>(test.b) :
+                                 std::min<u64>(f.health.rollbacks, 0x7FFFFFFF);
+    const std::string st = ShownState(f.health, now);
+    std::string text =
+        fmt::format(R"({{"t":"fs","u":"{}","n":{},"have":{},"role":"{}","q":{},"st":"{}","p":{},"rb":{})",
+                    f.u, f.n, f.have, f.role, waiting, st, p, rb);
+    if (feed_hash == Orca::UX::ReplayCapture::HASH_STEP && f.hk > 0)
+      text += fmt::format(R"(,"hk":{},"hi":"{}","hs":"{}","hh":{})", f.hk, f.hi, f.hs, f.hh);
+    text += "}";
+    // A note is never kept: one that can't go is dropped, the next comes a second later.
+    f.last_note = now;
+    const bool held = !test_now && net_delay.has_value();
+    if (!(test_now || ws->IsOpen()) || !(SendRaw(text) || held))
+      return;
+    if (f.role == "off")
+      f.off_noted = true;
+    f.noted_st = st;
+    if (++f.notes == 1 || f.notes % 10 == 0 || f.role == "off")
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: note sent: feed u {} n {}: have {}, role {}, queue {} "
+                     "characters, next record {}{} (note {}); state {}, p {}, rb {}{}, hash step {} "
+                     "input {} state {} ({} missing)",
+                     f.u, f.n, f.have, f.role, waiting, f.next,
+                     f.ended ? ", the feed has ended here" : "", f.notes, st, p, rb,
+                     test.a >= 0 ? " (TEST switch ORCA_TEST_FEED_HEALTH)" : "", f.hk,
+                     f.hi.empty() ? "none" : f.hi, f.hs.empty() ? "none" : f.hs, f.hh);
+    }
+  }
+
+  // `leaving`: the exit path, where the byte bucket is passed over (a leaver's cut end must go).
+  void ServeFeed2(Feed2& f, Clock::time_point now, bool eager, bool current, bool leaving)
+  {
+    namespace Capture = Orca::UX::ReplayCapture;
+    constexpr u32 TAG_HEAD = 0x48454144, TAG_RECS = 0x52454353, TAG_ENDF = 0x454E4446;
+    constexpr size_t DEEP = 256 * 1024;
+    constexpr size_t PER_TICK = 64 * 1024;
+    // An ended feed is served for 20 s past its end or its last order.
+    if (f.ended && now - f.touched > std::chrono::seconds(20) && !eager)
+      return;
+    if (const FeedMute& mute = FeedMuteSwitch();
+        mute.record > 0 && current && !f.mute_over && f.have >= mute.record)
+    {
+      if (!f.muted_since)
+      {
+        f.muted_since = now;
+        NOTICE_LOG_FMT(NETPLAY,
+                       "Orca room: feed: TEST switch: muted from record {} for {} (ORCA_TEST_FEED_"
+                       "MUTE): neither fd nor fs is sent; feed u {} n {}, role {}, next record {}, "
+                       "{} in the shadow",
+                       mute.record,
+                       mute.seconds > 0 ? fmt::format("{} s", mute.seconds) : std::string("good"),
+                       f.u, f.n, f.role, f.next, f.have);
+      }
+      if (mute.seconds > 0 &&
+          std::chrono::duration<double>(now - *f.muted_since).count() >= mute.seconds)
+      {
+        f.mute_over = true;
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: TEST switch: the mute is over after {} s; "
+                                "sending goes on from record {}",
+                       mute.seconds, f.next);
+      }
+      else
+      {
+        // Only the count is kept current, so the log shows what was held back.
+        Orca::UX::ReplayCapture::FeedShadowView held;
+        Orca::UX::ReplayCapture::FeedShadowBlocks(f.u, f.n, f.next, 0, 1, &held);
+        if (held.found)
+          f.have = held.have;
+        return;
+      }
+    }
+    if (const FeedPair& lag = FeedLagSwitch();
+        lag.a > 0 && current && !feed_lag_until && f.have >= lag.a)
+    {
+      feed_lag_until = now + std::chrono::milliseconds(static_cast<int>(lag.b * 1000));
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: TEST switch: the queue is not sent for {} s from "
+                              "record {} on (ORCA_TEST_FEED_LAGQ); feed u {} n {}, role {}",
+                     lag.b, f.have, f.u, f.n, f.role);
+    }
+    bool want_blocks = f.role == "send" && f.head_sent && !f.await_order;
+    size_t waiting;
+    {
+      std::lock_guard lock(mutex);
+      waiting = feed_text_bytes;
+    }
+    if (want_blocks && waiting > DEEP)
+    {
+      // The shadow is the buffer: nothing more is built while the socket is behind. The seat
+      // stays the sender and says "bad" (TickFeedHealth's backlog), so another one can take over.
+      want_blocks = false;
+      if (!f.deep_since)
+      {
+        f.deep_since = now;
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: backlog: {} characters wait to be sent: no more "
+                                "blocks are built until the queue is shorter; feed u {} n {}",
+                       waiting, f.u, f.n);
+      }
+    }
+    else
+    {
+      f.deep_since.reset();
+    }
+    RefillFeedBucket(f, now);
+    // Blocks under 256 bytes of room would be mostly overhead: the bucket is given a moment.
+    const size_t room = leaving                 ? PER_TICK :
+                        f.health.bucket >= 256 ? static_cast<size_t>(f.health.bucket) :
+                                                 0;
+    const int min_records =
+        eager || f.ended || now - f.last_block >= std::chrono::milliseconds(100) ? 1 : 6;
+    Orca::UX::ReplayCapture::FeedShadowView view;
+    const std::vector<std::vector<u8>> blocks = Orca::UX::ReplayCapture::FeedShadowBlocks(
+        f.u, f.n, f.next, want_blocks && f.role == "send" ? room : 0, min_records, &view);
+    if (!view.found)
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: feed u {} n {} is no longer held by the game (two "
+                              "newer feeds began); forgotten here (role {}, next record {})",
+                     f.u, f.n, f.role, f.next);
+      PurgeFeed2(f.serial, false);
+      f.gone = true;
+      return;
+    }
+    f.have = view.have;
+    f.hk = view.hk;
+    f.hi = view.hi;
+    f.hs = view.hs;
+    f.hh = view.hh;
+    if (view.ended && !f.ended)
+    {
+      f.ended = true;
+      f.ended_at = now;
+      f.touched = now;
+    }
+    TickFeedHealth(f, now, waiting);
+    if (view.over && f.role != "off")
+      Feed2Off(f, fmt::format("shadow cap: the shadow holds {} bytes", view.bytes));
+    if (!f.head_sent && f.role != "off")
+    {
+      if (QueueFeed2(f, f.head, TAG_HEAD))
+      {
+        f.head_sent = true;
+        f.head_at = now;
+        NOTICE_LOG_FMT(NETPLAY,
+                       "Orca room: feed: HEAD queued: feed u {} n {} key {}, {} bytes, role {}{}, "
+                       "{} records in the shadow",
+                       f.u, f.n, f.key, f.head.size(), f.role,
+                       f.await_order ? " (after a socket replace: waiting for the server's order)" :
+                                       "",
+                       f.have);
+      }
+      else
+      {
+        Feed2Off(f, "refused: the HEAD does not fit a room message");
+      }
+    }
+    if (!blocks.empty() && f.role == "send")
+    {
+      const int from = f.next;
+      bool refused = false;
+      for (const std::vector<u8>& block : blocks)
+      {
+        if (!QueueFeed2(f, block, TAG_RECS))
+        {
+          refused = true;
+          break;
+        }
+      }
+      if (refused)
+      {
+        Feed2Off(f, "refused: a RECS block does not fit a room message");
+      }
+      else
+      {
+        f.next = view.next;
+        f.last_block = now;
+        for (const std::vector<u8>& block : blocks)
+        {
+          f.health.wire_bytes += block.size();
+          if (!leaving)
+            f.health.bucket -= static_cast<double>(block.size());
+        }
+        f.blocks += blocks.size();
+        f.records += static_cast<u64>(view.next - from);
+        if (std::exchange(f.order_fresh, false))
+        {
+          NOTICE_LOG_FMT(NETPLAY,
+                         "Orca room: feed: RECS {}-{} sent from the shadow after an order (from "
+                         "{}): {} records in {} blocks, overlap of {} with what this seat sent "
+                         "before; feed u {} n {}, {} in the shadow",
+                         from + 1, view.next, f.order_from, view.next - from, blocks.size(),
+                         std::max(0, std::min(f.high, view.next) - from), f.u, f.n, f.have);
+        }
+        f.high = std::max(f.high, f.next);
+      }
+    }
+    const int limit =
+        view.ended ? std::min(view.have, static_cast<int>(std::min<u32>(view.total, 0x7FFFFFFF))) :
+                     view.have;
+    if (want_blocks && f.role == "send" && !leaving && limit - f.next >= 60 &&
+        f.health.bucket < 256 && now - f.health.held_said >= std::chrono::seconds(10))
+    {
+      f.health.held_said = now;
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: rate limit held {} records back (at least {} bytes; "
+                              "bucket {:.0f}); feed u {} n {}, next record {}, {} in the shadow",
+                     limit - f.next, limit - f.next, f.health.bucket, f.u, f.n, f.next, f.have);
+    }
+    // The gameplay checksums of the steps whose records went out. They may leave the bucket a
+    // little below 0 (the records then wait for it), so a long catch-up never starves them.
+    const bool checks_wanted = feed_chks == Capture::CHKS_EVERY;
+    while (checks_wanted && want_blocks && f.role == "send" &&
+           (f.next - 1) / Capture::HASH_STEP > f.chks_step)
+    {
+      if (!leaving && f.health.bucket <= -256)
+        break;
+      int next_step = f.chks_step;
+      const std::vector<u8> block = Capture::FeedShadowChecks(
+          f.u, f.n, f.chks_step, f.next,
+          leaving ? PER_TICK : static_cast<size_t>(std::max(f.health.bucket, 0.0)), &next_step);
+      if (block.empty() || !QueueFeed2(f, block, Capture::FEED_CHKS))
+        break;
+      if (f.chks_step == 0 || next_step / 10 != f.chks_step / 10)
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: CHKS for records {}-{} queued ({} bytes); feed u "
+                                "{} n {}, next record {}",
+                       f.chks_step * Capture::HASH_STEP + 1, next_step * Capture::HASH_STEP,
+                       block.size(), f.u, f.n, f.next);
+      }
+      f.chks_step = next_step;
+      f.health.wire_bytes += block.size();
+      if (!leaving)
+        f.health.bucket -= static_cast<double>(block.size());
+    }
+    if (feed_elect == 1 && f.head_sent && !f.ordered && !f.ended && f.role != "off" &&
+        now - f.head_at >= std::chrono::seconds(5) && !std::exchange(f.no_order_said, true))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: feed: no order 5 s after the HEAD (the server may still be "
+                              "waiting for the other seats' HEADs); feed u {} n {}, role {}, {} in "
+                              "the shadow",
+                     f.u, f.n, f.role, f.have);
+    }
+    // The end closes the game at the server, so the last CHKS goes before it.
+    const bool checks_done = !checks_wanted || (limit - 1) / Capture::HASH_STEP <= f.chks_step;
+    if (view.ended && !f.endf_sent && f.head_sent && !f.await_order && f.role != "off" &&
+        (f.role == "standby" || (f.next >= limit && checks_done)))
+    {
+      if (QueueFeed2(f, view.endf, TAG_ENDF))
+      {
+        f.endf_sent = true;
+        NOTICE_LOG_FMT(NETPLAY,
+                       "Orca room: feed: ENDF queued: feed u {} n {}: total {}, reason {}, role "
+                       "{} at the end, next record {}, shadow {} records {} bytes, {} blocks {} "
+                       "records sent by this seat",
+                       f.u, f.n, view.total, view.reason, f.role, f.next, view.have, view.bytes,
+                       f.blocks, f.records);
+      }
+      else
+      {
+        Feed2Off(f, "refused: the ENDF does not fit a room message");
+      }
+    }
+    // At once when the state changes, but never so often that the server's 5 a second is passed.
+    if (f.head_sent && (now - f.last_note >= std::chrono::seconds(1) ||
+                        (f.role == "off" && !f.off_noted) ||
+                        (f.notes > 0 && f.noted_st != ShownState(f.health, now) &&
+                         now - f.last_note >= std::chrono::milliseconds(350))))
+    {
+      SendFeedNote(f, now);
+    }
+  }
+
+  void TickFeed2(Clock::time_point now, bool leaving = false)
+  {
+    std::deque<Feed2In> arrived;
+    int my_seat;
+    {
+      std::lock_guard lock(mutex);
+      arrived.swap(feed2_in);
+      my_seat = seat;
+    }
+    for (Feed2In& in : arrived)
+    {
+      if (feed2)
+      {
+        if (feed2_last)
+          PurgeFeed2(feed2_last->serial, false);
+        feed2_last = std::move(feed2);
+      }
+      Feed2 f;
+      f.serial = ++feed2_serial;
+      f.u = std::move(in.u);
+      f.n = in.n;
+      f.key = std::move(in.key);
+      f.head = std::move(in.head);
+      // elect: every seat waits for the server's order. Without it (build A's server) seat 0 starts
+      // sending without waiting and the server confirms or changes it (S2).
+      f.role = my_seat == 0 && feed_elect != 1 ? "send" : "standby";
+      f.touched = now;
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: opened: feed u {} n {} key {}, HEAD {} bytes, seat {}, "
+                     "starts as {}{}; v2 {} (v {}, accept {}), hello sent {}",
+                     f.u, f.n, f.key, f.head.size(), my_seat, f.role,
+                     feed_elect == 1 ? ", the server picks (elect)" : "", Feed2On() ? "on" : "OFF",
+                     feed_v.load(), feed_accept.load() ? "true" : "false",
+                     feed_hello_sent ? "yes" : "no");
+      feed2 = std::move(f);
+    }
+    const bool poke = feed2_poke.exchange(false);
+    if (!feed2 && !feed2_last)
+      return;
+    // "accept" only says whether NEW feeds are taken (the server puts it in every roster and it
+    // turns false when its stored feeds are full). A feed is decided once, at its HEAD
+    // (ReplayCapture's FeedRoomDecide, which opens it here only when accept was true); a feed
+    // already open is served to its end, as the server keeps taking its blocks. Going silent
+    // here would end the game "lost" for the watchers after the server's quiet time.
+    if (feed_v < 2 || Orca::UX::ReplayCapture::FeedRoomSwitch() == 1)
+      return;
+    if (const bool refused = !feed_accept; refused != feed2_noaccept_said)
+    {
+      feed2_noaccept_said = refused;
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: the server's accept is now {} with a feed open (current {}, "
+                     "ended {}): {}",
+                     refused ? "false" : "true",
+                     feed2 ? fmt::format("u {} n {}", feed2->u, feed2->n) : std::string("none"),
+                     feed2_last ? fmt::format("u {} n {}", feed2_last->u, feed2_last->n) :
+                                  std::string("none"),
+                     refused ? "the open feed is still sent to its end; only new feeds are not "
+                               "started" :
+                               "new feeds are started again");
+    }
+    if (!feed_hello_sent)
+    {
+      SendFeedHello();
+      if (!feed_hello_sent)
+        return;
+    }
+    // The ended feed first: its end goes before the next feed's HEAD.
+    if (feed2_last)
+      ServeFeed2(*feed2_last, now, leaving || poke, false, leaving);
+    if (feed2)
+      ServeFeed2(*feed2, now, leaving || poke, true, leaving);
+    if (feed2_last && feed2_last->gone)
+      feed2_last.reset();
+    if (feed2 && feed2->gone)
+      feed2.reset();
+  }
+
+  // S2: the server's order for one feed of this seat.
+  void OnFeedRole(const picojson::object& m)
+  {
+    const auto shown = [](std::string text) {
+      text.resize(std::min<std::size_t>(text.size(), 80));
+      for (char& c : text)
+      {
+        if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) >= 0x7F)
+          c = ' ';
+      }
+      return text;
+    };
+    const std::string u = Str(m, "u");
+    const std::string role = Str(m, "role");
+    const std::string why = shown(Str(m, "why"));
+    const std::optional<int> n = Int(m, "n", 0, std::numeric_limits<int>::max());
+    const std::optional<int> from = Int(m, "from", 0, 1000000);
+    const bool known_role = role == "send" || role == "standby" || role == "off";
+    if (!FeedTag8(u) || !n || !known_role || (m.count("from") && !from) ||
+        (role == "send" && !from))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: feed order: ignored: not valid (u '{}', n {}, role "
+                              "'{}', from {})",
+                     shown(u), n ? std::to_string(*n) : std::string("bad"), shown(role),
+                     from ? std::to_string(*from) : std::string("bad or none"));
+      return;
+    }
+    const auto now = Now();
+    Feed2* f = feed2 && feed2->u == u && feed2->n == *n           ? &*feed2 :
+               feed2_last && feed2_last->u == u && feed2_last->n == *n ? &*feed2_last :
+                                                                          nullptr;
+    const int at = from.value_or(0);
+    if (!f)
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed order: role {}, from {}, u {}, n {}, why '{}': ignored: no "
+                     "such feed here (open {}, last {})",
+                     role, at, u, *n, why,
+                     feed2 ? fmt::format("u {} n {}", feed2->u, feed2->n) : std::string("none"),
+                     feed2_last ? fmt::format("u {} n {}", feed2_last->u, feed2_last->n) :
+                                  std::string("none"));
+      return;
+    }
+    const char* const which = f == (feed2 ? &*feed2 : nullptr) ? "the open feed" : "the last ended";
+    if (f->role == "off" && role != "off")
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed order: role {}, from {}, u {}, n {}, why '{}': ignored for "
+                     "{}: this seat resigned ({}); it says so again",
+                     role, at, u, *n, why, which, f->off_why);
+      f->off_noted = false;
+      return;
+    }
+    // The first "send from 0" on the socket this seat began sending on only confirms: every
+    // record it sent since its HEAD is already on its way in order.
+    const bool confirms = role == "send" && f->role == "send" && at == 0 && f->head_sent &&
+                          !f->await_order && !f->order_fresh && f->order_from == -1;
+    const std::string was = f->role;
+    const int next_before = f->next;
+    const auto pause_it = m.find("pause");
+    const bool pause = role == "standby" && pause_it != m.end() && pause_it->second.is<bool>() &&
+                       pause_it->second.get<bool>();
+    f->ordered = true;
+    f->health.order_at = now;
+    f->health.backlog_spared_said = false;
+    if (role == "send")
+      f->health.paused_at.reset();
+    if (confirms)
+    {
+      f->order_from = 0;
+    }
+    else
+    {
+      PurgeFeed2(f->serial, true);
+      f->role = role;
+      f->await_order = false;
+      f->endf_sent = false;
+      if (role == "send")
+      {
+        f->next = at;
+        f->chks_step = at / Orca::UX::ReplayCapture::HASH_STEP;
+        f->order_fresh = true;
+        f->order_from = at;
+        f->last_block = {};
+      }
+      else if (role == "off")
+      {
+        f->off_why = "the server said off: " + why;
+        f->off_noted = true;
+      }
+    }
+    f->touched = now;
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed order: role {}, from {}, u {}, n {}, why '{}': applied to {}"
+                   "{}: role was {}, next record was {}, now {}; {} in the shadow, {} sent before "
+                   "(overlap {}){}{}",
+                   role, at, u, *n, why, which,
+                   confirms ? " (confirms what this seat is already sending: no resend)" : "", was,
+                   next_before, f->next, f->have, f->high,
+                   role == "send" ? std::max(0, f->high - at) : 0,
+                   f->ended ? "; the feed has ended here" : "", pause ? "; pause" : "");
+    if (pause)
+      PauseFeed(*f, now);
+  }
+
+  // A new room socket: nothing of a v2 feed is sent again by itself. Each feed's HEAD goes again
+  // and the server answers with an order (plan 2.3 H2 / H4).
+  void Feed2SocketReplaced()
+  {
+    feed_hello_sent = false;
+    if (!feed2 && !feed2_last)
+      return;
+    PurgeFeed2(0, false);
+    for (Feed2* f : {feed2_last ? &*feed2_last : nullptr, feed2 ? &*feed2 : nullptr})
+    {
+      if (!f)
+        continue;
+      f->head_sent = false;
+      f->await_order = true;
+      f->endf_sent = false;
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: the room socket was replaced: feed u {} n {} (role {}, next "
+                     "record {}, {} in the shadow{}) sends its HEAD again after the hello and "
+                     "waits for the server's order",
+                     f->u, f->n, f->role, f->next, f->have, f->ended ? ", ended" : "");
+    }
+  }
+
+  // The exit path: what the feed still has to send goes out before "leave" (a game's last RECS
+  // and its ENDF), for at most 500 ms.
+  void FlushFeedBeforeLeave()
+  {
+    {
+      std::lock_guard lock(mutex);
+      if (feed_texts.empty() && !feed2 && !feed2_last && feed2_in.empty())
+        return;
+    }
+    const auto from = Clock::now();
+    u64 sent_before;
+    {
+      std::lock_guard lock(mutex);
+      sent_before = feed_total_sent;
+    }
+    size_t left = 0;
+    for (;;)
+    {
+      TickFeed2(Now(), true);
+      {
+        std::lock_guard lock(mutex);
+        feed_retry_at = {};
+      }
+      FlushFeed();
+      {
+        std::lock_guard lock(mutex);
+        left = feed_texts.size();
+      }
+      if (left == 0 || Clock::now() - from >= std::chrono::milliseconds(500) ||
+          !(test_now || ws->IsOpen()))
+      {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    u64 sent_after;
+    {
+      std::lock_guard lock(mutex);
+      sent_after = feed_total_sent;
+    }
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed: flushed before leaving: {} blocks, {:.0f} ms, {} left unsent",
+                   sent_after - sent_before,
+                   std::chrono::duration<double, std::milli>(Clock::now() - from).count(), left);
+  }
+
+  void RequeueFeed()
+  {
+    Feed2SocketReplaced();
+    constexpr u32 TAG_HEAD = 0x48454144;
+    std::lock_guard lock(mutex);
+    if (feed_number == 0)
+      return;
+    const auto newer = std::find_if(feed_texts.begin(), feed_texts.end(),
+                                    [](const FeedText& item) { return item.tag == TAG_HEAD; });
+    const bool has_newer = newer != feed_texts.end();
+    if (feed_kept_over)
+    {
+      // The copy is gone, so the feed can't be made whole again: it is dead for the room. What is
+      // left of it in the queue is dropped; a newer feed behind it is kept.
+      size_t blocks = 0, bytes = 0;
+      while (!feed_texts.empty() && feed_texts.front().tag != TAG_HEAD)
+      {
+        const size_t size = feed_texts.front().text.size();
+        if (feed_texts.front().again)
+          feed_again_bytes -= std::min(feed_again_bytes, size);
+        feed_text_bytes -= std::min(feed_text_bytes, size);
+        bytes += size;
+        ++blocks;
+        feed_texts.pop_front();
+      }
+      if (!has_newer && !feed_sent_ended)
+        feed_dropped = true;
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed {}: the room socket was replaced and this feed is past the "
+                     "{} characters kept for sending it again ({} blocks went out, {}): {}; {} "
+                     "waiting blocks {} characters of it dropped; {} blocks {} characters waiting",
+                     feed_sent_number, FEED_KEEP_CAP, feed_sent,
+                     feed_sent_ended ? "its ENDF too" : "no ENDF yet",
+                     has_newer ? "a newer feed is queued and goes on" :
+                     feed_sent_ended ? "watchers may miss its last blocks" :
+                                       "THIS FEED STOPS HERE, the next feed starts sending again",
+                     blocks, bytes, feed_texts.size(), feed_text_bytes);
+      return;
+    }
+    if (feed_kept.empty())
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: the room socket was replaced; no block to send again ({} "
+                     "blocks {} characters waiting)",
+                     feed_texts.size(), feed_text_bytes);
+      return;
+    }
+    if (has_newer)
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed {}: the room socket was replaced; its {} sent blocks {} "
+                     "characters are NOT sent again, a newer feed is already queued ({}); {} "
+                     "blocks {} characters waiting",
+                     feed_sent_number, feed_kept.size(), feed_kept_bytes,
+                     feed_sent_ended ? "its ENDF went out" :
+                                       "no ENDF yet, watchers may see it damaged",
+                     feed_texts.size(), feed_text_bytes);
+      feed_kept.clear();
+      feed_kept_bytes = 0;
+      return;
+    }
+    const size_t blocks = feed_kept.size(), bytes = feed_kept_bytes;
+    while (!feed_kept.empty())
+    {
+      feed_kept.back().again = true;
+      feed_texts.push_front(std::move(feed_kept.back()));
+      feed_kept.pop_back();
+    }
+    feed_kept_bytes = 0;
+    feed_text_bytes += bytes;
+    feed_again_bytes += bytes;
+    feed_retry_at = {};
+    ++feed_requeues;
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed {}: the room socket was replaced; {} blocks {} characters "
+                   "that went out on the lost socket are queued again from the HEAD ({}; time {} "
+                   "this is done); {} blocks {} characters waiting now",
+                   feed_sent_number, blocks, bytes,
+                   feed_sent_ended ? "the feed had ended, its ENDF goes again too" :
+                                     "the feed is still running",
+                   feed_requeues, feed_texts.size(), feed_text_bytes);
+    // FlushFeed counts the HEAD again.
+    if (feed_sent_number > 0)
+      --feed_sent_number;
+  }
+
   void FlushLobby()
   {
     if (QueueRecovery() && (reconnect.since || (!test_now && !ws->IsOpen())))
@@ -3798,8 +5692,11 @@ struct RelayRoom::Impl
         {
           if (now - reports.front().at < REPORT_HOLD)
             break;
-          WARN_LOG_FMT(NETPLAY, "Orca room: a game's {} found no room match in {} s: dropped",
-                       reports.front().game_start ? "start" : "report", REPORT_HOLD.count());
+          NOTICE_LOG_FMT(NETPLAY, "Orca room: a game's {} found no room match in {} s: dropped",
+                       reports.front().game_start ? "start" :
+                       reports.front().set_end    ? "set end" :
+                                                    "report",
+                       REPORT_HOLD.count());
           reports.pop_front();
           continue;
         }
@@ -3828,6 +5725,7 @@ struct RelayRoom::Impl
       {
         NOTICE_LOG_FMT(NETPLAY, "Orca room: the opponent stalled: claiming the set");
         SendFinish(current_match, mine, "");
+        stall_claimed = true;
         return;
       }
     }
@@ -3837,6 +5735,8 @@ struct RelayRoom::Impl
     {
       if (held.game_start)
         SendGameStart(held.report.start, current_match, room_queue, finish_sent || done);
+      else if (held.set_end)
+        SendSetEnd(held.report, current_match, room_queue);
       else
         SendReport(held.report, current_match, room_queue);
     }
@@ -3996,10 +5896,14 @@ struct RelayRoom::Impl
     {
       end.reset();
       if (const auto it = set_ends.find(id); it != set_ends.end())
-      {
-        end = SetTally::End{it->second.done == 1 ? it->second.winner : "",
-                            it->second.done == 1 && !it->second.winner.empty() ? "" : "limit"};
-      }
+        end = TallyEndOf(it->second);
+    }
+    if (end && early_waiting.contains(id))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: game {} ends the set; finish waits for its results screen",
+                     id);
+      held_ends[id] = *end;
+      end.reset();
     }
     const std::string d = LocalDetail(m, id);
     ResultLine(
@@ -4071,6 +5975,20 @@ struct RelayRoom::Impl
         }
       }
     }
+    // The other player's: said only after they left (SetEnd's message after a leave).
+    int their_before = -1, their_after = -1;
+    if (const auto r = m.find("ratings");
+        !doubles && r != m.end() && r->second.is<picojson::object>())
+    {
+      const auto& ratings = r->second.get<picojson::object>();
+      if (const auto theirs = ratings.find(TheirId());
+          theirs != ratings.end() && theirs->second.is<picojson::object>())
+      {
+        const auto& o = theirs->second.get<picojson::object>();
+        their_before = ClampedInt(o, "before", 0, 1 << 20).value_or(-1);
+        their_after = ClampedInt(o, "after", 0, 1 << 20).value_or(-1);
+      }
+    }
     if (!score_pending)
     {
       ResultLine(fmt::format(
@@ -4082,7 +6000,7 @@ struct RelayRoom::Impl
     const int theirs = score_pending ? -1 : tally.Wins(TheirScoreId());
     Orca::UX::SetEnd::Current().SetVerdict(
         OutcomeOf(v.out), forfeit, mine, theirs, rating_before, rating_after,
-        Orca::UX::QueueApp::OwnRating(), Orca::UX::SetEnd::NowMs());
+        Orca::UX::QueueApp::OwnRating(), Orca::UX::SetEnd::NowMs(), their_before, their_after);
     NOTICE_LOG_FMT(NETPLAY, "Orca room: the set: {} {} ({})", v.out,
                    score_pending ? "score pending" : Score(), Str(m, "disposition"));
     if (score_pending)
@@ -4191,6 +6109,8 @@ struct RelayRoom::Impl
     game_numbers.clear();
     set_ends.clear();
     block_ids.clear();
+    early_waiting.clear();
+    held_ends.clear();
     starts_sent.clear();
     reports_sent.clear();
     report_outbox.clear();
@@ -4230,6 +6150,7 @@ struct RelayRoom::Impl
   void Tick()
   {
     const auto now = Now();
+    TickChat(now);
     if (welcomed_at && MirrorNeedsPublish())
       Publish();
     std::vector<std::string> retries, notices;
@@ -4277,6 +6198,7 @@ struct RelayRoom::Impl
     CheckAwayPeers(now);
     if (QueueRecovery() && State() == RoomState::Ended)
       return;
+    SayLostPeers(now);
     if (RoomRecovery() && ((!test_now && !ws->IsOpen()) || reconnect.since))
     {
       LinkPeers();
@@ -4306,6 +6228,39 @@ struct RelayRoom::Impl
     {
       std::lock_guard lock(mutex);
       drops.swap(pending_drops);
+    }
+    std::vector<SyncMessage> syncs;
+    {
+      std::lock_guard lock(mutex);
+      syncs.swap(pending_sync);
+    }
+    for (const SyncMessage& sync : syncs)
+    {
+      picojson::object d;
+      d["k"] = picojson::value("ms");
+      d["m"] = picojson::value(static_cast<double>(sync.match));
+      d["y"] = picojson::value(sync.type);
+      d["b"] = picojson::value(sync.body);
+      int to = 0;
+      for (const auto& [id, peer] : peers)
+      {
+        if (!peer.heard || peer.presence.away_since)
+          continue;
+        SendTo(id, d);
+        ++to;
+      }
+      u64 count;
+      {
+        std::lock_guard lock(mutex);
+        count = ++sync_sent;
+      }
+      // The menus' pad stream (local menus) is some twenty messages a second: counted, and
+      // logged by its sender in totals; a message that reached nobody is still said.
+      if (sync.type == "pad" && to > 0)
+        continue;
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: match sync sent: '{}' for match {}, {} bytes, to {} "
+                              "player(s) ({} sent so far)",
+                     sync.type, sync.match, sync.body.size(), to, count);
     }
     std::optional<std::pair<std::vector<KeyframeInfo::Name>, int>> names;
     {
@@ -4410,15 +6365,32 @@ struct RelayRoom::Impl
           return;
         }
         const bool retry_resume = peer.resume_requested && now >= peer.resume_retry_at;
+        const bool owed = std::exchange(peer.hello_owed, false);
+        // Test: no hello before theirs is heard, so that the first one carries "r".
+        static const bool s_hello_late =
+            Orca::GetEnv("ORCA_TEST_HELLO_LATE") == "1" && Orca::UX::TestKnobsAllowed();
+        const bool held = s_hello_late && !peer.heard && !peer.resume_requested;
+        if (held && !std::exchange(hello_late_said, true))
+        {
+          NOTICE_LOG_FMT(NETPLAY, "Orca room: TEST: ORCA_TEST_HELLO_LATE: no hello to seat {} "
+                                  "before theirs is heard",
+                         peer.slot + 1);
+        }
         if (peer.resume_requested ? retry_resume :
-                                   (co_hello_pending || !peer.heard || !peer.heard_us))
+                                   (!held && (co_hello_pending || !peer.heard || !peer.heard_us ||
+                                              owed)))
         {
           picojson::object d;
           d["k"] = picojson::value("hello");
           if (HarnessInputActive())
             d["harness"] = picojson::value(true);
           d["c"] = picojson::value(options.compatibility);
+          // Readable performance switches, for the logs when they differ (older builds omit it).
+          d["s"] = picojson::value(SettingsText());
           d["r"] = picojson::value(peer.heard);
+          // "Send me a hello with r": theirs may have gone out only before they heard this side
+          // (older builds ignore it, and never ask).
+          d["w"] = picojson::value(!peer.heard_us);
           d["h"] = picojson::value(!joining);
           {
             std::lock_guard lock(mutex);
@@ -4460,6 +6432,8 @@ struct RelayRoom::Impl
     TryBegin();
     FlushLobby();
     FlushReplayStream();
+    TickFeed2(now);
+    FlushFeed();
     KeepAliveAndRetry(now);
 
     if (now - last_send < SEND_GAP)
@@ -4593,6 +6567,60 @@ struct RelayRoom::Impl
     p->second.resume_id = resume_id;
   }
 
+  // Their inputs arrive over the direct link: the fight goes on, whatever the room says.
+  bool DirectInputsCome(const std::string& id, Clock::time_point now)
+  {
+    constexpr auto INPUTS_STOPPED = std::chrono::milliseconds(1000);
+    const auto input = LastDirectInput(id);
+    return input && now - *input < INPUTS_STOPPED;
+  }
+
+  // Or anything at all does: a game that still loads sends no inputs, and its link stays up.
+  bool DirectLinkAlive(const std::string& id, Peer& peer, Clock::time_point now)
+  {
+    constexpr auto LINK_STOPPED = std::chrono::milliseconds(2000);
+    if (direct && peer.linked)
+    {
+      const auto stats = direct->Stats(id);
+      if (stats && stats->received > 0 && stats->received != peer.link_received)
+      {
+        peer.link_received = stats->received;
+        peer.link_heard_at = now;
+      }
+    }
+    return peer.link_heard_at && now - *peer.link_heard_at < LINK_STOPPED;
+  }
+
+  // Inputs the game has waited for too long mean a lost player even in the room and with the link
+  // up; a player away from the room is lost once the direct link is silent too.
+  bool PeerLost(const std::string& id, Peer& peer, Clock::time_point now)
+  {
+    const bool link_alive = DirectLinkAlive(id, peer, now);
+    if (DirectInputsCome(id, now))
+      return false;
+    {
+      std::lock_guard lock(mutex);
+      if (input_silent.contains(id) && input_holds.contains(id))
+        return true;
+    }
+    return peer.presence.away_since && !link_alive;
+  }
+
+  // A player whose seat went while they were gone may not know: their game would wait on.
+  void TellSeatGone(const std::string& id, const Peer& peer)
+  {
+    if (joining)
+      return;
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: seat {} came back after their seat was given up: told so, for "
+                            "a fresh join",
+                   peer.slot + 1);
+    picojson::object d;
+    d["k"] = picojson::value("drop");
+    d["r"] = picojson::value("stalled");
+    d["gone"] = picojson::value(true);
+    SendTo(id, d);
+  }
+
   void CheckAwayPeers(Clock::time_point now)
   {
     if (!RoomRecovery())
@@ -4625,6 +6653,20 @@ struct RelayRoom::Impl
           input_holds.erase(hold);
         }
       }
+      const bool lost = peer.lost_until && now >= *peer.lost_until && PeerLost(id, peer, now);
+      if (lost)
+      {
+        loss = RoomLoss::HoldExpired;
+        std::lock_guard lock(mutex);
+        input_holds.erase(id);
+        input_silent.erase(id);
+        seat_gone_at[id] = now;
+        if (peer.drop_in_host)
+        {
+          host_away_until = now;
+          host_hold_until = now;
+        }
+      }
       if (loss == RoomLoss::None || peer.presence.suspended)
         continue;
       if (QueueRecovery())
@@ -4637,7 +6679,8 @@ struct RelayRoom::Impl
       const bool was_host = peer.drop_in_host;
       PeerRoomPresence presence = peer.presence;
       const bool local_room_away = peer.local_room_away;
-      presence.suspended = true;
+      // Still in the room (only their inputs stopped): no "back" will come, their next hello counts.
+      presence.suspended = !lost || presence.away_since.has_value();
       const std::string why = loss == RoomLoss::HoldExpired ? "room-hold-expired" : "room-away-silent";
       RoomNotice(fmt::format("room-away peer {} ended {}", slot + 1, why));
       ResetPeer(peers.find(id), why);
@@ -4655,6 +6698,138 @@ struct RelayRoom::Impl
                                [&](const LobbyParticipant& p) { return p.connection == id; });
   }
 
+  // The overlay's messages after the one other player left (`lost`: their connection went). Told
+  // before the game thread hears of it, so that nothing else says it too. A player who went for
+  // another reason (a desync, a stall) keeps that reason's texts. `wait_ms`: what is left of the
+  // wait for them, when the room holds their seat for less than all of it.
+  void SayPeerLeft(const std::string& id, const Peer& peer, bool lost, double wait_ms = 0)
+  {
+    // The launcher's chat says a leave too (not a lost connection: they may come back), once: the
+    // room's "leave" and the roster both come here. The game window may close before the overlay
+    // draws a frame.
+    constexpr auto LEFT_TOLD_ONCE = std::chrono::seconds(10);
+    bool in_chat = false;
+    if (!chat_off && !lost && (peer.announced || peer.presence.suspended || InMatch(id)))
+    {
+      const auto now = Now();
+      const auto told = left_told.find(id);
+      if (told != left_told.end() && now - told->second < LEFT_TOLD_ONCE)
+      {
+        in_chat = true;
+      }
+      else
+      {
+        ChatText name = CleanChatText(peer.name.substr(0, 256));
+        if (!name.valid || name.text.empty() || name.chars > 64)
+          name.text = fmt::format("Player {}", peer.slot + 1);
+        in_chat = Orca::Status::Ui(
+            "peer-left", picojson::value(picojson::object{
+                             {"slot", picojson::value(static_cast<double>(peer.slot))},
+                             {"name", picojson::value(name.text)}}).serialize());
+        if (in_chat)
+          left_told[id] = now;
+        NOTICE_LOG_FMT(NETPLAY, "Chat: seat {} left: the launcher {}", peer.slot + 1,
+                       in_chat ? "is told (peer-left)" : "is not told: none is listening");
+      }
+    }
+    if (doubles || (!peer.announced && !peer.presence.suspended && !InMatch(id)) ||
+        std::ranges::count_if(peers, [](const auto& p) { return p.second.announced; }) > 1)
+    {
+      return;
+    }
+    Orca::UX::SetEnd::Leaving leaving;
+    std::string room_queue;
+    bool local_players;
+    {
+      std::lock_guard lock(mutex);
+      room_queue = ReportQueue();
+      const bool over = set_done || set_over;
+      leaving.match = !match_id.empty() || over || casual_results > 0;
+      // The server waits out a lost connection even with a stall's claim in: they may come back.
+      leaving.decided = (finish_sent && !(lost && stall_claimed)) || !held_ends.empty() || over;
+      local_players = !my_co_seats.empty() || !peer.co_slots.empty();
+      if (const auto name = seat_names.find(seat); name != seat_names.end())
+        leaving.self = name->second;
+      if (const auto name = seat_names.find(peer.slot); name != seat_names.end())
+        leaving.opponent = name->second;
+    }
+    if (leaving.opponent.empty())
+      leaving.opponent = CleanName(peer.name);
+    leaving.lost = lost;
+    leaving.in_chat = in_chat;
+    leaving.wait_ms = wait_ms;
+    leaving.room = room_queue == "ranked" ? Orca::UX::SetEnd::LeaveRoom::Ranked :
+                   room_queue == "casual" ? Orca::UX::SetEnd::LeaveRoom::Casual :
+                                            Orca::UX::SetEnd::LeaveRoom::Friends;
+    const char* const other = local_players                 ? "more than two players" :
+                              !peer.bye.empty()              ? peer.bye.c_str() :
+                              lost && QueueRecovery()        ? "the room's own reconnect notice" :
+                              room_queue == "ranked" && leaving.match && !InMatch(id) ?
+                                                               "not a player of the match" :
+                                                               nullptr;
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: seat {} is gone: {}, {} room{}{}", peer.slot + 1,
+                   lost ? "their connection was lost" : "they left", room_queue,
+                   other ? "; no messages of the leave: " : "", other ? other : "");
+    if (!other)
+      Orca::UX::SetEnd::Current().PeerLeft(leaving, Orca::UX::SetEnd::NowMs());
+  }
+
+  // Friends' rooms keep an "away" player's session, and over the direct link the fight goes on:
+  // they are lost to this player only once their inputs stop too, and not if those come again. The
+  // room can hear of a dead connection late or never: inputs the game has waited for too long say
+  // it as well. The messages and the seat (CheckAwayPeers) end together, at lost_until. While this
+  // PC's own room connection is out it says nothing, and the seat ends the same way.
+  void SayLostPeers(Clock::time_point now)
+  {
+    if (!RoomRecovery() || QueueRecovery())
+      return;
+    for (auto& [id, peer] : peers)
+    {
+      if (peer.presence.suspended)
+        continue;
+      const auto deadline = peer.presence.Deadline();
+      if (!PeerLost(id, peer, now))
+      {
+        if (!peer.lost_until)
+          continue;
+        NOTICE_LOG_FMT(NETPLAY,
+                       "Orca room: seat {} is no longer lost ({}): their seat was held for {:.1f} s more",
+                       peer.slot + 1, deadline ? "their direct link is alive" : "they are back",
+                       std::chrono::duration<double>(*peer.lost_until - now).count());
+        peer.lost_until.reset();
+        if (std::exchange(peer.away_said, false))
+          Orca::UX::SetEnd::Current().OpponentBack(Orca::UX::SetEnd::NowMs());
+        continue;
+      }
+      if (!peer.lost_until)
+      {
+        peer.lost_until = now + LOST_PLAYER_HOLD;
+        if (deadline)
+          peer.lost_until = std::min(*peer.lost_until, *deadline);
+        bool silent;
+        {
+          std::lock_guard lock(mutex);
+          silent = input_silent.contains(id);
+          if (const auto hold = input_holds.find(id); hold != input_holds.end())
+            peer.lost_until = std::min(*peer.lost_until, hold->second);
+        }
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: seat {} is lost ({}{}): their seat is held for {:.1f} s",
+                       peer.slot + 1,
+                       peer.local_room_away ? "this PC's room connection is out" :
+                       deadline             ? "away from the room" :
+                                              "no word from the room",
+                       silent ? ", the game waits for their inputs" : ", the direct link is silent",
+                       std::chrono::duration<double>(*peer.lost_until - now).count());
+      }
+      const double left_ms =
+          std::chrono::duration<double, std::milli>(*peer.lost_until - now).count();
+      if (peer.away_said || peer.local_room_away || reconnect.since || left_ms <= 0)
+        continue;
+      peer.away_said = true;
+      SayPeerLeft(id, peer, true, left_ms);
+    }
+  }
+
   void OpponentGone(const std::string& id)
   {
     std::string room_queue;
@@ -4670,6 +6845,12 @@ struct RelayRoom::Impl
       FlushLobby();
       const auto player = std::ranges::find(match_participants, id, &LobbyParticipant::connection);
       const int left_team = player == match_participants.end() ? -1 : TeamOf(player->id);
+      // The set was already decided by its games: whoever leaves now, that stands.
+      if (!finish_sent && !held_ends.empty() && !verdicts_seen.contains(match_id + "/$final"))
+      {
+        const SetTally::End end = held_ends.begin()->second;
+        SendFinish(match_id, end.winner, end.why);
+      }
       if (!finish_sent && left_team >= 0)
         SendFinish(match_id, starts_sent.empty() && !ranked_sent ? "" : TeamId(1 - left_team),
                    starts_sent.empty() && !ranked_sent ? "unplayed" : "");
@@ -4935,7 +7116,7 @@ struct RelayRoom::Impl
     }
     if (!joining && !me.empty() && (my_seat != 0 || host != me))
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: this game's host got seat {} of a room hosted by {}",
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: this game's host got seat {} of a room hosted by {}",
                    my_seat + 1, host == me ? "it" : "someone else");
       if (QueueRecovery())
         EndRecovery("Your room seat changed while reconnecting");
@@ -4954,6 +7135,7 @@ struct RelayRoom::Impl
       if (p->second.announced || p->second.presence.suspended)
       {
         RoomNotice(fmt::format("room-leave peer {} ended roster-removed", p->second.slot + 1));
+        SayPeerLeft(p->first, p->second, false);
         EmitLeft(p->second, p->second.bye);
       }
       if (p->second.announced || p->second.presence.suspended ||
@@ -5063,12 +7245,113 @@ struct RelayRoom::Impl
     held_in.push_back({HoldUntil(held_in), std::move(text), receipt});
   }
 
+  // The room's reserved replay id for its next game. The servers send {"t":"replay","id","link"}
+  // when it changes and a top-level "replay":{"id","link"} object in every roster and welcome
+  // message (subspace-server.py Rooms.roster, doubles-rooms.py roster). "replayId" / "replayLink"
+  // (at the top or inside "room") are read as a fallback only; no server sends them. A message
+  // without any of the forms changes nothing; the latest pair is kept.
+  void NoteReplay(const picojson::object& m, const std::string& t)
+  {
+    const picojson::object* from = nullptr;
+    const char* id_key = "replayId";
+    const char* link_key = "replayLink";
+    const auto nested = m.find("replay");
+    if (t == "replay")
+    {
+      from = &m;
+      id_key = "id";
+      link_key = "link";
+    }
+    else if (nested != m.end() && nested->second.is<picojson::object>())
+    {
+      from = &nested->second.get<picojson::object>();
+      id_key = "id";
+      link_key = "link";
+    }
+    else if (nested != m.end())
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: WARNING: ignored the \"replay\" field of a '{}' message: "
+                              "it is not an object with an id and a link",
+                     t.substr(0, 80));
+      return;
+    }
+    else if (const auto top = m.find("replayId"); top != m.end())
+    {
+      from = &m;
+    }
+    else if (const auto room = m.find("room");
+             room != m.end() && room->second.is<picojson::object>() &&
+             room->second.get<picojson::object>().count("replayId"))
+    {
+      from = &room->second.get<picojson::object>();
+    }
+    if (!from)
+    {
+      if (t == "welcome")
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: the welcome names no replay id for the next game (a "
+                                "server without reserved replay ids)");
+      }
+      return;
+    }
+    const auto printable = [](const std::string& text) {
+      return std::ranges::all_of(text, [](unsigned char c) { return c > 0x20 && c < 0x7F; });
+    };
+    const auto shown = [](std::string text) {
+      text.resize(std::min<std::size_t>(text.size(), 80));
+      for (char& c : text)
+      {
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F)
+          c = ' ';
+      }
+      return text;
+    };
+    std::string id = Str(*from, id_key);
+    std::string link = Str(*from, link_key);
+    if (id.size() > 128 || !printable(id))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: WARNING: ignored a replay id that is not usable ('{}', {} "
+                              "bytes, in a '{}' message)",
+                     shown(id), id.size(), shown(t));
+      return;
+    }
+    if (!link.empty() && (id.empty() || link.size() > 512 || !printable(link) ||
+                          !(link.starts_with("https://") || link.starts_with("http://"))))
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: WARNING: the link of replay id '{}' is not usable and is "
+                              "not kept ('{}', {} bytes, in a '{}' message)",
+                     id, shown(link), link.size(), shown(t));
+      link.clear();
+    }
+    std::string old_id;
+    {
+      std::lock_guard lock(mutex);
+      if (replay_id == id && replay_link == link)
+        return;
+      old_id = std::exchange(replay_id, id);
+      replay_link = link;
+      // A change of the link alone, or from no id, replaces no id.
+      if (!old_id.empty() && old_id != id)
+        replay_id_before = old_id;
+    }
+    if (id.empty())
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: this room's next game has no replay id now (it was {}; "
+                              "from a '{}' message)",
+                     old_id.empty() ? "none" : old_id, shown(t));
+      return;
+    }
+    NOTICE_LOG_FMT(NETPLAY, "Orca room: this room's next game will be replay {} ({}); it was {}, "
+                            "from a '{}' message",
+                   id, link.empty() ? "no link" : link, old_id.empty() ? "none" : old_id, shown(t));
+  }
+
   void OnMessage(const std::string& text, const std::optional<ProbeReceipt>& receipt = std::nullopt)
   {
     picojson::value value;
     if (!Json::ParseJson(text, &value) || !value.is<picojson::object>())
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: ignored an unreadable message ({} bytes)", text.size());
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: ignored an unreadable message ({} bytes)", text.size());
       return;
     }
     auto& m = value.get<picojson::object>();
@@ -5087,8 +7370,21 @@ struct RelayRoom::Impl
       OnProbe(m, receipt.value_or(ProbeReceipt{Now(), {}, {}, {}}));
       return;
     }
+    // The feed's order is taken whatever the room's state: a takeover must not wait for a match.
+    if (t == "fd-role")
+    {
+      OnFeedRole(m);
+      return;
+    }
+    if (t == "fd-note")
+    {
+      OnFeedNote(m);
+      return;
+    }
     if (QueueRecovery() && State() == RoomState::Ended)
       return;
+    NoteReplay(m, t);
+    NoteFeed(m, t);
 
     if (t == "welcome")
     {
@@ -5206,10 +7502,13 @@ struct RelayRoom::Impl
           }
           const bool was_host = peer.drop_in_host;
           const bool resume = peer.resume_requested;
+          const bool seat_gone = peer.presence.suspended;
           if (!QueueRecovery() && !BackPeer(p->first, peer, Now()))
           {
             kept_session = false;
             ResetPeer(p);
+            if (seat_gone)
+              TellSeatGone(p->first, peer);
             peer.resume_requested = resume;
             last_hello = {};
           }
@@ -5339,6 +7638,9 @@ struct RelayRoom::Impl
           if (const auto p = peers.find(id); p != peers.end())
           {
             const auto now = Now();
+            // A friends' room's "away" is SayLostPeers's to say.
+            if (t == "leave" || (t == "away" && (!RoomRecovery() || QueueRecovery())))
+              SayPeerLeft(id, p->second, t == "away");
             if (!RoomRecovery())
             {
               if (t != "leave")
@@ -5363,6 +7665,7 @@ struct RelayRoom::Impl
               RoomNotice(fmt::format("room-away peer {} kept {}", p->second.slot + 1,
                                     DirectInputLive(LastDirectInput(id), now) ?
                                         "direct-inputs" : "waiting-input-timeout"));
+              SayLostPeers(now);
             }
             else if (t == "leave")
             {
@@ -5389,6 +7692,7 @@ struct RelayRoom::Impl
               p->second.resume_handled = false;
               const bool was_host = p->second.drop_in_host;
               const bool resume = p->second.resume_requested;
+              const bool seat_gone = p->second.presence.suspended;
               const bool keep = BackPeer(id, p->second, now);
               p->second.back_hello_pending = keep && p->second.announced;
               if (was_host)
@@ -5401,12 +7705,14 @@ struct RelayRoom::Impl
               if (!keep)
               {
                 ResetPeer(p);
+                if (seat_gone && !QueueRecovery())
+                  TellSeatGone(id, p->second);
                 p->second.resume_requested = resume;
                 last_hello = {};
               }
             }
           }
-          if ((t == "back" || t == "join") && InMatch(id))
+          if ((t == "back" || t == "join") && (InMatch(id) || peers.contains(id)))
             Orca::UX::SetEnd::Current().OpponentBack(Orca::UX::SetEnd::NowMs());
         }
       }
@@ -5498,7 +7804,7 @@ struct RelayRoom::Impl
           last_hello = {};
         }
       }
-      WARN_LOG_FMT(NETPLAY, "Orca room: {} refused: {}", Str(m, "action"), Str(m, "error"));
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: {} refused: {}", Str(m, "action"), Str(m, "error"));
       if (Str(m, "action") == "finish" && last_finish.find("\"void\":true") != std::string::npos &&
           finish_retries < FINISH_RETRIES)
       {
@@ -5560,7 +7866,7 @@ struct RelayRoom::Impl
         continue;
       }
       if (!std::exchange(co_malformed_logged, true))
-        WARN_LOG_FMT(NETPLAY, "Orca room: a co-seat packet for seat {} from seat {}",
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: a co-seat packet for seat {} from seat {}",
                      slot + 1, packet.seat + 1);
       return false;
     }
@@ -5572,7 +7878,7 @@ struct RelayRoom::Impl
     if (!DecodeDirectPacket(payload, slot, packet))
     {
       if (!std::exchange(direct_malformed_logged, true))
-        WARN_LOG_FMT(NETPLAY, "Orca room: a malformed direct packet from seat {}", slot + 1);
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: a malformed direct packet from seat {}", slot + 1);
       return false;
     }
     std::lock_guard lock(mutex);
@@ -5603,9 +7909,18 @@ struct RelayRoom::Impl
       if (!peer.drop_in_host || !joining)
         return;
       const std::string reason = Str(d, "r");
+      // The host gave this seat up while one of the two was out of the room (TellSeatGone).
+      const bool gone = d.count("gone") && d.at("gone").evaluate_as_boolean();
+      if (gone && (!RoomRecovery() || QueueRecovery() || !peer.announced))
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: the host gave this seat up; no session here to end");
+        return;
+      }
       bool recovery_drop;
       {
         std::lock_guard lock(mutex);
+        if (gone)
+          host_hold_until = Now() + ROOM_HOLD;  // for the fresh join
         recovery_drop = reason == "stalled" && queue == "private" && host_hold_until &&
                         Now() < *host_hold_until;
       }
@@ -5622,8 +7937,16 @@ struct RelayRoom::Impl
         peer.drop_in_host = true;
         peer.presence = presence;
         peer.presence.suspended = false;
-        peer.resume_requested = true;
-        peer.resume_id = fmt::format("{}-{}", run, ++resume_sequence);
+        {
+          // The old session's wait is over: its hold must not cut off the fresh join.
+          std::lock_guard lock(mutex);
+          input_holds.erase(id);
+          input_silent.erase(id);
+        }
+        // Local menus have no game to load: the next hello is enough.
+        peer.resume_requested = !(gone && Orca::LocalMenus());
+        if (peer.resume_requested)
+          peer.resume_id = fmt::format("{}-{}", run, ++resume_sequence);
         last_hello = {};
         RoomNotice("room-away host ended old-session-stalled waiting-back");
         return;
@@ -5642,7 +7965,7 @@ struct RelayRoom::Impl
       }
       if (keep_room)
       {
-        WARN_LOG_FMT(NETPLAY,
+        NOTICE_LOG_FMT(NETPLAY,
                      "Orca room: the host unplugged this player mid set ({}): the match "
                      "is void, and this game waits for the verdict",
                      reason);
@@ -5686,12 +8009,88 @@ struct RelayRoom::Impl
     }
     if (kind == "hello")
     {
+      const std::string their_settings = Str(d, "s");
+      const std::string our_settings = SettingsText();
       if (Str(d, "c") != options.compatibility)
       {
-        WARN_LOG_FMT(NETPLAY, "Orca room: {} runs a different Orca build or setup", id);
+        NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: {} runs a different Orca build or setup (key {} here {}; "
+                     "settings {} here {})",
+                     id, Str(d, "c"), options.compatibility,
+                     their_settings.empty() ? "(not sent: an older build)" : their_settings,
+                     our_settings);
         if (joining && id == host)
           End("Game window closed. Host is running a different Subspace version.", "room_mismatch");
         return;
+      }
+      {
+        // Once per peer: their switches next to ours. Host-only ones (hide, keepcode) may differ.
+        static std::mutex settings_mutex;
+        static std::set<std::string> settings_logged;
+        std::lock_guard settings_lock(settings_mutex);
+        if (settings_logged.insert(id + "|" + their_settings).second)
+        {
+          NOTICE_LOG_FMT(NETPLAY, "Orca room: {} settings {}, here {}{}", id,
+                         their_settings.empty() ? "(not sent)" : their_settings, our_settings,
+                         their_settings == our_settings ? "" : " (differ; host-only switches)");
+        }
+      }
+      {
+        // The menu mode (local or shared menus) must be the same on both PCs: one side would
+        // wait for a keyframe or an "init" the other never sends. Settings field "lm=0|1".
+        const auto menu_mode = [](const std::string& settings) -> std::optional<std::string> {
+          size_t at = 0;
+          while ((at = settings.find("lm=", at)) != std::string::npos)
+          {
+            if (at == 0 || settings[at - 1] == ' ')
+            {
+              const size_t from = at + 3;
+              const size_t end = std::min(settings.find(' ', from), settings.size());
+              const std::string value = settings.substr(from, end - from);
+              if (value == "0" || value == "1")
+                return value;
+              return std::nullopt;
+            }
+            at += 3;
+          }
+          return std::nullopt;
+        };
+        auto theirs = menu_mode(their_settings);
+        const auto ours = menu_mode(our_settings);
+        // A build from before the lm field sends settings without it and runs shared menus. With
+        // local menus here that is a mismatch. No settings at all (older still), or shared menus
+        // here, stays unchecked.
+        const bool assumed = !theirs && ours && *ours == "1" && !their_settings.empty() &&
+                             their_settings.find("lm=") == std::string::npos;
+        if (assumed)
+          theirs = "0";
+        const bool differ = theirs && ours && *theirs != *ours;
+        static std::mutex menu_mutex;
+        static std::set<std::string> menu_logged;
+        bool first = false;
+        {
+          std::lock_guard menu_lock(menu_mutex);
+          first = menu_logged.insert(id + "|" + theirs.value_or("-") + "|" + ours.value_or("-"))
+                      .second;
+        }
+        if (first || differ)
+        {
+          NOTICE_LOG_FMT(NETPLAY,
+                         "Orca room: menu mode: {} has lm={}, here lm={}: {} (joining {}, they "
+                         "are the host {})",
+                         id, assumed ? "0 (not sent, taken as shared menus: an older build)" :
+                                       theirs.value_or("(not sent)"),
+                         ours.value_or("(not set)"),
+                         differ ? "DIFFERENT menu modes" :
+                         theirs && ours ? "the same" : "can't compare, not checked",
+                         joining, id == host);
+        }
+        if (differ && joining && id == host)
+        {
+          End("Game window closed. Host chose a different menu mode (local or shared menus).",
+              "room_mismatch");
+          return;
+        }
       }
       const std::string their_run = Str(d, "run");
       const bool new_run = FriendsRecovery() && !peer.run.empty() && !their_run.empty() &&
@@ -5727,7 +8126,17 @@ struct RelayRoom::Impl
       peer.run = their_run;
       peer.resume_handled = peer.resume_handled || (!joining && resume);
       peer.direct = d.count("dl") && d.at("dl").is<double>() && d.at("dl").get<double>() == 1;
+      const bool heard_us_before = peer.heard_us;
       peer.heard_us = peer.heard_us || (d.count("r") && d.at("r").evaluate_as_boolean());
+      if (peer.heard_us && !heard_us_before)
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: seat {} has heard us (by hello)", peer.slot + 1);
+      // They have not heard that this side hears them: one hello with "r" more. That one carries
+      // "w" false, so it is not answered again.
+      if (peer.heard_us && d.count("w") && d.at("w").evaluate_as_boolean())
+      {
+        peer.hello_owed = true;
+        last_hello = {};
+      }
       peer.drop_in_host = d.count("h") && d.at("h").evaluate_as_boolean() && id == host;
       if (!peer.drop_in_host && d.count("ct"))
         peer.controls = ControlsFromHex(d.at("ct"));
@@ -5740,6 +8149,7 @@ struct RelayRoom::Impl
       {
         mirror_dirty = true;
         peer.announced = true;
+        left_told.erase(id);
         std::string room;
         {
           std::lock_guard lock(mutex);
@@ -5751,6 +8161,7 @@ struct RelayRoom::Impl
             {}, {}, peer.queue, false, peer.recovering_arrival,
             d.count("doubles") && d.at("doubles").is<bool>() && d.at("doubles").get<bool>()};
         event.co_seats = peer.co_slots;
+        Orca::UX::SetEnd::Current().PeerArrived(Orca::UX::SetEnd::NowMs());
         Emit(std::move(event));
         Publish();
       }
@@ -5766,6 +8177,40 @@ struct RelayRoom::Impl
           d.at("why").get<std::string>() == "fight")
         event.reason = "fight";
       Emit(std::move(event));
+      return;
+    }
+    if (kind == "ms")
+    {
+      const std::string type = Str(d, "y");
+      const auto match = Int(d, "m", 0, MAX_FRAME);
+      const bool body_ok = d.count("b") && d.at("b").is<std::string>() &&
+                           d.at("b").get<std::string>().size() <= MAX_SYNC_BODY;
+      std::lock_guard lock(mutex);
+      if (!peer.announced || !SyncTypeValid(type) || !match || !body_ok || sync_inbox.size() >= 64)
+      {
+        if (sync_refused++ < 10)
+        {
+          NOTICE_LOG_FMT(NETPLAY, "Orca room: match sync refused from seat {} ('{}', announced "
+                                  "{}, match {}, body {}, {} waiting)",
+                         peer.slot, type.substr(0, 16), peer.announced, match.has_value(), body_ok,
+                         sync_inbox.size());
+        }
+        return;
+      }
+      ++sync_received;
+      if (type != "pad")
+      {
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: match sync received: '{}' for match {}, {} bytes, "
+                                "from seat {} ({} received so far)",
+                       type, *match, d.at("b").get<std::string>().size(), peer.slot,
+                       sync_received);
+      }
+      sync_inbox.push_back({peer.slot, *match, type, d.at("b").get<std::string>()});
+      return;
+    }
+    if (kind == "chat")
+    {
+      OnChat(id, peer, d);
       return;
     }
     if (kind == "nm")
@@ -5790,7 +8235,7 @@ struct RelayRoom::Impl
       std::optional<KeyframeInfo> info = KeyframeOfferFromJson(d);
       if (!info)
       {
-        WARN_LOG_FMT(NETPLAY, "Orca room: ignored a malformed keyframe offer from the host");
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: ignored a malformed keyframe offer from the host");
         return;
       }
       peer.keyframe = *info;
@@ -5802,6 +8247,14 @@ struct RelayRoom::Impl
     {
       if (!direct_started || !direct_on.value_or(false) || !peer.announced || !peer.direct)
         return;
+      // A player offers a link only once they have heard this side (LinkPeers), and this side
+      // offers none without heard_us: their signal says what a hello with "r" would.
+      if (!peer.heard_us)
+      {
+        peer.heard_us = true;
+        NOTICE_LOG_FMT(NETPLAY, "Orca room: seat {} has heard us (by direct-link signal)",
+                       peer.slot + 1);
+      }
       if (!peer.linked)
       {
         direct->AddPeer(id, peer.slot);
@@ -5850,7 +8303,7 @@ struct RelayRoom::Impl
     Packet packet;
     if (!PacketFromJson(*packet_data, &packet) || packet.seat != peer.slot)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: a malformed packet from seat {}", peer.slot + 1);
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: a malformed packet from seat {}", peer.slot + 1);
       return;
     }
     {
@@ -5866,7 +8319,7 @@ struct RelayRoom::Impl
     std::lock_guard lock(mutex);
     if (inbox.size() >= MAX_INBOX)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: inbox full, dropping the {} oldest packets", MAX_INBOX / 2);
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: inbox full, dropping the {} oldest packets", MAX_INBOX / 2);
       inbox.erase(inbox.begin(), inbox.begin() + MAX_INBOX / 2);
       inbox_from.erase(inbox_from.begin(), inbox_from.begin() + MAX_INBOX / 2);
     }
@@ -5999,6 +8452,13 @@ std::vector<RoomTestSnapshot> TraceRoomForTest(const RoomOptions& options,
       reconnect_started = room.OnSocketClose(step.close_code,
                                             step.text.empty() ? "no reason given" : step.text);
       break;
+    case RoomTestStep::Kind::Chat:
+    {
+      const int counter = static_cast<int>(step.close_code);
+      if (const std::string why = owner.QueueChat(counter, step.text); !why.empty())
+        RelayRoom::Impl::ChatAnswer({counter}, false, why);
+      break;
+    }
     case RoomTestStep::Kind::RetryPeer:
       owner.RetryPeer(static_cast<int>(step.close_code));
       break;
@@ -6219,6 +8679,15 @@ bool RelayRoom::HoldInputSilence(Clock::time_point since, Clock::time_point now,
         return false;
       continue;
     }
+    // This wait is for a player whose seat is gone.
+    if (const auto gone = m_impl->seat_gone_at.find(id);
+        gone != m_impl->seat_gone_at.end() && since < gone->second)
+      return false;
+    const auto back = m_impl->room_back_at.find(id);
+    const auto waiting_since =
+        back == m_impl->room_back_at.end() ? since : std::max(since, back->second);
+    if (now - waiting_since >= PEER_SILENCE_LIMIT)
+      m_impl->input_silent.insert(id);
     if (!m_impl->input_holds.contains(id) && now >= since + ROOM_HOLD)
       return false;
     const auto [hold, inserted] = m_impl->input_holds.try_emplace(id, since + ROOM_HOLD);
@@ -6255,6 +8724,12 @@ bool RelayRoom::FreshTicket(bool fresh, std::string* ticket, std::string* store_
   return m_impl->FreshTicket(fresh, ticket, store_url, error);
 }
 
+std::string RelayRoom::HeldTicket() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->current_ticket;
+}
+
 void RelayRoom::DropPeer(int seat, const std::string& reason)
 {
   std::lock_guard lock(m_impl->mutex);
@@ -6271,6 +8746,45 @@ void RelayRoom::HoldJoins(bool holding, bool fight)
   m_impl->holding = holding;
   m_impl->holding_for_fight = fight;
   m_impl->hold_told = false;
+}
+
+bool RelayRoom::SendSync(const SyncMessage& message)
+{
+  std::lock_guard lock(m_impl->mutex);
+  if (!SyncTypeValid(message.type) || message.body.size() > MAX_SYNC_BODY || message.match < 0 ||
+      m_impl->pending_sync.size() >= 64)
+  {
+    return false;
+  }
+  m_impl->pending_sync.push_back(message);
+  return true;
+}
+
+std::vector<SyncMessage> RelayRoom::TakeSyncMessages()
+{
+  std::lock_guard lock(m_impl->mutex);
+  return std::exchange(m_impl->sync_inbox, {});
+}
+
+std::string RelayRoom::QueueChat(int counter, const std::string& text, bool test)
+{
+  const ChatText clean = CleanChatText(text.substr(0, CHAT_MAX_RAW + 1));
+  if (text.size() > CHAT_MAX_RAW)
+    return "too-long";
+  if (!clean.valid || clean.text.empty())
+    return "not-text";
+  if (clean.chars > CHAT_MAX_CHARS || clean.text.size() > CHAT_MAX_BYTES)
+    return "too-long";
+  const auto now = m_impl->Now();
+  std::lock_guard lock(m_impl->mutex);
+  if (!m_impl->chat_open)
+    return "no-room";
+  if (m_impl->chat_out.size() >= CHAT_QUEUE || (!test && !m_impl->chat_accept.Allow(now)))
+    return "too-fast";
+  m_impl->chat_out.push_back({counter, clean.text, clean.chars, now, test});
+  NOTICE_LOG_FMT(NETPLAY, "Chat: a line of {} character(s) waits to be sent ({} waiting)",
+                 clean.chars, m_impl->chat_out.size());
+  return {};
 }
 
 void RelayRoom::BroadcastNames(const std::vector<KeyframeInfo::Name>& names, int version)
@@ -6518,6 +9032,36 @@ std::string RelayRoom::Queue() const
   return m_impl->queue;
 }
 
+std::string RelayRoom::MatchId() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->match_id.empty() ? m_impl->last_match_id : m_impl->match_id;
+}
+
+std::string RelayRoom::ReplayId() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->replay_id;
+}
+
+std::string RelayRoom::ReplayLink() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->replay_link;
+}
+
+std::string RelayRoom::ReplayIdBefore() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->replay_id_before;
+}
+
+std::string RelayRoom::Site() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->site;
+}
+
 std::string RelayRoom::PlayQueue() const
 {
   std::lock_guard lock(m_impl->mutex);
@@ -6573,6 +9117,19 @@ void RelayRoom::ReportGameStart(int start)
     m_impl->reports.push_back({std::move(report), Clock::now(), true});
 }
 
+void RelayRoom::ReportSetEnd(int start, int set_done, int set_winner_seat)
+{
+  if (start < 0)
+    return;
+  GameReport report;
+  report.start = start;
+  report.set_done = set_done;
+  report.set_winner_seat = set_winner_seat;
+  std::lock_guard lock(m_impl->mutex);
+  if (m_impl->reports.size() < 16)
+    m_impl->reports.push_back({std::move(report), Clock::now(), false, true});
+}
+
 void RelayRoom::ReportDesync()
 {
   std::lock_guard lock(m_impl->mutex);
@@ -6614,11 +9171,107 @@ void RelayRoom::SendReplayStream(const std::vector<u8>& bytes)
   if (m_impl->replay_text_bytes + text.size() > (4u << 20))
   {
     if (!std::exchange(m_impl->replay_dropped, true))
-      WARN_LOG_FMT(NETPLAY, "Orca room: the replay stream fell 4 MB behind; dropping it");
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: the replay stream fell 4 MB behind; dropping it");
     return;
   }
   m_impl->replay_text_bytes += text.size();
   m_impl->replay_texts.push_back(std::move(text));
+}
+
+bool RelayRoom::SendFeedBlock(const std::vector<u8>& block)
+{
+  constexpr size_t TEXT_LIMIT = 60000;
+  constexpr size_t QUEUE_CAP = 2u << 20;
+  constexpr size_t QUEUE_DEEP = 256 * 1024;
+  constexpr u32 TAG_HEAD = 0x48454144;
+  if (block.size() < 12)
+    return false;
+  const u32 tag = (u32(block[0]) << 24) | (u32(block[1]) << 16) | (u32(block[2]) << 8) | block[3];
+  // 17 characters around the base64.
+  const size_t text_size = 17 + (block.size() + 2) / 3 * 4;
+  if (text_size >= TEXT_LIMIT)
+  {
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed: refused a block of {} bytes (tag {:08x}): its message would "
+                   "be {} characters, the limit is {}",
+                   block.size(), tag, text_size, TEXT_LIMIT);
+    return false;
+  }
+  std::string text = R"({"t":"fd","b":")" + EncodeInlineKeyframe(block) + R"("})";
+  std::lock_guard lock(m_impl->mutex);
+  if (tag == TAG_HEAD)
+  {
+    if (m_impl->feed_dropped)
+    {
+      NOTICE_LOG_FMT(NETPLAY,
+                     "Orca room: feed: a new feed starts; sending is on again ({} blocks {} "
+                     "characters of older feeds still waiting)",
+                     m_impl->feed_texts.size(), m_impl->feed_text_bytes);
+    }
+    m_impl->feed_dropped = false;
+    m_impl->feed_queued = 0;
+    ++m_impl->feed_number;
+  }
+  if (m_impl->feed_dropped)
+    return false;
+  // Blocks queued again after a reconnect (at most one more QUEUE_CAP) don't count to the cap.
+  if (m_impl->feed_text_bytes - std::min(m_impl->feed_again_bytes, m_impl->feed_text_bytes) +
+          text.size() > QUEUE_CAP)
+  {
+    m_impl->feed_dropped = true;
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed {}: {} blocks {} characters are waiting to be sent (cap {}); "
+                   "this feed stops here after {} blocks queued, {} blocks sent in all, {} failed "
+                   "tries; the next feed starts sending again",
+                   m_impl->feed_number, m_impl->feed_texts.size(), m_impl->feed_text_bytes,
+                   QUEUE_CAP, m_impl->feed_queued, m_impl->feed_total_sent,
+                   m_impl->feed_send_failures);
+    return false;
+  }
+  m_impl->feed_text_bytes += text.size();
+  ++m_impl->feed_queued;
+  m_impl->feed_texts.push_back({std::move(text), tag, block.size()});
+  if (m_impl->feed_text_bytes > QUEUE_DEEP && !std::exchange(m_impl->feed_deep_logged, true))
+  {
+    NOTICE_LOG_FMT(NETPLAY,
+                   "Orca room: feed {}: the queue passed 256 KiB: {} blocks {} characters waiting "
+                   "(cap {}); {} blocks sent in all, {} failed tries",
+                   m_impl->feed_number, m_impl->feed_texts.size(), m_impl->feed_text_bytes,
+                   QUEUE_CAP, m_impl->feed_total_sent, m_impl->feed_send_failures);
+  }
+  return true;
+}
+
+bool RelayRoom::FeedAccept() const
+{
+  return m_impl->feed_accept && m_impl->feed_v >= 2;
+}
+
+bool RelayRoom::FeedV2() const
+{
+  return FeedAccept() && Orca::UX::ReplayCapture::FeedRoomSwitch() != 1;
+}
+
+void RelayRoom::FeedOpen(const std::string& u, int n, const std::string& key,
+                         const std::vector<u8>& head)
+{
+  std::lock_guard lock(m_impl->mutex);
+  // The room thread takes these within a Tick; more than a few waiting means it is gone.
+  if (m_impl->feed2_in.size() >= 4)
+    m_impl->feed2_in.pop_front();
+  m_impl->feed2_in.push_back({u, n, key, head});
+}
+
+void RelayRoom::FeedClosed(const std::string&, int)
+{
+  // The end itself is in ReplayCapture's shadow; the room thread looks at it on its next Tick.
+  m_impl->feed2_poke = true;
+}
+
+bool RelayRoom::QueueKnown() const
+{
+  std::lock_guard lock(m_impl->mutex);
+  return m_impl->queue_known;
 }
 
 void RelayRoom::SendReplayPacked(const std::vector<std::vector<u8>>& pieces, int frames)
@@ -6633,7 +9286,7 @@ void RelayRoom::SendReplayPacked(const std::vector<std::vector<u8>>& pieces, int
     packed_bytes += piece.size();
     if (packed_bytes > REPLAY_PACKED_MAX)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca room: packed replay exceeds 1 MiB; skipping it");
+      NOTICE_LOG_FMT(NETPLAY, "Orca room: packed replay exceeds 1 MiB; skipping it");
       return;
     }
   }
@@ -6733,6 +9386,7 @@ std::vector<Packet> RelayRoom::Receive()
       if (packet.first_frame + static_cast<int>(packet.pads.size()) > through + 1)
       {
         m_impl->input_holds.erase(id->second);
+        m_impl->input_silent.erase(id->second);
         m_impl->pending_room_notices.push_back(
             fmt::format("room-back peer {} kept buffered-inputs", packet.seat + 1));
       }

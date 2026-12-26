@@ -9,6 +9,7 @@
 #include <picojson.h>
 
 #include "Common/Logging/Log.h"
+#include "Core/Orca/Local/FeedBridge.h"
 #include "Core/Orca/SafeJson.h"
 
 namespace Orca::Local
@@ -31,8 +32,160 @@ std::vector<u8> Bytes(const std::string& text)
 }
 }  // namespace
 
-RoomServer::RoomServer(Sink& sink) : m_sink(sink)
+struct RoomServer::Door
 {
+  std::mutex mutex;
+  RoomServer* server = nullptr;
+};
+
+// What the public match server says, for the room that opened this bridge only.
+class RoomServer::BridgeEvents final : public FeedBridge::Listener
+{
+public:
+  BridgeEvents(std::shared_ptr<Door> door, u32 run) : m_door(std::move(door)), m_run(run) {}
+
+  void Replay(const std::string& id, const std::string& link) override
+  {
+    With([&](RoomServer& server) { server.OnPublicReplayLocked(id, link); });
+  }
+  void Feed(const std::string& feed) override
+  {
+    With([&](RoomServer& server) { server.OnPublicFeedLocked(feed); });
+  }
+  void Tickets(const std::map<int, std::string>& tickets) override
+  {
+    With([&](RoomServer& server) { server.OnPublicTicketsLocked(tickets); });
+  }
+  void To(int seat, const std::string& text) override
+  {
+    With([&](RoomServer& server) { server.OnPublicToLocked(seat, text); });
+  }
+  void Down() override
+  {
+    With([](RoomServer& server) { server.m_public_feed.clear(); });
+  }
+
+private:
+  template <typename F>
+  void With(const F& run)
+  {
+    std::lock_guard lock(m_door->mutex);
+    RoomServer* const server = m_door->server;
+    if (server && server->m_bridge && server->m_bridge_run == m_run)
+      run(*server);
+  }
+
+  const std::shared_ptr<Door> m_door;
+  const u32 m_run;
+};
+
+RoomServer::RoomServer(Sink& sink)
+    : m_sink(sink), m_door(std::make_shared<Door>()), m_mutex(m_door->mutex)
+{
+  m_door->server = this;
+}
+
+RoomServer::~RoomServer()
+{
+  std::lock_guard lock(m_mutex);
+  m_door->server = nullptr;
+  m_bridge.reset();
+}
+
+void RoomServer::SetPublic(const std::string& site, bool is_private, int tournament)
+{
+  std::lock_guard lock(m_mutex);
+  m_public_site = site;
+  m_public_tournament = tournament == 3 || tournament == 5 ? tournament : 0;
+  // Tournament rooms are always listed.
+  m_public_private = is_private && m_public_tournament == 0;
+}
+
+void RoomServer::ClearPublicLocked()
+{
+  m_bridge.reset();
+  m_public_replay.clear();
+  m_public_feed.clear();
+  m_public_tickets.clear();
+}
+
+void RoomServer::OpenBridgeLocked()
+{
+  ClearPublicLocked();
+  if (m_public_site.empty())
+    return;
+  std::vector<FeedBridge::Player> players;
+  for (const auto& [pid, seat] : m_launched)
+    players.push_back({seat.seat, seat.name});
+  m_bridge = std::make_unique<FeedBridge>(
+      FeedBridge::Options{m_public_site, m_public_private, m_public_tournament, m_code,
+                          m_host_port},
+      std::move(players), std::make_shared<BridgeEvents>(m_door, ++m_bridge_run));
+}
+
+// The seats changed: a freed seat's ticket goes with its player.
+void RoomServer::BridgeSeatsLocked()
+{
+  std::vector<FeedBridge::Player> players;
+  std::set<int> used;
+  for (const auto& [pid, seat] : m_launched)
+  {
+    players.push_back({seat.seat, seat.name});
+    used.insert(seat.seat);
+  }
+  std::erase_if(m_public_tickets, [&](const auto& entry) { return !used.contains(entry.first); });
+  if (m_bridge)
+    m_bridge->Seats(std::move(players));
+}
+
+void RoomServer::SendPublicLocked(u8 pid)
+{
+  const auto launched = m_launched.find(pid);
+  if (launched == m_launched.end() || !m_sockets.contains(pid))
+    return;
+  if (const auto it = m_public_tickets.find(launched->second.seat); it != m_public_tickets.end())
+    m_sink.Public(pid, m_code, m_public_site, it->second);
+}
+
+void RoomServer::OnPublicReplayLocked(const std::string& id, const std::string& link)
+{
+  const std::string replay = Json({{"id", picojson::value(id)}, {"link", picojson::value(link)}});
+  if (replay == m_public_replay)
+    return;
+  m_public_replay = replay;
+  const std::string text = Json({{"t", picojson::value("replay")},
+                                 {"id", picojson::value(id)},
+                                 {"link", picojson::value(link)}});
+  for (const auto& [pid, conn] : m_sockets)
+    m_sink.Text(pid, conn, text);
+}
+
+void RoomServer::OnPublicFeedLocked(const std::string& feed)
+{
+  m_public_feed = feed;
+  for (const auto& [pid, conn] : m_sockets)
+    m_sink.Text(pid, conn, R"({"t":"feed","feed":)" + feed + "}");
+}
+
+void RoomServer::OnPublicTicketsLocked(const std::map<int, std::string>& tickets)
+{
+  for (const auto& [pid, seat] : m_launched)
+  {
+    const auto it = tickets.find(seat.seat);
+    if (it == tickets.end() || m_public_tickets[seat.seat] == it->second)
+      continue;
+    m_public_tickets[seat.seat] = it->second;
+    SendPublicLocked(pid);
+  }
+}
+
+void RoomServer::OnPublicToLocked(int seat, const std::string& text)
+{
+  for (const auto& [pid, conn] : m_sockets)
+  {
+    if (m_launched.contains(pid) && m_launched.at(pid).seat == seat)
+      m_sink.Text(pid, conn, text);
+  }
 }
 
 int RoomServer::Start(const std::vector<Player>& players, int host_port)
@@ -106,6 +259,7 @@ int RoomServer::Start(const std::vector<Player>& players, int host_port)
       m_pending.push_back(players[i].pid);
     NOTICE_LOG_FMT(NETPLAY, "Orca local room {}: {} players{}", m_code, count,
                    m_doubles ? " (four-seat room)" : "");
+    OpenBridgeLocked();
     LaunchLocked(host, false);
     return static_cast<int>(count);
   }
@@ -138,6 +292,8 @@ int RoomServer::Start(const std::vector<Player>& players, int host_port)
     else
       m_pending.push_back(player.pid);
   }
+  if (added > 0)
+    BridgeSeatsLocked();
   if (added == 0 && two_seat_refused)
   {
     NOTICE_LOG_FMT(NETPLAY, "Orca local room {}: two-seat room, another player refused", m_code);
@@ -230,7 +386,7 @@ void RoomServer::StreamFromHostLocked(const std::string& text, const std::string
     return;
   if (m_stream_bytes + text.size() > MAX_WATCH_STREAM_BYTES)
   {
-    WARN_LOG_FMT(NETPLAY, "Orca local room {}: the watch stream is over {} MiB; watching ends",
+    NOTICE_LOG_FMT(NETPLAY, "Orca local room {}: the watch stream is over {} MiB; watching ends",
                  m_code, MAX_WATCH_STREAM_BYTES >> 20);
     m_stream.clear();
     m_stream_bytes = 0;
@@ -269,8 +425,10 @@ void RoomServer::StopLocked()
 {
   if (!m_running)
     return;
+  ClearPublicLocked();
+  NOTICE_LOG_FMT(NETPLAY, "Orca local room {}: over; {} games are told", m_code, m_sockets.size());
   for (const auto& [pid, conn] : m_sockets)
-    m_sink.Closed(pid, conn);
+    m_sink.RoomOver(pid, conn);
   for (const auto& [pid, conn] : m_watchers)
   {
     m_sink.Text(pid, conn, R"({"t":"end"})");
@@ -344,7 +502,15 @@ std::string RoomServer::RosterLocked(u8 local, const std::string& kind, u8 chang
       {"players", picojson::value(players)},
       {"participants", picojson::value(participants)},
   };
-  return Json(result);
+  std::string text = Json(result);
+  // The next game's replay and the feed, as an online room's server says them.
+  const auto add = [&text](const char* name, const std::string& value) {
+    if (!value.empty())
+      text.replace(text.size() - 1, 1, std::string(",\"") + name + "\":" + value + "}");
+  };
+  add("replay", m_public_replay);
+  add("feed", m_public_feed);
+  return text;
 }
 
 void RoomServer::SendOthersLocked(u8 except, const std::string& text)
@@ -401,8 +567,9 @@ void RoomServer::Open(u8 pid, u32 conn, const std::string& room, const std::stri
   m_sink.OpenResult(pid, conn, 101, "");
   m_sink.Text(pid, conn, RosterLocked(pid, "welcome", 0, false));
   RosterToOthersLocked(pid, returning ? "back" : "join", false);
-  INFO_LOG_FMT(NETPLAY, "Orca local room {}: player {} {} (seat {})", m_code, pid,
+  NOTICE_LOG_FMT(NETPLAY, "Orca local room {}: player {} {} (seat {})", m_code, pid,
                returning ? "is back" : "is in", m_launched.at(pid).seat + 1);
+  SendPublicLocked(pid);
 
   // The host is in: now its friends may come.
   if (m_launched.at(pid).seat == 0 && !m_pending.empty())
@@ -483,6 +650,12 @@ void RoomServer::Text(u8 pid, u32 conn, const std::string& text)
       return;
     StreamFromHostLocked(text, encoded->get<std::string>());
   }
+  else if (t == "fd" || t == "fs")
+  {
+    // The live feed of a seat's game, for the public match server.
+    if (m_bridge && m_launched.contains(pid))
+      m_bridge->From(m_launched.at(pid).seat, message);
+  }
   else if (t == "local-add" || t == "local-remove")
   {
     // Second players on one machine need the desktop app's seat controls; refused, as a room
@@ -526,6 +699,7 @@ void RoomServer::ForgetLocked(u8 pid)
   m_joined.erase(pid);
   m_away.erase(pid);
   m_pending.erase(std::remove(m_pending.begin(), m_pending.end(), pid), m_pending.end());
+  BridgeSeatsLocked();
 }
 
 void RoomServer::Close(u8 pid, u32 conn)
@@ -544,6 +718,8 @@ void RoomServer::Close(u8 pid, u32 conn)
   // A socket lost without a leave: the seat is held and the others hear the player is away.
   if (m_running && m_members.contains(pid))
   {
+    if (m_bridge && m_launched.contains(pid))
+      m_bridge->Gone(m_launched.at(pid).seat);
     m_away.insert(pid);
     RosterToOthersLocked(pid, "away", true);
   }
@@ -569,6 +745,7 @@ void RoomServer::PlayerLeftLobby(u8 pid)
   m_launched.erase(pid);
   m_pending.erase(std::remove(m_pending.begin(), m_pending.end(), pid), m_pending.end());
   m_joined.erase(pid);
+  BridgeSeatsLocked();
 }
 
 void RoomServer::KfPut(u8 pid, u32 req, const std::string& room, const std::string& id,

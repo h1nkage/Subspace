@@ -19,6 +19,7 @@
 #include "Common/Logging/Log.h"
 #include "Core/Config/NetplaySettings.h"
 #include "Core/Orca/Local/LocalProto.h"
+#include "Core/Orca/Local/ReplayForward.h"
 #include "Core/Orca/SafeJson.h"
 
 namespace Orca::Local
@@ -31,6 +32,7 @@ constexpr size_t MAX_HEADER_BYTES = 16 * 1024;
 constexpr size_t MAX_FRAME_BYTES = MAX_TEXT_BYTES;
 // The engine opens one room socket and a few store requests at a time.
 constexpr size_t MAX_CONNECTIONS = 32;
+constexpr std::string_view REPLAYS = "/api/replays/";
 
 std::string Base64(const u8* data, size_t size)
 {
@@ -85,6 +87,24 @@ std::string PercentDecode(const std::string& text)
   return out;
 }
 
+// The value of `name` in a query, decoded; empty when it is not there.
+std::string QueryValue(const std::string& query, const std::string& name)
+{
+  std::string value;
+  size_t start = 0;
+  while (start <= query.size())
+  {
+    const size_t end = query.find('&', start);
+    const std::string pair = query.substr(start, end == std::string::npos ? end : end - start);
+    if (pair.starts_with(name + "="))
+      value = PercentDecode(pair.substr(name.size() + 1));
+    if (end == std::string::npos)
+      break;
+    start = end + 1;
+  }
+  return value;
+}
+
 const char* Reason(u16 status)
 {
   switch (status)
@@ -95,6 +115,8 @@ const char* Reason(u16 status)
     return "Switching Protocols";
   case 200:
     return "OK";
+  case 201:
+    return "Created";
   case 400:
     return "Bad Request";
   case 403:
@@ -107,8 +129,12 @@ const char* Reason(u16 status)
     return "Length Required";
   case 413:
     return "Payload Too Large";
+  case 429:
+    return "Too Many Requests";
   case 431:
     return "Request Header Fields Too Large";
+  case 502:
+    return "Bad Gateway";
   case 503:
     return "Service Unavailable";
   default:
@@ -176,6 +202,8 @@ struct Gateway::Conn
     WebSocket,
     // A keyframe request is with the lobby host.
     WaitingStore,
+    // A replay upload is with the public match server.
+    WaitingReplay,
   };
 
   u32 id = 0;
@@ -235,6 +263,23 @@ Gateway::~Gateway()
   Stop();
 }
 
+void Gateway::SetPublicSite(const std::string& site)
+{
+  m_forward = std::make_unique<ReplayForward>(
+      site, [this](u32 id, u16 status, const std::string& body) { OnReplayAnswer(id, status, body); });
+}
+
+void Gateway::OnPublic(const std::string& room, const std::string& site, const std::string& ticket)
+{
+  if (m_forward && room == m_room)
+    m_forward->SetTicket(site, ticket);
+}
+
+std::string Gateway::ReplaySite() const
+{
+  return m_forward ? m_forward->Site() : std::string();
+}
+
 std::string Gateway::Site() const
 {
   return fmt::format("http://127.0.0.1:{}", m_port);
@@ -251,7 +296,7 @@ bool Gateway::Start(std::string* error)
   m_port = m_listener->socket.getLocalPort();
   m_stop = false;
   m_thread = std::thread([this] { Run(); });
-  INFO_LOG_FMT(NETPLAY, "Orca local room: gateway for room {} on {}", m_room, Site());
+  NOTICE_LOG_FMT(NETPLAY, "Orca local room: gateway for room {} on {}", m_room, Site());
   return true;
 }
 
@@ -261,6 +306,8 @@ void Gateway::Stop()
   if (m_thread.joinable())
     m_thread.join();
   m_listener->socket.close();
+  if (m_forward)
+    m_forward->Stop();
   std::map<u32, std::shared_ptr<Conn>> conns;
   {
     std::lock_guard lock(m_conns_mutex);
@@ -440,7 +487,7 @@ void Gateway::HandleHttp(const std::shared_ptr<Conn>& conn)
     }
     length = std::stoull(text);
   }
-  if (length > MAX_KF_BYTES)
+  if (length > (target.starts_with(REPLAYS) ? ReplayForward::MAX_BODY : MAX_KF_BYTES))
   {
     conn->WriteAndClose(JsonResponse(413, R"({"code":"too_large"})"));
     return;
@@ -504,18 +551,7 @@ void Gateway::Route(const std::shared_ptr<Conn>& conn, const std::string& method
   if (method == "GET" && path.starts_with("/room/"))
   {
     const std::string code = path.substr(6);
-    std::string ticket;
-    size_t start = 0;
-    while (start <= query.size())
-    {
-      const size_t end = query.find('&', start);
-      const std::string pair = query.substr(start, end == std::string::npos ? end : end - start);
-      if (pair.starts_with("ticket="))
-        ticket = PercentDecode(pair.substr(7));
-      if (end == std::string::npos)
-        break;
-      start = end + 1;
-    }
+    const std::string ticket = QueryValue(query, "ticket");
     const std::string key = header("sec-websocket-key");
     if (Lower(header("upgrade")) != "websocket" || key.empty())
     {
@@ -558,6 +594,26 @@ void Gateway::Route(const std::shared_ptr<Conn>& conn, const std::string& method
       m_backend.KfGet(conn->id, code, id);
     else
       m_backend.KfDelete(conn->id, code, id);
+    return;
+  }
+
+  // A game's replay. Without an upload ticket: 404 below, as for anything unknown.
+  if (method == "PUT" && path.starts_with(REPLAYS) && !ReplaySite().empty())
+  {
+    if (QueryValue(query, "ticket") != m_ticket)
+    {
+      NOTICE_LOG_FMT(NETPLAY, "Replay forward: an upload refused here (403): a wrong ticket");
+      conn->WriteAndClose(JsonResponse(403, R"({"error":"forbidden"})"));
+      return;
+    }
+    const std::string rest = path.substr(REPLAYS.size());
+    const size_t slash = rest.find('/');
+    const std::string match = rest.substr(0, slash);
+    const std::string game = slash == std::string::npos ? "" : rest.substr(slash + 1);
+    // Set first: the answer can come before Put returns.
+    conn->state = Conn::State::WaitingReplay;
+    if (const u16 refused = m_forward->Put(conn->id, match, game, std::move(body)); refused != 0)
+      conn->WriteAndClose(JsonResponse(refused, R"({"error":"refused"})"));
     return;
   }
 
@@ -717,16 +773,27 @@ void Gateway::FlushPongs()
   }
 }
 
-void Gateway::OnClosed(u32 id)
+void Gateway::OnClosed(u32 id, bool over)
 {
   const auto conn = Find(id);
   if (!conn)
     return;
   conn->room_told = true;  // the room closed it
   if (conn->state == Conn::State::WebSocket)
-    conn->WriteAndClose(WebSocketFrame(8, std::string("\x03\xE8", 2)));  // 1000
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Orca gateway: the room closed this game's connection{}",
+                   over ? "; the room is over" : "");
+    conn->WriteAndClose(WebSocketFrame(8, std::string(over ? "\x0F\xA5" : "\x03\xE8", 2)));  // 4005 : 1000
+  }
   else
     conn->Kill();
+}
+
+void Gateway::OnReplayAnswer(u32 id, u16 status, const std::string& body)
+{
+  const auto conn = Find(id);
+  if (conn && conn->state == Conn::State::WaitingReplay)
+    conn->WriteAndClose(JsonResponse(status, body));
 }
 
 void Gateway::OnKfResult(u32 req, u16 status, std::vector<u8> body)

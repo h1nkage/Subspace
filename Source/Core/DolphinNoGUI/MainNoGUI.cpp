@@ -647,6 +647,8 @@ static int Run(const int argc, char* argv[], const Embed::Options& embed)
   UICommon::SetUserDirectory(user_directory);
   UICommon::CreateDirectories();
   UICommon::Init();
+  // The window above was made before the settings were read: give it the saved size and fullscreen.
+  s_platform->ApplySavedWindow();
   Orca::BootPhase::LogPending();
   Config::SetCurrent(Config::GFX_SHOW_FPS, false);
   // When embedded, turn on the netplay and rollback logs at INFO so a player's bug report shows
@@ -665,6 +667,17 @@ static int Run(const int argc, char* argv[], const Embed::Options& embed)
     auto* const logs = Common::Log::LogManager::GetInstance();
     logs->SetEnable(Common::Log::LogType::NETPLAY, true);
     logs->SetEnable(Common::Log::LogType::ROLLBACK, true);
+  }
+  // ApplySavedWindow's line, now that the NETPLAY log is on (a new user folder has it off until
+  // here).
+  s_platform->LogSavedWindow();
+  // Gameplay-only rollback tests: the game's own console prints (OSReport through the EXI UART),
+  // such as gfHeapManager's "Heap(...) has allocated block" at a scene change.
+  if (Orca::SessionActive() && Orca::GameplayRollback())
+  {
+    auto* const logs = Common::Log::LogManager::GetInstance();
+    logs->SetEnable(Common::Log::LogType::OSREPORT, true);
+    logs->SetEnable(Common::Log::LogType::OSREPORT_HLE, true);
   }
 #ifdef ORCA_MACOS_BUNDLE
   // Until the player has their own mapping, port 1 uses the keyboard and the first SDL gamepad

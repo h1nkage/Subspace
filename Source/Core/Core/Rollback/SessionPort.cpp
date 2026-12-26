@@ -63,6 +63,7 @@ bool RingPort::Save(int frame)
   const bool allocated = m_ring.Save(m_system, frame);
   double ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  Rollback::GapAddMs(Rollback::GapCause::SnapshotSave, ms);
   if (Diag::SnapTime())
     Diag::AddPortSave(ms);
   if (!allocated)
@@ -78,14 +79,23 @@ bool RingPort::Save(int frame)
 bool RingPort::Load(int frame)
 {
   if (!m_resimulating && !m_reference_before_load)
+  {
     m_reference_before_load = m_system.GetCoreTiming().GetThrottleReference();
+    m_ticks_before_load = static_cast<s64>(m_system.GetCoreTiming().GetTicks());
+    m_region_load = false;
+  }
   m_saved_since_run = -1;
+  ++m_loads;
   const auto start = std::chrono::steady_clock::now();
   const bool loaded = m_ring.Load(m_system, frame);
-  if (Diag::SnapTime())
+  m_region_load = m_region_load || m_ring.LastLoadWasRegion();
+  if (Diag::SnapTime() || Rollback::GapTimeOn())
   {
-    Diag::AddPortLoad(
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    Rollback::GapAddMs(Rollback::GapCause::RollbackLoad, ms);
+    if (Diag::SnapTime())
+      Diag::AddPortLoad(ms);
   }
   return loaded;
 }
@@ -96,6 +106,7 @@ void RingPort::SetPads(int frame, const Orca::Net::Pads& pads)
   for (std::size_t seat = 0; seat < pads.size(); ++seat)
     m_pads[Orca::Online::SeatPort(static_cast<int>(seat))] = Orca::Net::DecodePad(pads[seat]);
   m_saved_since_run = -1;
+  m_pads_frame = frame;
 }
 
 void RingPort::SetCatchingUp(bool catching_up)
@@ -128,8 +139,16 @@ void RingPort::SetResimulating(bool resimulating)
   Rollback::SetResimulating(resimulating || m_catching_up);
   if (!resimulating && m_reference_before_load)
   {
+    // A region load leaves emulated time running: the re-run's cycles are extra, so the old
+    // reference moves on by them (else the throttler would sleep them off on the next frames).
+    if (m_region_load)
+    {
+      m_reference_before_load->first +=
+          static_cast<s64>(m_system.GetCoreTiming().GetTicks()) - m_ticks_before_load;
+    }
     m_system.GetCoreTiming().SetThrottleReference(*m_reference_before_load);
     m_reference_before_load.reset();
+    m_region_load = false;
   }
 }
 
@@ -207,6 +226,14 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
                                result.kind != Orca::Net::StepKind::Ended);
     return result;
   };
+  // Read gaps (log only, Rollback.h GapCause): the time held in the stall below, from clock
+  // reads this loop takes anyway. Handed over before anything that reads the controller.
+  std::optional<std::chrono::steady_clock::time_point> gap_stall_from;
+  const auto gap_stall_until = [&](std::chrono::steady_clock::time_point until) {
+    if (gap_stall_from && until > *gap_stall_from)
+      Rollback::GapAdd(Rollback::GapCause::PeerInput, until - *gap_stall_from);
+    gap_stall_from.reset();
+  };
   std::chrono::steady_clock::time_point last_poll;
   const auto held_too_long = [&] {
     const auto now = std::chrono::steady_clock::now();
@@ -229,7 +256,7 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
                                    std::chrono::steady_clock::time_point since) {
     if (!stall_budget || !stall_budget->Poll(now, since, room_recovering && room_recovering(now)))
       return false;
-    WARN_LOG_FMT(ROLLBACK,
+    NOTICE_LOG_FMT(ROLLBACK,
                  "Online: held on the other players for {} s of the last {} s: they count "
                  "as silent",
                  OnlineMatch::StallBudget::STALL_BUDGET.count(),
@@ -242,6 +269,8 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
   {
     const auto call_start = std::chrono::steady_clock::now();
     const Orca::Net::Step step = session.OnBoundary(completed_frame, local_pads[session.LocalSeat()], &local_pads);
+    if (step.kind != Orca::Net::StepKind::Stall)
+      gap_stall_until(call_start);
     if (step.kind == Orca::Net::StepKind::IdleDone)
     {
       Rollback::FinishIdleWait();
@@ -262,7 +291,10 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
         end_wait(std::chrono::steady_clock::now());
         return finish({Orca::Net::StepKind::Ended, step.frame});
       }
-      std::this_thread::sleep_for(FRAME_PERIOD);
+      {
+        const Rollback::GapTime gap_time(Rollback::GapCause::TimeSync);
+        std::this_thread::sleep_for(FRAME_PERIOD);
+      }
       waited = true;
       sample();
       continue;
@@ -283,8 +315,13 @@ Orca::Net::Step StepSession(Orca::Net::Session& session, Orca::Net::Game& game, 
     const auto poll_time = std::chrono::steady_clock::now();
     if (!stall_start)
       stall_start = step_start;
+    // From after the first stalling call: that call did the step's own work (the frame's save,
+    // counted on its own; packets, checksums) before it found it had to wait.
+    if (!gap_stall_from && Rollback::GapTimeOn())
+      gap_stall_from = poll_time;
     if (stopping() || budget_too_long(poll_time, *stall_start) || held_too_long())
     {
+      gap_stall_until(poll_time);
       end_wait(std::chrono::steady_clock::now());
       return finish({Orca::Net::StepKind::Ended, step.frame});
     }

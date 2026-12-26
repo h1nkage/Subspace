@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <functional>
 #include <fstream>
 #include <memory>
@@ -50,6 +49,7 @@
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/Rollback/ReplayStream.h"
 #include "Core/Rollback/Rollback.h"
+#include "Core/Rollback/TakeOver.h"
 #include "Core/System.h"
 
 namespace Rollback
@@ -329,8 +329,8 @@ TEST(OrcaRoomPingRange, FriendsAndTournamentJoinsKeepTheirBytes)
     EXPECT_TRUE(friends[0].sent.empty());
     ASSERT_EQ(friends[1].sent.size(), 2u);
     EXPECT_EQ(friends[1].sent[1], fmt::format(
-        R"({{"d":{{"c":"test","dl":1,"h":{},"k":"hello","r":false}},"t":"msg","to":"peer"}})",
-        !joining));
+        R"({{"d":{{"c":"test","dl":1,"h":{},"k":"hello","r":false,"s":"{}","w":true}},"t":"msg","to":"peer"}})",
+        !joining, Orca::SettingsText()));
   }
 }
 
@@ -1384,6 +1384,124 @@ TEST(OrcaRoom, SceneRankedWinsWithStartFramesFinishThroughTheTally)
   EXPECT_NE(trace.back().results[0].find(R"("score":[2,0])"), std::string::npos);
 }
 
+namespace
+{
+// Two games of a ranked set, both reported at game set. After the steps up to and including `at`
+// the results screen of the game with that start is told to the room.
+struct EarlyEnd
+{
+  size_t at = 0;
+  int start = 0;
+  int set_done = 0;
+  int winner = -1;
+};
+std::vector<std::pair<size_t, std::string>> EarlyFinishes(const std::vector<RoomTestStep>& steps,
+                                                          const std::vector<EarlyEnd>& ends,
+                                                          bool from_set_block, int* reports)
+{
+  size_t step = 0;
+  const auto trace = TraceRoomForTest(QueueTraceOptions(), steps, [&](RelayRoom& room) {
+    if (step == 1 || step == 4)
+    {
+      GameReport report;
+      report.kind = GameReport::Kind::Win;
+      report.winner_seat = 1;  // QueueTraceOptions joins: this player is seat 1
+      report.start = step == 1 ? 120 : 360;
+      report.number = step == 1 ? 1 : 2;
+      report.detail = "{}";
+      report.early = true;
+      report.from_set_block = from_set_block;
+      room.ReportGame(report);
+    }
+    for (const EarlyEnd& end : ends)
+      if (end.at == step)
+        room.ReportSetEnd(end.start, end.set_done, end.winner);
+    ++step;
+  });
+  std::vector<std::pair<size_t, std::string>> finishes;
+  for (size_t i = 0; i < trace.size(); ++i)
+  {
+    for (const auto& wire : trace[i].sent)
+    {
+      picojson::value message;
+      if (!picojson::parse(message, wire).empty())
+        continue;
+      if (message.get("t").to_str() == "game-report")
+        ++*reports;
+      if (message.get("t").to_str() == "finish")
+        finishes.emplace_back(i, message.get("winner").to_str());
+    }
+  }
+  return finishes;
+}
+
+const std::string EARLY_FIRST =
+    R"({"t":"game-result","matchId":"queue-recovery-match","id":"g120","ranking":["me","peer"]})";
+const std::string EARLY_SECOND =
+    R"({"t":"game-result","matchId":"queue-recovery-match","id":"g360","ranking":["me","peer"]})";
+}
+
+TEST(OrcaRoom, AnEarlyReportsFinishWaitsForTheResultsScreenAndGoesOutOnce)
+{
+  const std::vector<RoomTestStep> steps{
+      {RK::Message, 0, QueueRoster("welcome", "ranked")},
+      {RK::Message, 0, QueueRoster("start", "ranked")},
+      {RK::Tick, 1},
+      {RK::Message, 2, EARLY_FIRST},
+      {RK::Tick, 3},
+      {RK::Tick, 4},
+      {RK::Message, 5, EARLY_SECOND},
+      {RK::Tick, 6},
+      {RK::Tick, 7},
+      {RK::Tick, 8},
+  };
+  for (const bool block : {false, true})
+  {
+    SCOPED_TRACE(block);
+    int reports = 0;
+    // The verdict came first (step 6), then the results screen (told after step 8): out at step 9.
+    const auto late = EarlyFinishes(
+        steps, {{4, 120, 0, -1}, {8, 360, block ? 1 : 0, block ? 1 : -1}}, block, &reports);
+    ASSERT_EQ(late.size(), 1u);
+    EXPECT_EQ(late[0], (std::pair<size_t, std::string>{9, "me"}));
+    EXPECT_EQ(reports, 2);
+
+    // The results screen first: the finish goes out with the verdict, not before.
+    const auto early = EarlyFinishes(
+        steps, {{4, 120, 0, -1}, {4, 360, block ? 1 : 0, block ? 1 : -1}}, block, &reports);
+    ASSERT_EQ(early.size(), 1u);
+    EXPECT_EQ(early[0], (std::pair<size_t, std::string>{6, "me"}));
+
+    // Told twice: still one finish. Never told: none, the server settles that set.
+    const auto twice = EarlyFinishes(steps,
+                                     {{4, 120, 0, -1},
+                                      {7, 360, block ? 1 : 0, block ? 1 : -1},
+                                      {8, 360, block ? 1 : 0, block ? 1 : -1}},
+                                     block, &reports);
+    EXPECT_EQ(twice.size(), 1u);
+    EXPECT_TRUE(EarlyFinishes(steps, {{4, 120, 0, -1}}, block, &reports).empty());
+  }
+}
+
+TEST(OrcaRoom, AnEarlyResultCarriesNoSetEndInItsReport)
+{
+  Orca::Engine::GameResult result;
+  result.kind = Orca::Engine::GameResult::Kind::Win;
+  result.players = 2;
+  result.winner_port = 1;
+  result.from_set_block = true;
+  result.set_done = 1;
+  result.set_winner = 1;
+  EXPECT_FALSE(FromGameResult(result).early);
+  EXPECT_EQ(FromGameResult(result).set_done, 1);
+  result.early = true;
+  const GameReport report = FromGameResult(result);
+  EXPECT_TRUE(report.early);
+  EXPECT_TRUE(report.from_set_block);
+  EXPECT_EQ(report.set_done, 0);
+  EXPECT_EQ(report.set_winner_seat, -1);
+  EXPECT_EQ(report.winner_seat, 1);
+}
 TEST(OrcaRoom, SceneRankedGamesWithStartFramesVoidAtTheGameLimit)
 {
   std::vector<RoomTestStep> steps{
@@ -1845,6 +1963,195 @@ TEST(OrcaRoomResilience, AwayWithDirectInputsKeepsPeerAndBackDoesNotAnnounceAgai
   EXPECT_FALSE(trace[6].host_away_until);
   ASSERT_EQ(trace[7].packets.size(), 1u);
   ASSERT_EQ(trace[9].packets.size(), 1u);
+}
+
+TEST(OrcaRoomResilience, AnAwayPeerIsSaidToBeGoneOnlyWhileTheirDirectInputsAreSilent)
+{
+  namespace SetEnd = Orca::UX::SetEnd;
+  std::vector<bool> said;
+  (void)TraceRoomForTest(TraceOptions(), {
+      {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+      {RK::DirectInput, 1000, "peer"}, {RK::Message, 1000, RosterMessage("away")},
+      {RK::DirectInput, 1900, "peer"}, {RK::Tick, 2000}, {RK::Tick, 2900},
+      {RK::DirectInput, 3000, "peer"}, {RK::Tick, 3001}, {RK::Tick, 5000},
+      {RK::Message, 5001, RosterMessage("back")},
+  }, [&](RelayRoom&) { said.push_back(SetEnd::Current().CoversLeave(SetEnd::NowMs())); });
+  ASSERT_EQ(said.size(), 11u);
+  for (size_t i = 1; i < said.size(); ++i)
+    EXPECT_EQ(bool(said[i]), i == 6 || i == 7 || i == 9) << i;
+
+  // The room holds the seat for 90 s from the "away": what is left of it is said.
+  (void)TraceRoomForTest(TraceOptions(), {
+      {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+      {RK::DirectInput, 1000, "peer"}, {RK::Message, 1000, RosterMessage("away")},
+      {RK::DirectInput, 80000, "peer"}, {RK::Tick, 81000},
+  });
+  SetEnd::Current().RoomHold(std::nullopt);
+  const auto view = SetEnd::Current().At(SetEnd::NowMs());
+  ASSERT_TRUE(view.notice);
+  EXPECT_EQ(view.notice->title, "Friend left and has 10 seconds to reconnect!");
+  SetEnd::Current().PeerArrived(SetEnd::NowMs());
+}
+
+TEST(OrcaRoomResilience, ALostPlayersSeatGoesWhenTheMessagesEnd)
+{
+  const auto trace = TraceRoomForTest(TraceOptions(), {
+      {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+      {RK::Message, 1000, RosterMessage("away")}, {RK::Tick, 30999}, {RK::Tick, 31000},
+  });
+  EXPECT_TRUE(trace[3].events.empty());
+  ASSERT_EQ(trace[4].events.size(), 1u);
+  EXPECT_EQ(trace[4].events[0].reason, "room-hold-expired");
+  Orca::UX::SetEnd::Current().PeerArrived(Orca::UX::SetEnd::NowMs());
+}
+
+TEST(OrcaRoomResilience, InputsTheGameWaitsForTooLongLoseThePlayerWithoutTheRoomsWord)
+{
+  namespace SetEnd = Orca::UX::SetEnd;
+  for (const bool late_away : {false, true})
+  {
+    SetEnd::Current().PeerArrived(SetEnd::NowMs());
+    std::vector<bool> said;
+    const auto trace = TraceRoomForTest(TraceOptions(), {
+        {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+        {RK::InputSilence, 9999, "", 0}, {RK::Tick, 9999},
+        {RK::InputSilence, 10000, "", 0}, {RK::Tick, 10000},
+        late_away ? RoomTestStep{RK::Message, 25000, RosterMessage("away")} : RoomTestStep{RK::Tick, 25000},
+        {RK::InputSilence, 39999, "", 0}, {RK::Tick, 39999}, {RK::Tick, 40000},
+        {RK::InputSilence, 40001, "", 0}, {RK::Tick, 95000},
+    }, [&](RelayRoom&) { said.push_back(SetEnd::Current().CoversLeave(SetEnd::NowMs())); });
+    ASSERT_EQ(said.size(), trace.size());
+    EXPECT_FALSE(bool(said[3]));
+    EXPECT_TRUE(bool(said[5]));
+    EXPECT_TRUE(trace[7].input_held.value_or(false));
+    EXPECT_TRUE(trace[8].events.empty());
+    ASSERT_EQ(trace[9].events.size(), 1u);
+    EXPECT_EQ(trace[9].events[0].reason, "room-hold-expired");
+    EXPECT_FALSE(trace[10].input_held.value_or(true));
+    EXPECT_TRUE(trace[11].events.empty());
+  }
+  SetEnd::Current().PeerArrived(SetEnd::NowMs());
+}
+
+TEST(OrcaRoomResilience, AFightOnTheDirectLinkOutlivesALongRoomOutage)
+{
+  for (const bool own_socket : {false, true})
+  {
+    std::vector<RoomTestStep> steps{
+        {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+        {RK::DirectInput, 1000, "peer"},
+        own_socket ? RoomTestStep{RK::SocketClose, 1000} : RoomTestStep{RK::Message, 1000, RosterMessage("away")}};
+    for (int ms = 1500; ms <= 60000; ms += 500)
+    {
+      steps.push_back({RK::DirectInput, ms, "peer"});
+      steps.push_back({RK::Tick, ms});
+    }
+    steps.push_back({RK::Message, 60001, RosterMessage(own_socket ? "welcome" : "back")});
+    const auto trace = TraceRoomForTest(TraceOptions(), steps);
+    for (size_t i = 2; i < trace.size(); ++i)
+    {
+      ASSERT_TRUE(trace[i].events.empty()) << i;
+      ASSERT_NE(trace[i].state, RoomState::Ended) << i;
+    }
+  }
+}
+
+TEST(OrcaRoomResilience, AFriendBackInTheRoomAndStillLoadingIsNotLost)
+{
+  const auto trace = TraceRoomForTest(TraceOptions(), {
+      {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+      {RK::DirectInput, 1000, "peer"}, {RK::Message, 1000, RosterMessage("away")},
+      {RK::Tick, 2500}, {RK::Message, 3000, RosterMessage("back")}, {RK::Tick, 3001},
+      {RK::Tick, 33000}, {RK::Tick, 60000},
+  });
+  for (size_t i = 2; i < trace.size(); ++i)
+    EXPECT_TRUE(trace[i].events.empty()) << i;
+}
+
+TEST(OrcaRoomResilience, ALostPlayerWhoIsBackKeepsNoOldDeadline)
+{
+  // Back in the last moment.
+  const auto late = TraceRoomForTest(TraceOptions(), {
+      {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+      {RK::DirectInput, 1000, "peer"}, {RK::Message, 1000, RosterMessage("away")},
+      {RK::Tick, 2500}, {RK::Message, 32499, RosterMessage("back")}, {RK::Tick, 32501},
+  });
+  for (size_t i = 2; i < late.size(); ++i)
+    EXPECT_TRUE(late[i].events.empty()) << i;
+
+  // Gone again before the next tick: the 30 s begin again.
+  const auto again = TraceRoomForTest(TraceOptions(), {
+      {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+      {RK::DirectInput, 1000, "peer"}, {RK::Message, 1000, RosterMessage("away")},
+      {RK::Tick, 2500}, {RK::Message, 20000, RosterMessage("back")},
+      {RK::Message, 20001, RosterMessage("away")}, {RK::Tick, 50000}, {RK::Tick, 50001},
+  });
+  EXPECT_TRUE(again[7].events.empty());
+  ASSERT_EQ(again[8].events.size(), 1u);
+  EXPECT_EQ(again[8].events[0].reason, "room-hold-expired");
+  Orca::UX::SetEnd::Current().PeerArrived(Orca::UX::SetEnd::NowMs());
+}
+
+TEST(OrcaRoomResilience, TheHostTellsAReturningPlayerThatTheirSeatWent)
+{
+  const auto told = [](const RoomTestSnapshot& step) {
+    return std::ranges::count_if(step.sent, [](const std::string& s) {
+      return s.find("\"gone\":true") != std::string::npos;
+    });
+  };
+  for (const bool own_socket : {false, true})
+  {
+    const auto trace = TraceRoomForTest(TraceOptions(false), {
+        {RK::Message, 0, RosterMessage("welcome", false)}, {RK::Message, 0, PeerHello(false)},
+        {RK::DirectInput, 1000, "peer"},
+        own_socket ? RoomTestStep{RK::SocketClose, 1000} :
+                     RoomTestStep{RK::Message, 1000, RosterMessage("away", false)},
+        {RK::Tick, 2500}, {RK::Tick, 32500},
+        {RK::Message, 35000, RosterMessage(own_socket ? "welcome" : "back", false)},
+    });
+    ASSERT_EQ(trace[5].events.size(), 1u);
+    EXPECT_EQ(trace[5].events[0].reason, "room-hold-expired");
+    EXPECT_EQ(told(trace[6]), 1);
+  }
+  Orca::UX::SetEnd::Current().PeerArrived(Orca::UX::SetEnd::NowMs());
+}
+
+TEST(OrcaRoomResilience, AJoinerWhoseSeatWentAsksForAFreshJoinAtOnce)
+{
+  const auto trace = TraceRoomForTest(TraceOptions(), {
+      {RK::Message, 0, RosterMessage("welcome")}, {RK::Message, 0, PeerHello()},
+      {RK::InputSilence, 10000, "", 0}, {RK::Tick, 10000},
+      {RK::Message, 35000, RosterMessage("back")},
+      {RK::Message, 35001, R"({"t":"msg","from":"peer","d":{"k":"drop","r":"stalled","gone":true}})"},
+      {RK::Tick, 35002},
+      // The old wait's 90 s run out while the fresh join loads.
+      {RK::Message, 35500, PeerHello()}, {RK::Tick, 90000}, {RK::Tick, 100000},
+  });
+  EXPECT_TRUE(trace[8].events.empty());
+  EXPECT_TRUE(trace[9].events.empty());
+  EXPECT_EQ(trace[9].state, RoomState::Waiting);
+  EXPECT_TRUE(trace[4].events.empty());
+  ASSERT_EQ(trace[5].events.size(), 1u);
+  EXPECT_EQ(trace[5].events[0].reason, "room-away-silent");
+  EXPECT_EQ(trace[6].state, RoomState::Waiting);
+  EXPECT_TRUE(std::ranges::any_of(trace[6].sent, [](const std::string& s) {
+    return s.find("\"resume\":true") != std::string::npos;
+  }));
+  Orca::UX::SetEnd::Current().PeerArrived(Orca::UX::SetEnd::NowMs());
+}
+
+TEST(OrcaRoomResilience, APlayerWhoFrozeInTheRoomCanJoinAgain)
+{
+  const auto trace = TraceRoomForTest(TraceOptions(false), {
+      {RK::Message, 0, RosterMessage("welcome", false)}, {RK::Message, 0, PeerHello(false)},
+      {RK::InputSilence, 10000, "", 0}, {RK::Tick, 10000}, {RK::Tick, 40000},
+      {RK::Message, 45000, PeerHello(false, true)},
+  });
+  ASSERT_EQ(trace[4].events.size(), 1u);
+  EXPECT_EQ(trace[4].events[0].reason, "room-hold-expired");
+  ASSERT_EQ(trace[5].events.size(), 1u);
+  EXPECT_EQ(trace[5].events[0].kind, PeerEvent::Kind::Arrived);
+  Orca::UX::SetEnd::Current().PeerArrived(Orca::UX::SetEnd::NowMs());
 }
 
 TEST(OrcaRoomResilience, SilentDirectInputsKeepTheSessionUntilTheRoomVerdict)
@@ -5813,9 +6120,6 @@ TEST_F(OrcaRoomRuntime, RankedRecordingUsesTheMatchedRoomAndAgreedCapability)
 {
   FriendsHeadlessCore core;
   const ScopedEnv session("ORCA_SESSION", "1");
-  std::string driver;
-  const auto root = std::filesystem::path(__FILE__).parent_path() / "../../../..";
-  ASSERT_TRUE(File::ReadFileToString((root / "Tools/orca/queue-e2e.mjs").string(), driver));
   Orca::Profile profile;
   profile.game_id = "RSBE01";
   profile.revision = 2;
@@ -5867,17 +6171,9 @@ TEST_F(OrcaRoomRuntime, RankedRecordingUsesTheMatchedRoomAndAgreedCapability)
       Orca::Status::SetAppCaps(caps);
       Orca::Online::SetRecordChoice(Orca::Online::RecordChoice::Off);
       EXPECT_FALSE(Orca::Online::RecordWanted());
-      const std::string prefix = fmt::format("const CAPS_Q{} = \"caps ", q2 ? 2 : 1);
-      const auto command = driver.find(prefix);
-      ASSERT_NE(command, std::string::npos);
-      const auto first = command + prefix.size();
-      const auto last = driver.find('"', first);
-      ASSERT_NE(last, std::string::npos);
+      // Back from Off to Auto in the same ranked room: it records again.
       Orca::Online::SetRecordChoice(Orca::Online::RecordChoice::Auto);
-      Orca::Status::SetAppCaps(driver.substr(first, last - first));
-      fmt::print("queue driver proof: q{} code={} queue={} cap={} auto={}\n", q2 ? 2 : 1,
-                 Orca::Online::Code(), Orca::Online::RoomQueue(),
-                 Orca::Status::Cap(Orca::Status::RECORD_CAP), Orca::Online::RecordWanted());
+      Orca::Status::SetAppCaps(caps);
       EXPECT_TRUE(Orca::Status::Cap(Orca::Status::RECORD_CAP));
       EXPECT_TRUE(Orca::Online::RecordWanted());
       Orca::Online::Shutdown();
@@ -6038,10 +6334,42 @@ TEST_P(OrcaRoomStallRuntime, DarkHostFifteenSecondsKeepsTheSessionAfterAnotherSt
   ExpectDarkRecovery(15s);
 }
 
-TEST_P(OrcaRoomStallRuntime, DarkJoinerSixtySecondsKeepsTheSessionAfterAnotherStall)
+// 60 s until 2026-12-22, when the hold of a lost player became 30 s (the user: "Change to 30 seconds";
+// LOST_PLAYER_HOLD).
+TEST_P(OrcaRoomStallRuntime, DarkJoinerTwentyFiveSecondsKeepsTheSessionAfterAnotherStall)
 {
+  static_assert(LOST_PLAYER_HOLD == 30s);
   OpenDirect("budgetlong", true);
-  ExpectDarkRecovery(60s);
+  ExpectDarkRecovery(25s);
+}
+
+TEST_P(OrcaRoomStallRuntime, DarkJoinerPastTheHoldEndsWithRoomHoldExpired)
+{
+  OpenDirect("budgetover", true);
+  ASSERT_TRUE(session);
+  ASSERT_EQ(StallFor(100ms).kind, StepKind::Run) << session->Error() << ": " << session->Describe();
+  room->TakePeerEvents();
+  const auto lost = RoomClock::now();
+  Action(room_code, R"({"block_for":80})");
+  room->TestDropConnection();
+  direct.Test("off");
+  Step step{};
+  for (int boundary = 0; boundary < 100; ++boundary)
+  {
+    step = Boundary(lost + 60s);
+    if (step.kind == StepKind::Ended)
+      break;
+  }
+  const auto held = RoomClock::now() - lost;
+  EXPECT_EQ(step.kind, StepKind::Ended);
+  EXPECT_GE(held, LOST_PLAYER_HOLD);
+  EXPECT_LT(held, LOST_PLAYER_HOLD + 10s);
+  // Not RoomRecovering: this side's own connection to the room is still out, and that wait is
+  // ROOM_HOLD, which stays 90 s.
+  std::vector<std::string> reasons;
+  for (const PeerEvent& event : room->TakePeerEvents())
+    reasons.push_back(event.reason);
+  EXPECT_NE(std::ranges::find(reasons, "room-hold-expired"), reasons.end());
 }
 
 TEST_P(OrcaRoomStallRuntime, FourthRecoveredOutageInTenMinutesCounts)
@@ -6094,6 +6422,11 @@ TEST_P(OrcaRoomStallRuntime, RollbackSplitsOneOutageWithoutSpendingAnotherRecove
   ASSERT_EQ(step.kind, StepKind::Rollback) << session->Error();
   EXPECT_TRUE(session->InputStalled());
   EXPECT_EQ(budget.Recoveries(), 0);
+  // Copies of the made-up packet still wait in the link. Its frame has no frames 16 to 19 before it,
+  // which a real sender's packets have; read after "back" it means lost inputs to the room, which then
+  // starts the join again. That is not this test's subject, so they are read before.
+  std::this_thread::sleep_for(50ms);
+  room->Receive();
   Action(room_code, fmt::format(R"({{"message":{}}})", PresenceRoster("back")));
   Packet remaining = NeutralPacket(16, 16);
   remaining.pads[4][0] = 1;
@@ -6428,7 +6761,9 @@ TEST(OrcaLegacy044, WelcomeAndHelloGolden)
   for (const auto& message : trace[3].sent)
     if (message.find("hello") != std::string::npos) second_hello.push_back(message);
   ASSERT_EQ(first_hello.size(), 1u);
-  EXPECT_EQ(first_hello[0], R"({"d":{"c":"test","ct":"0102","dl":1,"h":false,"k":"hello","r":false},"t":"msg","to":"peer"})");
+  EXPECT_EQ(first_hello[0],
+            fmt::format(R"({{"d":{{"c":"test","ct":"0102","dl":1,"h":false,"k":"hello","r":false,"s":"{}","w":true}},"t":"msg","to":"peer"}})",
+                        Orca::SettingsText()));
   EXPECT_TRUE(second_hello.empty());
 }
 
@@ -7141,7 +7476,7 @@ TEST(OrcaRoom, CoRosterResetAndAwayTimeoutLeaveEverySeat)
     {
       steps.push_back({RK::Message, 1000, CoRoster("away", false, true, true)});
       const int expiry = 1000 + static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(ROOM_HOLD).count());
+          std::chrono::duration_cast<std::chrono::milliseconds>(LOST_PLAYER_HOLD).count());
       steps.push_back({RK::Tick, expiry - 1});
       steps.push_back({RK::Tick, expiry});
     }
@@ -7403,15 +7738,25 @@ TEST_F(OrcaRoomRuntime, CoSeatArrivalUsesOneGroupAndOneKeyframeOffer)
     EXPECT_EQ(result.plan[3].live_from, 1600);
     EXPECT_EQ(result.plan[1].plug_from, result.plan[3].plug_from);
     ASSERT_TRUE(Wait([&] { return Sent(code, "msg", "kf"); }));
+    // The host resends the keyframe offer until the joiner answers with a packet (RelayRoom.cpp,
+    // the hello loop: "offer != offers.end() && peer.heard && !peer.sent_packet"). The joiner of
+    // this test never answers, so under load the same offer can be in the room's messages twice,
+    // about 2 ms apart. That is by design. What must hold: at least one offer, every offer to the
+    // same peer, and every offer carrying the same id (one keyframe, not two).
     int offers = 0;
+    std::string offer_id;
     const auto state = Request("/state/" + code);
     for (const auto& message : state.get("messages").get<picojson::array>())
       if (message.get("d").is<picojson::object>() && message.get("d").get("k").to_str() == "kf")
       {
+        const std::string id = message.get("d").get("id").to_str();
+        if (offers == 0)
+          offer_id = id;
         ++offers;
         EXPECT_EQ(message.get("to").to_str(), "peer");
+        EXPECT_EQ(id, offer_id);
       }
-    EXPECT_EQ(offers, 1);
+    EXPECT_GE(offers, 1);
   }
 }
 
@@ -7432,7 +7777,7 @@ TEST_F(OrcaRoomRuntime, HostSchedulesOwnCoSeatLeaveAhead)
         pump();
       });
   ASSERT_TRUE(result.error.empty()) << result.error;
-  EXPECT_EQ(result.plan[2].unplug_from, 1600 + 7 + 2 * 6 + 4);
+  EXPECT_EQ(result.plan[2].unplug_from, 1600 + 7 + 2 * Orca::Net::Config{}.max_delay + 4);
   EXPECT_EQ(result.plan[0].unplug_from, NEVER);
   EXPECT_EQ(result.groups[2], 0);
 }
@@ -9076,4 +9421,141 @@ TEST(OrcaRoomRankedDoubles, ASeatFirstSeenAtStartKeepsItsTeamForTheNextStart)
   EXPECT_NE(trace[1].state, RoomState::Ended);
   EXPECT_EQ(trace[2].state, RoomState::Ended);
   EXPECT_EQ(trace[2].error_code, "room_mismatch");
+}
+
+namespace
+{
+namespace TakeOver = Rollback::TakeOver;
+
+constexpr Pad EVERYTHING_HELD{0x1F, 0x7F, 40, 0xB0, 50, 60, 200, 210};
+
+Pads TakeOverPads(std::initializer_list<std::pair<int, Pad>> plugged)
+{
+  Pads pads;
+  pads.fill(UNPLUGGED_PAD);
+  for (const auto& [seat, pad] : plugged)
+    pads[seat] = pad;
+  return pads;
+}
+}  // namespace
+
+TEST(OrcaTakeOver, APlayerWhoLeftAfterGameSetIsAtRestAndThenCopiesTheOther)
+{
+  using Scene = TakeOver::Scene;
+  const Pads both = TakeOverPads({{0, EVERYTHING_HELD}, {1, EVERYTHING_HELD}});
+  const Pads one = TakeOverPads({{0, EVERYTHING_HELD}});
+  TakeOver::State state = TakeOver::Next({}, Scene::Fight, false, both);
+  EXPECT_EQ(state, TakeOver::State{});
+  state = TakeOver::Next(state, Scene::Fight, true, both);
+  EXPECT_EQ(TakeOver::Taken(state, both), 0u);
+  EXPECT_EQ(TakeOver::Apply(state, both), both);
+  for (const Scene scene : {Scene::Fight, Scene::Between})
+  {
+    state = TakeOver::Next(state, scene, scene == Scene::Fight, one);
+    EXPECT_EQ(TakeOver::Taken(state, one), 2u);
+    const Pads served = TakeOver::Apply(state, one);
+    EXPECT_EQ(served[0], EVERYTHING_HELD);
+    EXPECT_EQ(served[1], Pad{});
+    EXPECT_EQ(served[2], UNPLUGGED_PAD);
+  }
+  state = TakeOver::Next(state, Scene::Results, false, one);
+  const Pads served = TakeOver::Apply(state, one);
+  EXPECT_EQ(served[0], EVERYTHING_HELD);
+  // A, Start and the main stick; no B, Z, X, Y, L, R, C-stick or D-pad.
+  EXPECT_EQ(served[1], (Pad{0x11, 0, 40, 0xB0, 0, 0, 0, 0}));
+  EXPECT_EQ(served[2], UNPLUGGED_PAD);
+  state = TakeOver::Next(state, Scene::Between, false, one);
+  EXPECT_EQ(state, TakeOver::State{});
+  EXPECT_EQ(TakeOver::Apply(state, one), one);
+}
+
+TEST(OrcaTakeOver, APlayerWhoLeftBeforeGameSetIsNotPlayedOn)
+{
+  using Scene = TakeOver::Scene;
+  const Pads one = TakeOverPads({{0, EVERYTHING_HELD}});
+  TakeOver::State state;
+  state = TakeOver::Next(state, Scene::Fight, false, one);
+  state = TakeOver::Next(state, Scene::Fight, true, one);
+  state = TakeOver::Next(state, Scene::Between, false, one);
+  EXPECT_EQ(TakeOver::Apply(state, one), one);
+  state = TakeOver::Next(state, Scene::Results, false, one);
+  EXPECT_EQ(TakeOver::Apply(state, one), one);
+}
+
+TEST(OrcaTakeOver, TheLowestSeatStillThereIsCopied)
+{
+  using Scene = TakeOver::Scene;
+  const Pad low{0x01, 0, 10, 20, 0, 0, 0, 0};
+  const Pad high{0x10, 0, 30, 40, 0, 0, 0, 0};
+  TakeOver::State state = TakeOver::Next(
+      {}, Scene::Fight, true, TakeOverPads({{0, Pad{}}, {1, low}, {2, Pad{}}, {3, high}}));
+  const Pads left = TakeOverPads({{1, low}, {3, high}});
+  state = TakeOver::Next(state, Scene::Results, false, left);
+  EXPECT_EQ(TakeOver::Source(left), 1);
+  EXPECT_EQ(TakeOver::Apply(state, left), TakeOverPads({{0, low}, {1, low}, {2, low}, {3, high}}));
+}
+
+TEST(OrcaTakeOver, APlayerWhoIsBackHasTheirOwnPadAndNobodyLeftTakesNothing)
+{
+  using Scene = TakeOver::Scene;
+  const Pads both = TakeOverPads({{0, EVERYTHING_HELD}, {1, Pad{}}});
+  const Pads one = TakeOverPads({{0, EVERYTHING_HELD}});
+  const Pads none = TakeOverPads({});
+  TakeOver::State state = TakeOver::Next({}, Scene::Fight, true, both);
+  state = TakeOver::Next(state, Scene::Results, false, one);
+  EXPECT_EQ(TakeOver::Taken(state, one), 2u);
+  state = TakeOver::Next(state, Scene::Results, false, both);
+  EXPECT_EQ(TakeOver::Apply(state, both), both);
+  state = TakeOver::Next(state, Scene::Results, false, one);
+  EXPECT_EQ(TakeOver::Taken(state, one), 2u);
+  EXPECT_EQ(TakeOver::Apply(state, none), none);
+}
+
+TEST(OrcaTakeOver, ASuddenDeathKeepsThePortAtRestUntilTheResultsScreen)
+{
+  using Scene = TakeOver::Scene;
+  const Pads both = TakeOverPads({{0, EVERYTHING_HELD}, {1, EVERYTHING_HELD}});
+  const Pads one = TakeOverPads({{0, EVERYTHING_HELD}});
+  TakeOver::State state = TakeOver::Next({}, Scene::Fight, true, both);
+  state = TakeOver::Next(state, Scene::Fight, false, both);
+  EXPECT_EQ(state.phase, TakeOver::Phase::SuddenDeath);
+  state = TakeOver::Next(state, Scene::Fight, false, one);
+  EXPECT_EQ(TakeOver::Apply(state, one)[1], Pad{});
+  state = TakeOver::Next(state, Scene::Fight, true, one);
+  EXPECT_EQ(TakeOver::Apply(state, one)[1], Pad{});
+  state = TakeOver::Next(state, Scene::Results, false, one);
+  EXPECT_EQ(TakeOver::Apply(state, one)[1], (Pad{0x11, 0, 40, 0xB0, 0, 0, 0, 0}));
+}
+
+// Someone who comes back replays the pads as they were served, from any frame, and must come to the
+// same state as the PC that played on.
+TEST(OrcaTakeOver, ServedPadsGiveAJoinerTheSameTakeOver)
+{
+  using Scene = TakeOver::Scene;
+  const Pads both = TakeOverPads({{0, EVERYTHING_HELD}, {1, EVERYTHING_HELD}});
+  const Pads one = TakeOverPads({{0, EVERYTHING_HELD}});
+  const std::vector<std::pair<Scene, bool>> game{{Scene::Fight, true}, {Scene::Fight, true},
+                                                 {Scene::Between, false}, {Scene::Results, false},
+                                                 {Scene::Results, false}};
+  std::vector<Pads> log;
+  std::vector<TakeOver::State> states;
+  for (const auto& [scene, game_set] : game)
+  {
+    const Pads& raw = log.empty() ? both : one;
+    states.push_back(
+        TakeOver::Next(states.empty() ? TakeOver::State{} : states.back(), scene, game_set, raw));
+    log.push_back(TakeOver::Apply(states.back(), raw));
+  }
+  for (std::size_t from = 0; from < game.size(); ++from)
+  {
+    TakeOver::State joiner;
+    for (std::size_t i = from; i < game.size(); ++i)
+    {
+      joiner = TakeOver::Next(joiner, game[i].first, game[i].second, log[i]);
+      EXPECT_EQ(TakeOver::Apply(joiner, log[i]), log[i]) << from << " " << i;
+      // On these two a session may start (HostEvents).
+      if (joiner.phase == TakeOver::Phase::GameSet || joiner.phase == TakeOver::Phase::Results)
+        EXPECT_EQ(joiner, states[i]) << from << " " << i;
+    }
+  }
 }

@@ -22,6 +22,7 @@
 #include <QWidget>
 
 #include "Common/Config/Config.h"
+#include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
@@ -35,8 +36,11 @@
 #include "Core/System.h"
 
 #include "DolphinQt/SaveNameDialog.h"
+#include "DolphinQt/HomeLook.h"
 #include "DolphinQt/Host.h"
 #include "DolphinQt/MainWindow.h"
+#include "DolphinQt/NetPlay/FolderUse.h"
+#include "DolphinQt/NetPlay/OrcaEngine.h"
 #include "DolphinQt/QtUtils/AnalyticsPrompt.h"
 #include "DolphinQt/QtUtils/ModalMessageBox.h"
 #include "DolphinQt/QtUtils/RunOnObject.h"
@@ -51,6 +55,22 @@
 
 #include "UICommon/CommandLineParse.h"
 #include "UICommon/UICommon.h"
+
+// What a replay file opened from Windows is answered with when it does not play. One of Subspace's own
+// boxes: with the check mark in front of "OK".
+static void ShowReplayFileBox(const QString& text)
+{
+  ModalMessageBox box(nullptr, Qt::WindowModal);
+  box.setIcon(QMessageBox::Critical);
+  box.setWindowTitle(QObject::tr("Error"));
+  box.setText(text);
+  box.setStandardButtons(QMessageBox::Ok);
+  HomeLook::MarkOk(&box, nullptr, true);
+  // Someone who plays keeps the keyboard: the box then waits behind, in the taskbar.
+  if (FolderUse::GameInFront())
+    box.setAttribute(Qt::WA_ShowWithoutActivating);
+  box.exec();
+}
 
 static bool QtMsgAlertHandler(const char* caption, const char* text, bool yes_no,
                               Common::MsgType style)
@@ -201,7 +221,21 @@ int main(int argc, char* argv[])
 
   UICommon::SetUserDirectory(static_cast<const char*>(options.get("user")));
   UICommon::CreateDirectories();
+  // A launcher that opens a replay file from Windows reads and writes the user folder's Wii files and
+  // settings only for a moment, at its start and its end. Two at the same instant got in each other's
+  // way ("SYSCONF could not be opened!"): the second one waits here until the first one's game runs,
+  // and is then refused by the rule.
+  const bool opens_replay = !options.is_set("exec") && !options.is_set("nand_title") &&
+                            !args.empty() && ReplayLaunch::IsReplayPath(args.front());
+  std::optional<FolderUse::Lock> replay_lock;
+  if (opens_replay)
+    replay_lock.emplace();
   UICommon::Init();
+  if (opens_replay)
+  {
+    NOTICE_LOG_FMT(COMMON, "Replay file from Windows: the folders' lock is {}",
+                   replay_lock->Held() ? "held" : "not held");
+  }
   ReplayLaunch::LinkReplayFiles();
   Resources::Init();
   Settings::Instance().SetBatchModeEnabled(options.is_set("batch"));
@@ -250,33 +284,48 @@ int main(int argc, char* argv[])
     }
     game_specified = true;
   }
-  else if (!args.empty() && ReplayLaunch::IsReplayPath(args.front()))
+  else if (opens_replay)
   {
     replay_handled = true;
+    // The lock is not kept while a box waits for an answer.
+    const auto show_box = [&replay_lock](const QString& text) {
+      replay_lock.reset();
+      ShowReplayFileBox(text);
+    };
     std::string error;
     const std::optional<std::string> disc = ReplayLaunch::FindBrawlDisc();
     if (!Orca::UX::ReplayPlayback::ReadReplay(args.front(), &error))
     {
-      ModalMessageBox::critical(nullptr, QObject::tr("Error"),
-                                QObject::tr("This replay can't be played: %1")
-                                    .arg(QString::fromStdString(error)));
+      show_box(QObject::tr("This replay can't be played: %1").arg(QString::fromStdString(error)));
+    }
+    else if (const QString refusal = replay_lock->Held() ?
+                                         OrcaEngine::Refusal(FolderUse::Kind::Replay) :
+                                         OrcaEngine::LockRefusal();
+             !refusal.isEmpty())
+    {
+      // It would make the user folder anew that a running game has.
+      show_box(refusal);
     }
     else if (!disc)
     {
-      ModalMessageBox::critical(
-          nullptr, QObject::tr("Error"),
+      show_box(
           QObject::tr("Brawl (RSBE01) wasn't found in the Games folder, so the replay can't be "
                       "played."));
     }
-    else if (!ReplayLaunch::StartEngine(args.front(), *disc, &error))
-    {
-      ModalMessageBox::critical(nullptr, QObject::tr("Error"),
-                                QObject::tr("The replay couldn't start: %1")
-                                    .arg(QString::fromStdString(error)));
-    }
     else
     {
-      replay_started = true;
+      const ReplayLaunch::Result result =
+          ReplayLaunch::StartEngine(args.front(), *disc, &error);
+      if (result == ReplayLaunch::Result::Refused)
+      {
+        show_box(QString::fromStdString(error));
+      }
+      else if (result == ReplayLaunch::Result::Failed)
+      {
+        show_box(
+            QObject::tr("The replay couldn't start: %1").arg(QString::fromStdString(error)));
+      }
+      replay_started = result == ReplayLaunch::Result::Started;
     }
   }
   else if (!args.empty())
@@ -353,6 +402,9 @@ int main(int argc, char* argv[])
     retval = app.exec();
   }
 
+  // Its end writes the settings: again by one at a time.
+  if (opens_replay && !replay_lock)
+    replay_lock.emplace();
   Core::Shutdown(Core::System::GetInstance());
   UICommon::Shutdown();
   Host::GetInstance()->deleteLater();

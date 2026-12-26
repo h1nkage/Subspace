@@ -300,7 +300,7 @@ std::span<const PublicKey> TrustedKeys()
     const auto test_key = FromHex<32>(TEST_PUBLIC_KEY);
     if (test_key && std::ranges::find(out, *test_key) == out.end())
       out.push_back(*test_key);
-    WARN_LOG_FMT(BOOT, "Orca bundle: this build trusts the TEST key {} (tests only, not a release)",
+    NOTICE_LOG_FMT(BOOT, "Orca bundle: this build trusts the TEST key {} (tests only, not a release)",
                  TEST_PUBLIC_KEY);
 #endif
     return out;

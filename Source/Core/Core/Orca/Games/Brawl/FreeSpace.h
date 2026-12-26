@@ -114,4 +114,12 @@ static_assert([] {
   return true;
 }());
 static_assert(Detail::CavesValid());
+
+// The read hold's schedule (Rollback::Region::ReadHold*, unless ORCA_READ_HOLD=0): seven whole
+// 64-byte granules of code cave 1, so the rollback mask's granule rounding takes no neighbour.
+constexpr Range kReadHoldTable{0x806F2D80, 0x806F2F40};
+constexpr u32 kReadHoldTableOriginalWord = 0x93E1000C;  // the game's dead code at its start
+static_assert(Detail::Free(kReadHoldTable) && kCodeCaves[1].Contains(kReadHoldTable.begin) &&
+              kReadHoldTable.end <= kCodeCaves[1].end && kReadHoldTable.begin % 64 == 0 &&
+              kReadHoldTable.end % 64 == 0);
 }

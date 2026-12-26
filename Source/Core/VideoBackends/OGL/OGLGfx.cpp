@@ -160,8 +160,9 @@ OGLGfx::OGLGfx(std::unique_ptr<GLContext> main_gl_context, float backbuffer_scal
       glDebugMessageControlARB(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, 0, nullptr, true);
       glDebugMessageCallbackARB(ErrorCallback, nullptr);
     }
-    if (Common::Log::LogManager::GetInstance()->IsEnabled(Common::Log::LogType::HOST_GPU,
-                                                          Common::Log::LogLevel::LERROR))
+    m_gl_debug_output = Common::Log::LogManager::GetInstance()->IsEnabled(
+        Common::Log::LogType::HOST_GPU, Common::Log::LogLevel::LERROR);
+    if (m_gl_debug_output)
     {
       glEnable(GL_DEBUG_OUTPUT);
     }
@@ -419,14 +420,17 @@ void OGLGfx::PresentBackbuffer()
 {
   if (g_ogl_config.bSupportsDebug)
   {
-    if (Common::Log::LogManager::GetInstance()->IsEnabled(Common::Log::LogType::HOST_GPU,
-                                                          Common::Log::LogLevel::LERROR))
+    // Only on a change of the log setting: setting it every frame, even to the same value, makes
+    // Mesa radeonsi wait for all queued shader compiles before the swap.
+    const bool want = Common::Log::LogManager::GetInstance()->IsEnabled(
+        Common::Log::LogType::HOST_GPU, Common::Log::LogLevel::LERROR);
+    if (want != m_gl_debug_output)
     {
-      glEnable(GL_DEBUG_OUTPUT);
-    }
-    else
-    {
-      glDisable(GL_DEBUG_OUTPUT);
+      m_gl_debug_output = want;
+      if (want)
+        glEnable(GL_DEBUG_OUTPUT);
+      else
+        glDisable(GL_DEBUG_OUTPUT);
     }
   }
 

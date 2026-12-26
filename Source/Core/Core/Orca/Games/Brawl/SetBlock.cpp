@@ -90,9 +90,15 @@ int WriteHeader(GuestMemory& memory, const Header& header)
   w.U8(HDR_VERSION, VERSION);
   w.U8(HDR_MODE, static_cast<u8>(header.mode));
   w.U8(HDR_RULESET, static_cast<u8>(header.ruleset));
+  const u8 flags = R8(memory, HDR_FLAGS);
+  w.U8(HDR_FLAGS, static_cast<u8>(header.best_of_5 ? flags | Orca::Engine::FLAG_BEST_OF_5 :
+                                                     flags & ~Orca::Engine::FLAG_BEST_OF_5));
   int changed = w.changed;
-  if (!before || before->mode != header.mode || before->ruleset != header.ruleset)
+  if (!before || before->mode != header.mode || before->ruleset != header.ruleset ||
+      before->best_of_5 != header.best_of_5)
+  {
     changed += WriteSet(memory, SetState{});
+  }
   return changed;
 }
 

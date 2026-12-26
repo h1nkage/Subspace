@@ -18,6 +18,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1341,6 +1342,31 @@ void Restart()
   s_restart = true;
 }
 
+void ShiftFrames(int delta)
+{
+  if (delta == 0)
+    return;
+  s_frame += delta;
+  s_scene_start += delta;
+  if (s_max_frame >= 0)
+    s_max_frame += delta;
+  if (s_rewind_to >= 0)
+    s_rewind_to += delta;
+  std::map<int, std::string> entries;
+  for (auto& [frame, scene] : s_scene_entries)
+    entries.emplace(frame + delta, std::move(scene));
+  s_scene_entries = std::move(entries);
+  std::map<int, SceneAt> history;
+  for (auto& [frame, at] : s_scene_history)
+  {
+    at.start += delta;
+    history.emplace(frame + delta, std::move(at));
+  }
+  s_scene_history = std::move(history);
+  NOTICE_LOG_FMT(ROLLBACK, "Harness: frames renumbered by {} (now frame {}, scene {} from frame {})",
+                 delta, s_frame, s_scene, s_scene_start);
+}
+
 bool Active()
 {
   return s_scenes || s_synctest_k > 0 || s_exit_after > 0 || !Input().empty() ||
@@ -1365,10 +1391,52 @@ std::string GameplayLine(Core::System& system)
                      GameplayFields(view));
 }
 
+std::array<u32, 3> GameSeedAddresses()
+{
+  return GAME_RANDOM_SEEDS;
+}
+
+std::array<u32, 3> GameSeeds(Core::System& system)
+{
+  const GuestView view = ViewOf(system);
+  std::array<u32, 3> seeds{};
+  for (std::size_t i = 0; i < seeds.size(); ++i)
+    seeds[i] = GuestWord(view, GAME_RANDOM_SEEDS[i]).value_or(0);
+  return seeds;
+}
+
 u64 GameplaySum(Core::System& system)
 {
   const std::string line = GameplayLine(system);
   return XXH3_64bits(line.data(), line.size());
+}
+
+std::string ReplayCheckLine(Core::System& system)
+{
+  const GuestView view = ViewOf(system);
+  const std::string fields = GameplayFields(view);
+  const std::size_t fighters = fields.find(" fighters=");
+  return fmt::format("seed3={:08x}{}", GuestWord(view, GAME_RANDOM_SEEDS[2]).value_or(0),
+                     fighters == std::string::npos ? fields : fields.substr(fighters));
+}
+
+u64 HashBytes(const u8* data, std::size_t size)
+{
+  return XXH3_64bits(data, size);
+}
+
+u64 ReplayCheckSum(Core::System& system)
+{
+  const std::string line = ReplayCheckLine(system);
+  return XXH3_64bits(line.data(), line.size());
+}
+
+std::string HeapMap(Core::System& system)
+{
+  std::string text;
+  for (const GuestHeap& heap : ReadGuestHeaps(ViewOf(system)))
+    text += fmt::format("{}{} {:08x}-{:08x}", text.empty() ? "" : "; ", heap.name, heap.start, heap.end);
+  return text;
 }
 
 namespace
@@ -1449,6 +1517,361 @@ bool TestPortUnplugged(int port, int frame)
     return true;
   return s_plug_at >= 0 && frame < s_plug_at;
 }
+
+// Hitch test (2026-12-22, test only): button presses on a wall-clock schedule and forced stalls
+// of the emulation thread, to count the presses that begin and end between two controller reads.
+// ORCA_TEST_WALL_PRESSES="<period ms>:<held ms>[:<button mask, hex, default 0100 = A>]"
+// ORCA_TEST_HITCH="<every ms>:<length ms>[:<jitter ms>]"
+// Both only in the fight scene, on live frames and live reads, and off in release builds.
+const bool s_hitch_test_env =
+    !Orca::GetEnv("ORCA_TEST_WALL_PRESSES").empty() || !Orca::GetEnv("ORCA_TEST_HITCH").empty();
+
+struct HitchTestConfig
+{
+  bool presses = false;
+  bool hitches = false;
+  int period_ms = 0, held_ms = 0;
+  u16 button = 0x0100;
+  int every_ms = 0, length_ms = 0, jitter_ms = 0;
+};
+
+const HitchTestConfig& HitchTest()
+{
+  static const HitchTestConfig s_config = [] {
+    HitchTestConfig out;
+    if (Orca::UX::ReleaseBuild())
+    {
+      ERROR_LOG_FMT(ROLLBACK,
+                    "Hitch test: ORCA_TEST_WALL_PRESSES and ORCA_TEST_HITCH are off in a release "
+                    "build");
+      return out;
+    }
+    if (const std::string spec = Orca::GetEnv("ORCA_TEST_WALL_PRESSES"); !spec.empty())
+    {
+      int period = 0, held = 0;
+      unsigned mask = 0x0100;
+      const int got = std::sscanf(spec.c_str(), "%d:%d:%x", &period, &held, &mask);
+      mask &= 0x1F7F;
+      if (got >= 2 && held >= 1 && period > held && period <= 60000 && mask != 0)
+      {
+        out.presses = true;
+        out.period_ms = period;
+        out.held_ms = held;
+        out.button = static_cast<u16>(mask);
+      }
+      else
+      {
+        ERROR_LOG_FMT(ROLLBACK,
+                      "ORCA_TEST_WALL_PRESSES={}: not <period ms>:<held ms>[:<button hex>] with "
+                      "0 < held < period",
+                      spec);
+      }
+    }
+    if (const std::string spec = Orca::GetEnv("ORCA_TEST_HITCH"); !spec.empty())
+    {
+      int every = 0, length = 0, jitter = 0;
+      const int got = std::sscanf(spec.c_str(), "%d:%d:%d", &every, &length, &jitter);
+      if (got >= 2 && every >= 1 && length >= 1 && length <= 10000 && jitter >= 0)
+      {
+        out.hitches = true;
+        out.every_ms = every;
+        out.length_ms = length;
+        out.jitter_ms = std::min(jitter, every - 1);
+      }
+      else
+      {
+        ERROR_LOG_FMT(ROLLBACK,
+                      "ORCA_TEST_HITCH={}: not <every ms>:<length ms>[:<jitter ms>]", spec);
+      }
+    }
+    if (out.presses || out.hitches)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Hitch test on: wall-clock presses {} (button {:04x} every {} ms, held {} ms, "
+                     "this player's own port), forced hitches {} (every {} ms, {} ms long, jitter "
+                     "{} ms); fight scene only, live frames only",
+                     out.presses ? "on" : "off", out.button, out.period_ms, out.held_ms,
+                     out.hitches ? "on" : "off", out.every_ms, out.length_ms, out.jitter_ms);
+    }
+    return out;
+  }();
+  return s_config;
+}
+
+constexpr std::array<int, 6> HITCH_GAP_EDGES_MS = {12, 20, 34, 50, 100, 250};
+constexpr u32 HITCH_LOG_LIMIT = 80;
+
+struct HitchTestState
+{
+  bool running = false;
+  bool have_read = false;
+  std::chrono::steady_clock::time_point t0;
+  s64 last_read_ns = 0;
+  int port = -1;
+  u64 reads = 0;
+  u64 seen = 0;
+  u64 lost = 0;
+  u64 seen_once = 0;
+  s64 seen_press = -1;
+  u32 seen_press_reads = 0;
+  double longest_gap_ms = 0.0;
+  std::array<u64, HITCH_GAP_EDGES_MS.size() + 1> gaps{};
+  bool hitch_armed = false;
+  std::chrono::steady_clock::time_point next_hitch;
+  u64 hitches = 0;
+  double hitch_slept_ms = 0.0;
+  // Online, from Rollback's read-gap accounting (Rollback.h, GapCause): the presses apart for the
+  // fight in play ([0]: after GO, before GAME) and not in play ([1]: load, countdown, end), and
+  // the lost presses by what the gap they fell into went mostly on (the last slot: not known).
+  std::array<u64, 2> seen_by_play{};
+  std::array<u64, 2> lost_by_play{};
+  std::array<u64, Rollback::GAP_CAUSES + 1> lost_by_cause{};
+  std::array<u64, Rollback::GAP_CAUSES + 1> lost_in_play_by_cause{};
+};
+std::mutex s_hitch_test_mutex;
+HitchTestState s_hitch_test;
+// Over the whole run, not one fight: the log limits and the jitter sequence.
+u32 s_hitch_lost_logged = 0;
+u32 s_hitch_logged = 0;
+u32 s_hitch_serial = 0;
+// Set with the summary at the run's end: nothing is pressed, stalled or counted after it.
+std::atomic<bool> s_hitch_test_done{false};
+
+int HitchTestLocalPort(int frame)
+{
+  if (Orca::Online::Enabled())
+    return OnlineMatch::LocalSeat();
+  const int local = ReseatLocalPort(frame);
+  return local >= 0 ? local : 0;
+}
+
+// The caller holds s_hitch_test_mutex.
+void LogHitchTestSummary(const char* when, int frame)
+{
+  HitchTestState& st = s_hitch_test;
+  if (!st.running)
+    return;
+  const HitchTestConfig& config = HitchTest();
+  if (st.seen_press >= 0 && st.seen_press_reads == 1)
+    ++st.seen_once;
+  const u64 sent = st.seen + st.lost;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Hitch test: presses sent {}, seen {}, LOST {} ({:.2f}%), seen for 1 read only "
+                 "{}, held {} ms, period {} ms, button {:04x}, port {}, reads {}, longest read "
+                 "gap {:.1f} ms, read gaps <12 ms: {}, 12-20: {}, 20-34: {}, 34-50: {}, 50-100: "
+                 "{}, 100-250: {}, >250: {}, hitches forced {} of {} ms (slept {:.1f} ms in "
+                 "all), {} at frame {}",
+                 sent, st.seen, st.lost, sent ? 100.0 * static_cast<double>(st.lost) / static_cast<double>(sent) : 0.0,
+                 st.seen_once, config.presses ? config.held_ms : 0,
+                 config.presses ? config.period_ms : 0, config.presses ? config.button : u16{0},
+                 st.port + 1, st.reads, st.longest_gap_ms, st.gaps[0], st.gaps[1], st.gaps[2],
+                 st.gaps[3], st.gaps[4], st.gaps[5], st.gaps[6], st.hitches,
+                 config.hitches ? config.length_ms : 0, st.hitch_slept_ms, when, frame);
+  if (config.presses)
+  {
+    const auto side = [&st](std::size_t which) {
+      const u64 side_sent = st.seen_by_play[which] + st.lost_by_play[which];
+      return fmt::format("sent {}, seen {}, LOST {} ({:.2f}%)", side_sent, st.seen_by_play[which],
+                         st.lost_by_play[which],
+                         side_sent ? 100.0 * static_cast<double>(st.lost_by_play[which]) /
+                                         static_cast<double>(side_sent) :
+                                     0.0);
+    };
+    std::string causes;
+    for (std::size_t cause = 0; cause <= Rollback::GAP_CAUSES; ++cause)
+    {
+      if (st.lost_by_cause[cause] == 0)
+        continue;
+      causes += fmt::format("{}{}: {} ({} of them in play)", causes.empty() ? "" : "; ",
+                            cause < Rollback::GAP_CAUSES ?
+                                Rollback::GapCauseName(static_cast<Rollback::GapCause>(cause)) :
+                                "not known (not online, or no earlier read)",
+                            st.lost_by_cause[cause], st.lost_in_play_by_cause[cause]);
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Hitch test: presses with the fight IN PLAY (after GO, before GAME): {}; with "
+                   "the fight not in play (load, countdown, end; all of them when not online): "
+                   "{}; LOST presses by what the read gap they fell into went mostly on: {}; {} "
+                   "at frame {}",
+                   side(0), side(1), causes.empty() ? "none lost" : causes, when, frame);
+  }
+  st = HitchTestState{};
+}
+
+// One controller read of `port`: the button to add, and the count of presses no read saw.
+u16 HitchTestRead(int port, int frame)
+{
+  const HitchTestConfig& config = HitchTest();
+  if ((!config.presses && !config.hitches) || s_scene != "scMelee" || Rollback::IsResimulating() ||
+      s_hitch_test_done.load(std::memory_order_relaxed) || port != HitchTestLocalPort(frame))
+  {
+    return 0;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard lock(s_hitch_test_mutex);
+  HitchTestState& st = s_hitch_test;
+  st.running = true;
+  const bool first = !st.have_read;
+  if (first)
+  {
+    st.have_read = true;
+    st.t0 = now;
+    st.port = port;
+  }
+  const s64 at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - st.t0).count();
+  const s64 before_ns = st.last_read_ns;
+  const double gap_ms = static_cast<double>(at_ns - before_ns) / 1e6;
+  ++st.reads;
+  if (!first)
+  {
+    st.longest_gap_ms = std::max(st.longest_gap_ms, gap_ms);
+    std::size_t slot = 0;
+    while (slot < HITCH_GAP_EDGES_MS.size() && gap_ms >= HITCH_GAP_EDGES_MS[slot])
+      ++slot;
+    ++st.gaps[slot];
+  }
+  st.last_read_ns = at_ns;
+  if (!config.presses)
+    return 0;
+  // Press k is held over [k * period, k * period + held) after the fight's first read.
+  const s64 period_ns = s64{config.period_ms} * 1000000;
+  const s64 held_ns = s64{config.held_ms} * 1000000;
+  const s64 press_now = at_ns / period_ns;
+  const bool held = at_ns % period_ns < held_ns;
+  const s64 press_before = first ? -1 : before_ns / period_ns;
+  // What the gap this read ends went on, by Rollback's count (asked for only at a lost press).
+  // This runs before Rollback's own note of the same read (NoteControllerButtons), so its sums
+  // still hold this gap.
+  std::optional<Rollback::ReadGapInfo> cause;
+  // Presses that began after the read before this one and ended by this one: no read saw them.
+  for (s64 press = press_before + 1; press <= press_now; ++press)
+  {
+    if (press == press_now && held)
+      break;
+    ++st.lost;
+    if (!cause)
+      cause = Rollback::ReadGapAt(now);
+    const bool in_play = cause->known ? cause->in_play : Rollback::ReadGapInPlay();
+    const std::size_t slot =
+        cause->known ? static_cast<std::size_t>(cause->dominant) : Rollback::GAP_CAUSES;
+    ++st.lost_by_play[in_play ? 0 : 1];
+    ++st.lost_by_cause[slot];
+    if (in_play)
+      ++st.lost_in_play_by_cause[slot];
+    if (s_hitch_lost_logged < HITCH_LOG_LIMIT)
+    {
+      ++s_hitch_lost_logged;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Hitch test: press {} LOST: held {} ms from {} ms into the fight, between two "
+                     "reads {:.1f} ms apart, frame {}; the fight was {}; the gap went mostly on: "
+                     "{}; the input check's count of the gap ({:.1f} ms): {}",
+                     press, config.held_ms, press * config.period_ms, gap_ms, frame,
+                     in_play ? "IN PLAY" : "not in play (load, countdown or end)",
+                     cause->known ? Rollback::GapCauseName(cause->dominant) :
+                                    "not known (not online, or no earlier read)",
+                     cause->gap_ms, Rollback::DescribeReadGap(*cause));
+    }
+  }
+  if (!held)
+    return 0;
+  if (press_now == st.seen_press)
+  {
+    ++st.seen_press_reads;
+  }
+  else
+  {
+    if (st.seen_press >= 0 && st.seen_press_reads == 1)
+      ++st.seen_once;
+    st.seen_press = press_now;
+    st.seen_press_reads = 1;
+    ++st.seen;
+    // The same rule as a lost press (ReadGapAt's in_play): in play at both ends of the gap this
+    // read ends.
+    ++st.seen_by_play[Rollback::ReadGapInPlay() ? 0 : 1];
+  }
+  return config.button;
+}
+
+// Once a frame on the CPU thread: the summary when the fight is left, and the forced hitches.
+void HitchTestFrame(int frame, bool live)
+{
+  const HitchTestConfig& config = HitchTest();
+  if ((!config.presses && !config.hitches) || !live ||
+      s_hitch_test_done.load(std::memory_order_relaxed))
+  {
+    return;
+  }
+  int sleep_ms = 0;
+  u32 number = 0;
+  {
+    std::lock_guard lock(s_hitch_test_mutex);
+    HitchTestState& st = s_hitch_test;
+    if (s_scene != "scMelee")
+    {
+      LogHitchTestSummary("the fight left", frame);
+      return;
+    }
+    if (!config.hitches)
+      return;
+    st.running = true;
+    const auto now = std::chrono::steady_clock::now();
+    const auto next_after = [&config](std::chrono::steady_clock::time_point from) {
+      // A fixed sequence: the same offsets in every run.
+      int offset = 0;
+      if (config.jitter_ms > 0)
+      {
+        const u32 serial = s_hitch_serial;
+        offset = static_cast<int>(XXH3_64bits(&serial, sizeof(serial)) %
+                                  static_cast<u64>(2 * config.jitter_ms + 1)) -
+                 config.jitter_ms;
+      }
+      return from + std::chrono::milliseconds(config.every_ms + offset);
+    };
+    if (!st.hitch_armed)
+    {
+      st.hitch_armed = true;
+      st.next_hitch = next_after(now);
+      return;
+    }
+    if (now < st.next_hitch)
+      return;
+    sleep_ms = config.length_ms;
+    number = ++s_hitch_serial;
+  }
+  const auto before = std::chrono::steady_clock::now();
+  std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+  const auto after = std::chrono::steady_clock::now();
+  const double slept_ms = std::chrono::duration<double, std::milli>(after - before).count();
+  Rollback::GapAddMs(Rollback::GapCause::TestHitch, slept_ms);
+  std::lock_guard lock(s_hitch_test_mutex);
+  HitchTestState& st = s_hitch_test;
+  ++st.hitches;
+  st.hitch_slept_ms += slept_ms;
+  int offset = 0;
+  if (config.jitter_ms > 0)
+  {
+    const u32 serial = s_hitch_serial;
+    offset = static_cast<int>(XXH3_64bits(&serial, sizeof(serial)) %
+                              static_cast<u64>(2 * config.jitter_ms + 1)) -
+             config.jitter_ms;
+  }
+  st.next_hitch = after + std::chrono::milliseconds(config.every_ms + offset);
+  if (s_hitch_logged < HITCH_LOG_LIMIT)
+  {
+    ++s_hitch_logged;
+    NOTICE_LOG_FMT(ROLLBACK, "Hitch test: hitch {} forced at frame {}: asked {} ms, slept {:.1f} ms",
+                   number, frame, sleep_ms, slept_ms);
+  }
+}
+
+void HitchTestAtExit(int frame)
+{
+  if (!s_hitch_test_env)
+    return;
+  std::lock_guard lock(s_hitch_test_mutex);
+  LogHitchTestSummary("the run ending", frame);
+  s_hitch_test_done.store(true, std::memory_order_relaxed);
+}
 }
 
 bool SetInputScriptForTest(const std::string& path)
@@ -1514,6 +1937,22 @@ std::optional<GCPadStatus> InputOverride(int port)
       continue;
     if (rule.period > 0 && (rule_frame - rule.from) % rule.period >= 3)
       continue;
+    {
+      // Each rule's first use (run 135535: a joiner whose script never pressed anything).
+      static std::mutex s_fired_mutex;
+      static std::set<const InputRule*> s_fired;
+      std::lock_guard fired_lock(s_fired_mutex);
+      if (s_fired.insert(&rule).second)
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Harness input: rule first used at frame {}: port {}, scene \"{}\" visit {} "
+                       "(0 = any), frames {}-{}, buttons {:04x}{}; the harness is in scene \"{}\", "
+                       "visit {}, scene frame {}",
+                       frame, rule.port + 1, rule.scene, rule.visit, rule.from, rule.to,
+                       rule.buttons, rule.fuzz_seed ? ", random input" : "", s_scene,
+                       s_scene_visit, frame - s_scene_start);
+      }
+    }
     if (rule.fuzz_seed)
     {
       const u64 fuzz = XXH3_64bits_withSeed(
@@ -1544,6 +1983,8 @@ std::optional<GCPadStatus> InputOverride(int port)
     if (rule.c_stick_y >= 0)
       c_stick_y = rule.c_stick_y;
   }
+  if (s_hitch_test_env)
+    buttons |= HitchTestRead(port, frame);
   GCPadStatus pad;
   pad.button = buttons;
   pad.stickX = static_cast<u8>(stick_x);
@@ -1618,6 +2059,14 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
       s_scene_visit = static_cast<int>(
           std::count_if(s_scene_entries.begin(), s_scene_entries.end(),
                         [](const auto& entry) { return entry.second == s_scene; }));
+      if (!Input().empty())
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Harness input: scene \"{}\" entered at frame {}, visit {}{} ({} scene "
+                       "entries kept)",
+                       s_scene, s_frame, s_scene_visit,
+                       s_frame > s_max_frame ? "" : " (re-run)", s_scene_entries.size());
+      }
     }
     s_scene_history[s_frame] = {s_scene, s_scene_start, s_scene_visit};
     if (s_scene_history.size() > 128)
@@ -1633,6 +2082,8 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
   const bool first_pass_here = frame_here > s_max_frame;
   if (first_pass_here)
     s_shown_frame.store(frame_here, std::memory_order_relaxed);
+  if (s_hitch_test_env)
+    HitchTestFrame(frame_here, first_pass_here && !Rollback::IsResimulating());
   if (SnapshotModesAllowed())
   {
     static const std::vector<Orca::Events::PortInfo> s_test_ports = [] {
@@ -1952,6 +2403,7 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
       !s_stop_queued)
   {
     s_stop_queued = true;
+    HitchTestAtExit(frame_here);
     Core::QueueHostJob([](Core::System& host_system) { Core::Stop(host_system); });
   }
 
@@ -1959,6 +2411,7 @@ void OnFrameBoundary(const Core::CPUThreadGuard& guard)
       s_online_stop_at < 0)
   {
     s_stop_queued = true;
+    HitchTestAtExit(frame_here);
     Diag::LogSummary();
     NOTICE_LOG_FMT(ROLLBACK,
                    "Harness done at frame {}: {} re-run frames checked, {} RAM mismatches ({}), {} "

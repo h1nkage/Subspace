@@ -720,10 +720,17 @@
       }
     },
     {
-      "name": "wins 3 (dots show a best of 3)",
-      "ok": false,
+      "name": "wins 3 (a best of 5)",
+      "ok": true,
       "set": {
         "/set/wins": 3
+      }
+    },
+    {
+      "name": "wins 4",
+      "ok": false,
+      "set": {
+        "/set/wins": 4
       }
     },
     {

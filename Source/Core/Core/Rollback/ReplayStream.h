@@ -40,6 +40,14 @@ bool ProductMode();
 using Common::OfflineReplay;
 bool WatchSourceAllowed(std::string_view source, std::string_view rooms_origin, bool test_knobs,
                         std::string* error);
+// A source "watch:<room>" (a room code) or "watch:@<watch id>" (an id of the public list) becomes
+// the room's watch URL (one ticket POST to ORCA_SITE); any other source is returned as it is. Empty with *error set when no ticket came. Also used by
+// ReplayPlayback's feed socket.
+// *status, when given, gets the ticket POST's HTTP status (0 when no POST was made or nothing
+// was heard); 403 is the service's "this room is over or was never made". *full, when given, is
+// true for a 503 that says too many people are watching (*error is then the service's sentence).
+std::string WatchTarget(const std::string& source, std::string* error, int* status = nullptr,
+                        bool* full = nullptr);
 std::unique_ptr<File::IOFile> OpenReplayFile(const std::string& path, std::string* error);
 
 constexpr size_t WATCH_PENDING_MAX = 8u << 20;

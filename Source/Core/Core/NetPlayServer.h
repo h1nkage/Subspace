@@ -88,6 +88,9 @@ public:
   void StopOrcaRoom();
   void SetOrcaTournament(u8 best_of);
   u8 OrcaTournament() const;
+  // The public match server ("http(s)://host[:port]") that rollback rooms opened from now on are
+  // registered at: their games are uploaded, and listed for watching unless private.
+  void SetOrcaPublic(std::string site, bool is_private);
 
   u16 GetPort() const;
 
@@ -243,6 +246,9 @@ private:
   std::unique_ptr<Orca::Local::RoomServer> m_orca_room;
   std::atomic<u32> m_orca_start_ping{0};
   std::atomic<u8> m_orca_tournament{0};
+  // GUI thread only, as StartOrcaRoom is.
+  std::string m_orca_public_site;
+  bool m_orca_private = false;
   // Keyframe uploads arriving in parts, by player and request (server thread only).
   std::map<std::pair<PlayerId, u32>, Orca::Local::PartAssembly> m_orca_uploads;
   std::map<PlayerId, std::chrono::steady_clock::time_point> m_orca_asked;

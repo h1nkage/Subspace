@@ -599,7 +599,7 @@ void TipFrame(bool on_select, bool ready, bool b_held, int frame)
   if (!step.keep)
     return;
   if (!Orca::LocalStore::MarkSeen(TIP_KEY))
-    WARN_LOG_FMT(ROLLBACK, "Queue: couldn't keep the hold-B tip as seen");
+    NOTICE_LOG_FMT(ROLLBACK, "Queue: couldn't keep the hold-B tip as seen");
   else
     NOTICE_LOG_FMT(ROLLBACK, "Queue: frame {}: the hold-B tip is kept as seen", frame);
 }

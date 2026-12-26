@@ -3,9 +3,12 @@
 
 #include "Core/Orca/Status.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -15,6 +18,7 @@
 
 #include <fmt/format.h>
 
+#include "Common/Logging/Log.h"
 #include "Core/Orca/Activity.h"
 #include "Core/Orca/BootMemory.h"
 #include "Core/Orca/Branding.h"
@@ -134,6 +138,70 @@ void Line(std::string_view line)
     return;
   std::lock_guard lock(s_mutex);
   Print(OneLine(line) + "\n");
+}
+
+namespace
+{
+// ORCA_UI_KEY when it is well formed, else "".
+std::string UiKey()
+{
+  std::string key = GetEnv("ORCA_UI_KEY");
+  if (key.empty())
+    return key;
+  const bool good = key.size() == 32 && std::ranges::all_of(key, [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  });
+  if (good)
+    return key;
+  static std::atomic<bool> s_said{false};
+  if (!s_said.exchange(true))
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Launcher messages: ORCA_UI_KEY is not 32 hex digits ({} characters): "
+                            "no launcher is taken to be listening",
+                   key.size());
+  }
+  return {};
+}
+
+std::mutex s_ui_mutex;
+std::map<std::string, u64, std::less<>> s_ui_printed;
+}
+
+bool UiListening()
+{
+  return SessionActive() && !UiKey().empty();
+}
+
+bool Ui(std::string_view name, std::string_view json)
+{
+  if (!SessionActive())
+    return false;
+  const std::string key = UiKey();
+  if (key.empty())
+    return false;
+  const bool name_ok = !name.empty() && std::ranges::all_of(name, [](char c) {
+    return (c >= 'a' && c <= 'z') || c == '-';
+  });
+  if (!name_ok || json.size() < 2 || json.front() != '{' || json.back() != '}' ||
+      json.size() >= UI_JSON_LIMIT)
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Launcher messages: a '{}' message of {} bytes was not printed (the "
+                            "limit is {})",
+                   name_ok ? name : std::string_view("?"), json.size(), UI_JSON_LIMIT);
+    return false;
+  }
+  bool first;
+  {
+    std::lock_guard lock(s_ui_mutex);
+    first = ++s_ui_printed[std::string(name)] == 1;
+  }
+  if (first)
+  {
+    NOTICE_LOG_FMT(NETPLAY, "Launcher messages: the first '{}' message is printed ({} bytes)", name,
+                   json.size());
+  }
+  Line(fmt::format("orca-ui {} {} {}", key, name, json));
+  return true;
 }
 
 void Report(std::string_view code, std::string_view sentence)

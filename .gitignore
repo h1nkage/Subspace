@@ -57,3 +57,8 @@ CMakeUserPresets.json
 /Games/*
 !/Games/*.txt
 /Externals/FFmpeg-x264/
+
+# Subspace: private notes, Python cache, window positions
+/docs/replay-cpu-plan.md
+__pycache__/
+/imgui.ini

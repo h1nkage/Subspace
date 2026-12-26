@@ -441,6 +441,7 @@ const Info<bool> MAIN_CONFIRM_REPLAY_DELETE{{System::Main, "Interface", "Confirm
                                            true};
 const Info<ShowCursor> MAIN_SHOW_CURSOR{{System::Main, "Interface", "CursorVisibility"},
                                         ShowCursor::OnMovement};
+const Info<Tint> MAIN_TINT{{System::Main, "Interface", "Tint"}, Tint::Aperture};
 const Info<bool> MAIN_LOCK_CURSOR{{System::Main, "Interface", "LockCursor"}, false};
 const Info<std::string> MAIN_INTERFACE_LANGUAGE{{System::Main, "Interface", "LanguageCode"}, ""};
 const Info<bool> MAIN_SHOW_ACTIVE_TITLE{{System::Main, "Interface", "ShowActiveTitle"}, true};

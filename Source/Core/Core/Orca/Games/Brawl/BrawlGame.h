@@ -19,9 +19,9 @@ inline constexpr std::string_view BRAWL_REV2 = "brawl-rev2";
 inline constexpr std::string_view BRAWL_REV2_RESULTS = "brawl-rev2-results";
 inline constexpr std::string_view BRAWL_REV2_LAUNCHER = "brawl-rev2-launcher";
 
-inline constexpr int BRAWL_REV2_COMPAT = 2;
-inline constexpr int BRAWL_REV2_RESULTS_COMPAT = 1;
-inline constexpr int BRAWL_REV2_LAUNCHER_COMPAT = 0;
+inline constexpr int BRAWL_REV2_COMPAT = 3;
+inline constexpr int BRAWL_REV2_RESULTS_COMPAT = 2;
+inline constexpr int BRAWL_REV2_LAUNCHER_COMPAT = 1;
 
 Orca::Engine::Manifest Identify(const Orca::Profile* profile);
 bool ScenesReadable(const Orca::Profile* profile, std::string_view running_game,

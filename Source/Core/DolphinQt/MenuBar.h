@@ -55,6 +55,9 @@ public:
 
   void InstallUpdateManually();
 
+  // Without a Brawl disc the play and spectate entries are off.
+  void SetDisc(bool found);
+
 signals:
   // File
   void Open();
@@ -76,6 +79,7 @@ signals:
   void StartNetPlay();
   void BrowseNetPlay();
   void FindMatch();
+  void WatchGames();
   void StateLoad();
   void StateSave();
   void StateLoadSlot();
@@ -210,6 +214,9 @@ private:
 
   // File
   QAction* m_open_action;
+  QAction* m_friends_action = nullptr;
+  QAction* m_anyone_action = nullptr;
+  QAction* m_spectate_action = nullptr;
   QAction* m_exit_action;
   QAction* m_change_disc;
   QAction* m_eject_disc;

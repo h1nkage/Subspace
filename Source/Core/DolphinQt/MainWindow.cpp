@@ -10,23 +10,33 @@
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QMetaObject>
+#include <QImage>
+#include <QPointer>
 #include <QFile>
 #include <QFileInfo>
 #include <QIcon>
 #include <QMimeData>
+#include <QAction>
+#include <QHBoxLayout>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QStyleHints>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
 
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <optional>
+#include <system_error>
 #include <utility>
 #include <variant>
+#include <thread>
 
 #if defined(__unix__) || defined(__unix) || defined(__APPLE__)
 #include <signal.h>
@@ -40,8 +50,11 @@
 
 #include "Common/Config/Config.h"
 #include "Common/FileUtil.h"
+#include "Common/Logging/Log.h"
+#include "Common/StringUtil.h"
 #include "Common/ScopeGuard.h"
 #include "Common/Version.h"
+#include "Core/Orca/Games/Brawl/ReplayArt.h"
 #include "Common/WindowSystemInfo.h"
 
 #include "Core/AchievementManager.h"
@@ -69,7 +82,10 @@
 #include "Core/NetPlayProto.h"
 #include "Core/NetPlayServer.h"
 #include "Core/Orca/Games/Brawl/ReplayCapture.h"
+#include "Core/Orca/Local/ReplayForward.h"
 #include "Core/Orca/Music.h"
+#include "Core/Orca/Pf.h"
+#include "Core/Orca/Profile.h"
 #include "Core/Orca/Voices.h"
 #include "Core/State.h"
 #include "Core/System.h"
@@ -81,6 +97,7 @@
 
 #include "DolphinQt/AboutDialog.h"
 #include "DolphinQt/Achievements/AchievementsWindow.h"
+#include "DolphinQt/Chat/SaveReplay.h"
 #include "DolphinQt/CheatsManager.h"
 #include "DolphinQt/Config/FreeLookWindow.h"
 #include "DolphinQt/Config/LogConfigWidget.h"
@@ -104,16 +121,22 @@
 #include "DolphinQt/GCMemcardManager.h"
 #include "DolphinQt/GameCount.h"
 #include "DolphinQt/GameList/GameList.h"
+#include "DolphinQt/HomePicture.h"
 #include "DolphinQt/Host.h"
 #include "DolphinQt/HotkeyScheduler.h"
 #include "DolphinQt/InfinityBase/InfinityBaseWindow.h"
 #include "DolphinQt/MenuBar.h"
 #include "DolphinQt/NKitWarningDialog.h"
 #include "DolphinQt/NetPlay/MatchDialog.h"
+#include "DolphinQt/NetPlay/OrcaEngine.h"
 #include "DolphinQt/NetPlay/NetPlayBrowser.h"
 #include "DolphinQt/NetPlay/NetPlayDialog.h"
 #include "DolphinQt/NetPlay/NetPlaySetupDialog.h"
 #include "DolphinQt/NetPlay/TournamentDialog.h"
+#include "DolphinQt/NetPlay/WatchDialog.h"
+#include "DolphinQt/NetPlay/WatchSettings.h"
+#include "DolphinQt/Account/AccountHooks.h"     // [accounts W3]
+#include "DolphinQt/Account/AccountSettings.h"  // [accounts W3]
 #include "DolphinQt/QtUtils/DolphinFileDialog.h"
 #include "DolphinQt/QtUtils/FileOpenEventFilter.h"
 #include "DolphinQt/QtUtils/ModalMessageBox.h"
@@ -123,6 +146,7 @@
 #include "DolphinQt/QtUtils/WindowActivationEventFilter.h"
 #include "DolphinQt/RenderWidget.h"
 #include "DolphinQt/ReplayBrowser.h"
+#include "DolphinQt/ReplayLaunch.h"
 #include "DolphinQt/ResourcePackManager.h"
 #include "DolphinQt/Resources.h"
 #include "DolphinQt/RiivolutionBootWidget.h"
@@ -133,6 +157,7 @@
 #include "DolphinQt/TAS/GCTASInputWindow.h"
 #include "DolphinQt/TAS/WiiTASInputWindow.h"
 #include "DolphinQt/ToolBar.h"
+#include "DolphinQt/ButtonGrid.h"
 #include "DolphinQt/WiiUpdate.h"
 
 #include "UICommon/DiscordPresence.h"
@@ -231,6 +256,8 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
   setUnifiedTitleAndToolBarOnMac(true);
   setAcceptDrops(true);
   setAttribute(Qt::WA_NativeWindow);
+  // A cursor of its own: set anew each time the pointer comes in (a text cursor once stayed).
+  setCursor(Qt::ArrowCursor);
 
   if (Config::GetIsoPaths().empty())
   {
@@ -255,9 +282,14 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
   QSettings& settings = Settings::GetQSettings();
   restoreState(settings.value(QStringLiteral("mainwindow/state")).toByteArray());
   restoreGeometry(settings.value(QStringLiteral("mainwindow/geometry")).toByteArray());
+  // The saved state can hold the row of buttons as visible.
+  UpdateButtons();
   if (!Settings::Instance().IsBatchModeEnabled())
   {
     show();
+    // The window can grow while it is first shown, and the added part was sometimes never painted.
+    for (const int wait_ms : {0, 300})
+      QTimer::singleShot(wait_ms, this, [this] { update(); });
   }
 
   InitControllers();
@@ -353,6 +385,9 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
 
   Host::GetInstance()->SetMainWindowHandle(reinterpret_cast<void*>(winId()));
 
+  // Replays somebody asked to save before the launcher was closed.
+  SaveReplay::ContinuePending();
+
   if (m_pending_boot != nullptr)
   {
     StartGame(std::move(m_pending_boot));
@@ -365,6 +400,7 @@ MainWindow::~MainWindow()
   // Shut down NetPlay first to avoid race condition segfault
   Settings::Instance().ResetNetPlayClient();
   Settings::Instance().ResetNetPlayServer();
+  Orca::Local::FinishPublicThreads();
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   Config::RemoveConfigChangedCallback(m_config_changed_callback_id);
@@ -595,6 +631,7 @@ void MainWindow::ConnectMenuBar()
   connect(m_menu_bar, &MenuBar::StartNetPlay, this, &MainWindow::ShowNetPlaySetupDialog);
   connect(m_menu_bar, &MenuBar::BrowseNetPlay, this, &MainWindow::ShowNetPlayBrowser);
   connect(m_menu_bar, &MenuBar::FindMatch, this, &MainWindow::ShowMatchDialog);
+  connect(m_menu_bar, &MenuBar::WatchGames, this, &MainWindow::ShowWatchDialog);
   connect(m_menu_bar, &MenuBar::ShowFIFOPlayer, this, &MainWindow::ShowFIFOPlayer);
   connect(m_menu_bar, &MenuBar::ShowSkylanderPortal, this, &MainWindow::ShowSkylanderPortal);
   connect(m_menu_bar, &MenuBar::ShowInfinityBase, this, &MainWindow::ShowInfinityBase);
@@ -619,6 +656,14 @@ void MainWindow::ConnectMenuBar()
   connect(m_menu_bar, &MenuBar::ShowGrid, m_game_list, &GameList::SetGridView);
   connect(m_menu_bar, &MenuBar::PurgeGameListCache, m_game_list, &GameList::PurgeCache);
   connect(m_menu_bar, &MenuBar::ShowSearch, m_search_bar, &SearchBar::Show);
+  // These act on the list of games, so they show it.
+  const auto show_games = [this] {
+    if (!m_rendering_to_main)
+      m_stack->setCurrentWidget(m_game_page);
+  };
+  connect(m_menu_bar, &MenuBar::ShowList, this, show_games);
+  connect(m_menu_bar, &MenuBar::ShowGrid, this, show_games);
+  connect(m_menu_bar, &MenuBar::ShowSearch, this, show_games);
 
   connect(m_menu_bar, &MenuBar::ColumnVisibilityToggled, m_game_list,
           &GameList::OnColumnVisibilityToggled);
@@ -716,10 +761,10 @@ void MainWindow::ConnectToolBar()
   addToolBar(m_tool_bar);
 
   connect(m_tool_bar, &ToolBar::OpenPressed, this, [this] {
-    if (m_replay_browser && m_stack->currentWidget() == m_replay_browser)
-      m_stack->setCurrentWidget(m_game_page);
-    else
+    if (m_rendering_to_main || m_stack->currentWidget() == m_game_page)
       Open();
+    else
+      m_stack->setCurrentWidget(m_game_page);
   });
   connect(m_tool_bar, &ToolBar::ReplaysPressed, this, [this] {
     if (m_rendering_to_main || !m_replay_browser)
@@ -729,12 +774,11 @@ void MainWindow::ConnectToolBar()
   });
   connect(m_tool_bar, &ToolBar::NetPlayPressed, this, &MainWindow::ShowNetPlaySetupDialog);
   connect(m_tool_bar, &ToolBar::FindMatchPressed, this, &MainWindow::ShowMatchDialog);
+  connect(m_tool_bar, &ToolBar::WatchPressed, this, &MainWindow::ShowWatchDialog);
 
   connect(m_tool_bar, &ToolBar::PlayPressed, this, [this] { Play(); });
   connect(m_tool_bar, &ToolBar::PausePressed, this, &MainWindow::Pause);
   connect(m_tool_bar, &ToolBar::StopPressed, this, &MainWindow::RequestStop);
-  connect(m_tool_bar, &ToolBar::FullScreenPressed, this, &MainWindow::FullScreen);
-  connect(m_tool_bar, &ToolBar::ScreenShotPressed, this, &MainWindow::ScreenShot);
   connect(m_tool_bar, &ToolBar::SettingsPressed, this, &MainWindow::ShowSettingsWindow);
   connect(m_tool_bar, &ToolBar::ControllersPressed, this, &MainWindow::ShowControllersWindow);
   connect(m_tool_bar, &ToolBar::GraphicsPressed, this, &MainWindow::ShowGraphicsWindow);
@@ -745,6 +789,17 @@ void MainWindow::ConnectToolBar()
   connect(m_tool_bar, &ToolBar::SkipPressed, m_code_widget, &CodeWidget::Skip);
   connect(m_tool_bar, &ToolBar::ShowPCPressed, m_code_widget, &CodeWidget::ShowPC);
   connect(m_tool_bar, &ToolBar::SetPCPressed, m_code_widget, &CodeWidget::SetPC);
+}
+
+void MainWindow::UpdateButtons()
+{
+  const bool wanted = Settings::Instance().IsToolBarVisible();
+  const QWidget* const page = m_stack->currentWidget();
+  m_back_bar->setVisible(page == m_game_page || page == m_replay_browser);
+  m_open_button->setVisible(page == m_game_page);
+  // A game drawn in this window covers the home screen, and the debugger's buttons are not on it.
+  m_tool_bar->setVisible(wanted &&
+                         (m_rendering_to_main || Settings::Instance().IsDebugModeEnabled()));
 }
 
 void MainWindow::ConnectGameList()
@@ -807,6 +862,18 @@ void MainWindow::ConnectStack()
 
   connect(&Settings::Instance(), &Settings::GameCountVisibilityChanged, update_spacing);
 
+  // The home screen comes first: it is what the window opens with.
+  m_button_grid = new ButtonGrid(m_tool_bar->GridActions());
+  m_button_grid->SetMessage(GameList::EmptyMessage());
+  connect(m_button_grid, &ButtonGrid::MessageDoubleClicked, m_game_list,
+          &GameList::ChooseGamesFolder);
+  connect(&Settings::Instance(), &Settings::GameListRefreshCompleted, this, &MainWindow::CheckDisc);
+  connect(m_game_list, &GameList::GameCountUpdated, this, [this](int total, int) {
+    if (std::exchange(m_games_seen, total) != total)
+      CheckDisc();
+  });
+  CheckDisc();
+  m_stack->addWidget(m_button_grid);
   m_stack->addWidget(widget);
   m_game_page = widget;
   m_replay_browser = new ReplayBrowser;
@@ -815,9 +882,41 @@ void MainWindow::ConnectStack()
            !Settings::Instance().GetNetPlayClient() && !Settings::Instance().GetNetPlayServer() &&
            !(m_match_dialog && m_match_dialog->isVisible());
   });
+  // Its Close button leads back home, as the Back button above it does.
+  m_replay_browser->SetClose([this] { m_stack->setCurrentWidget(m_button_grid); });
   m_stack->addWidget(m_replay_browser);
 
-  setCentralWidget(m_stack);
+  // The games and the replays take the whole window; one button leads back home.
+  auto* const back_action = new QAction(tr("Back"), this);
+  back_action->setIcon(style()->standardIcon(QStyle::SP_ArrowBack));
+  connect(back_action, &QAction::triggered, this, [this] { m_stack->setCurrentWidget(m_button_grid); });
+  auto* const open_action = new QAction(tr("Open..."), this);
+  connect(open_action, &QAction::triggered, this, &MainWindow::Open);
+  m_back_bar = new QWidget;
+  auto* const back_layout = new QHBoxLayout(m_back_bar);
+  back_layout->setContentsMargins(6, 4, 6, 0);
+  back_layout->addWidget(new RaisedButton(back_action, true));
+  back_layout->addStretch();
+  m_open_button = new RaisedButton(open_action, true);
+  back_layout->addWidget(m_open_button);
+  const auto update_open_icon = [open_action] {
+    open_action->setIcon(Resources::GetThemeIcon("open"));
+  };
+  update_open_icon();
+  connect(&Settings::Instance(), &Settings::ThemeChanged, this, update_open_icon);
+
+  auto* const central = new QWidget;
+  auto* const central_layout = new QVBoxLayout(central);
+  central_layout->setContentsMargins(0, 0, 0, 0);
+  central_layout->setSpacing(0);
+  central_layout->addWidget(m_back_bar);
+  central_layout->addWidget(m_stack, 1);
+  setCentralWidget(central);
+
+  connect(m_stack, &QStackedWidget::currentChanged, this, &MainWindow::UpdateButtons);
+  connect(&Settings::Instance(), &Settings::ToolBarVisibilityChanged, this,
+          &MainWindow::UpdateButtons);
+  connect(&Settings::Instance(), &Settings::DebugModeToggled, this, &MainWindow::UpdateButtons);
 
   setDockOptions(DockOption::AllowNestedDocks | DockOption::AllowTabbedDocks);
   setTabPosition(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea, QTabWidget::North);
@@ -843,6 +942,71 @@ void MainWindow::ConnectStack()
   tabifyDockWidget(m_log_widget, m_network_widget);
   tabifyDockWidget(m_log_widget, m_jit_widget);
   tabifyDockWidget(m_log_widget, m_assembler_widget);
+}
+
+void MainWindow::CheckDisc()
+{
+  if (std::exchange(m_disc_check, m_disc_check == DiscCheck::None ? DiscCheck::Runs :
+                                                                    DiscCheck::Again) !=
+      DiscCheck::None)
+  {
+    return;
+  }
+  std::thread([self = QPointer<MainWindow>(this), known = m_disc_shown] {
+    // The picture is on every version of the disc. A file that changed is read again.
+    std::string disc = ReplayLaunch::FindBrawlDisc(0).value_or("");
+    const std::string path = disc;
+    if (!disc.empty())
+    {
+      std::error_code ec;
+      const std::filesystem::path file = StringToPath(path);
+      const auto size = std::filesystem::file_size(file, ec);
+      const auto written = std::filesystem::last_write_time(file, ec).time_since_epoch().count();
+      disc += fmt::format("|{}|{}", size, written);
+    }
+    HomePicture picture;
+    if (!disc.empty() && disc != known)
+    {
+      const auto start = std::chrono::steady_clock::now();
+      const auto images = Orca::UX::ReplayArt::Home(path);
+      const auto view = [](const std::optional<Orca::UX::ReplayArt::Image>& image) {
+        return image ? QImage(image->rgba.data(), image->width, image->height, image->width * 4,
+                              QImage::Format_RGBA8888) :
+                       QImage();
+      };
+      // The background comes with the app; only the circle is read from the disc.
+      const QImage light(QString::fromStdString(File::GetSysDirectory() + "Resources/home_light.png"));
+      picture = MakeHomePicture(light, view(images.circle));
+      NOTICE_LOG_FMT(COMMON, "Home screen: pictures read and made in {} ms: background {}, circle {}",
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now() - start)
+                         .count(),
+                     !picture.light.isNull(), !picture.ring.isNull());
+    }
+    const bool whole = !picture.light.isNull() && !picture.ring.isNull();
+    QMetaObject::invokeMethod(
+        qApp,
+        [self, disc, known, picture, whole] {
+          if (!self)
+            return;
+          if (disc.empty() || disc != known)
+          {
+            NOTICE_LOG_FMT(COMMON, "Home screen: {}",
+                           disc.empty() ? "no Brawl disc: the message asks for one" :
+                           !whole       ? "a Brawl disc, but not all its pictures were found" :
+                                          "the pictures from the Brawl disc are shown");
+            self->m_button_grid->SetDisc(!disc.empty(), picture);
+            self->m_tool_bar->SetDisc(!disc.empty());
+            self->m_menu_bar->SetDisc(!disc.empty());
+          }
+          // Without its picture it is tried again: the file may still be on its way.
+          if (disc != known)
+            self->m_disc_shown = whole ? disc : std::string();
+          if (std::exchange(self->m_disc_check, DiscCheck::None) == DiscCheck::Again)
+            self->CheckDisc();
+        },
+        Qt::QueuedConnection);
+  }).detach();
 }
 
 void MainWindow::RefreshGameList()
@@ -873,6 +1037,14 @@ QStringList MainWindow::PromptFileNames()
 
 void MainWindow::ChangeDisc()
 {
+  // A disc change on one machine only would desync an online match (the other player keeps
+  // the old disc). The menu item and the hotkey both land here.
+  if (Orca::SessionActive())
+  {
+    Core::DisplayMessage("Changing the disc is disabled in online sessions", 3000);
+    return;
+  }
+
   std::vector<std::string> paths = StringListToStdVector(PromptFileNames());
 
   if (paths.empty())
@@ -883,6 +1055,13 @@ void MainWindow::ChangeDisc()
 
 void MainWindow::EjectDisc()
 {
+  // As for ChangeDisc: a user eject on one machine only would desync an online match.
+  if (Orca::SessionActive())
+  {
+    Core::DisplayMessage("Ejecting the disc is disabled in online sessions", 3000);
+    return;
+  }
+
   m_system.GetDVDInterface().EjectDisc(Core::CPUThreadGuard{m_system}, DVD::EjectCause::User);
 }
 
@@ -1266,6 +1445,18 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
   // We need the render widget before booting.
   ShowRenderWidget();
 
+  // Costume and stage files (.pac) are compared with the disc's own.
+  std::string brawl_disc;
+  if (parameters)
+  {
+    if (const auto* disc = std::get_if<BootParameters::Disc>(&parameters->parameters);
+        disc && disc->volume && disc->volume->GetGameID() == "RSBE01")
+    {
+      brawl_disc = disc->path;
+    }
+  }
+  Orca::Pf::SetLauncherDisc(std::move(brawl_disc));
+
   // Boot up, show an error if it fails to load the game.
   if (!BootManager::BootCore(m_system, std::move(parameters),
                              ::GetWindowSystemInfo(m_render_widget->windowHandle())))
@@ -1352,6 +1543,7 @@ void MainWindow::HideRenderWidget(bool reinit, bool is_exit)
     m_render_widget->setParent(nullptr);
     m_rendering_to_main = false;
     m_stack->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    UpdateButtons();
     disconnect(Host::GetInstance(), &Host::RequestTitle, this, &MainWindow::setWindowTitle);
     setWindowTitle(QString::fromStdString(Common::GetScmDescStr()));
   }
@@ -1395,12 +1587,6 @@ void MainWindow::ShowNetPlaySettingsWindow()
 {
   ShowSettingsWindow();
   m_settings_window->SelectPane(SettingsWindowPaneIndex::NetPlay);
-}
-
-void MainWindow::ShowTriforceWindow()
-{
-  ShowSettingsWindow();
-  m_settings_window->SelectPane(SettingsWindowPaneIndex::Triforce);
 }
 
 void MainWindow::ShowFreeLookWindow()
@@ -1488,18 +1674,41 @@ void MainWindow::ShowGraphicsWindow()
 
 void MainWindow::ShowNetPlaySetupDialog()
 {
-  m_netplay_setup_dialog->show();
-  m_netplay_setup_dialog->raise();
-  m_netplay_setup_dialog->activateWindow();
+  // The first time, the name is asked for before the window opens (the owner, 2026-12-26).
+  AccountHooks::Instance()->AskName(this, [this] {
+    m_netplay_setup_dialog->show();
+    m_netplay_setup_dialog->raise();
+    m_netplay_setup_dialog->activateWindow();
+  });
 }
 
 void MainWindow::ShowMatchDialog()
 {
-  if (!m_match_dialog)
-    m_match_dialog = new MatchDialog(m_game_list->GetGameListModel(), this);
-  m_match_dialog->show();
-  m_match_dialog->raise();
-  m_match_dialog->activateWindow();
+  AccountHooks::Instance()->AskName(this, [this] {
+    if (!m_match_dialog)
+      m_match_dialog = new MatchDialog(m_game_list->GetGameListModel(), this);
+    m_match_dialog->show();
+    m_match_dialog->raise();
+    m_match_dialog->activateWindow();
+  });
+}
+
+void MainWindow::ShowWatchDialog()
+{
+  if (!m_watch_dialog)
+  {
+    m_watch_dialog = new WatchDialog(
+        [this] {
+          return Core::GetState(m_system) == Core::State::Uninitialized &&
+                 !Settings::Instance().GetNetPlayClient() &&
+                 !Settings::Instance().GetNetPlayServer() &&
+                 !(m_match_dialog && m_match_dialog->Busy());
+        },
+        this);
+  }
+  m_watch_dialog->show();
+  m_watch_dialog->raise();
+  m_watch_dialog->activateWindow();
 }
 
 void MainWindow::ShowNetPlayBrowser()
@@ -1703,6 +1912,18 @@ void MainWindow::NetPlayInit()
           &MainWindow::UpdateScreenSaverInhibition);
 }
 
+// With Friends games run in the user folder that another game may be using. Asked again when the
+// room's game starts (NetPlayDialog::StartOrcaEngine).
+static bool RefuseWhileAGameRuns()
+{
+  const QString refusal = OrcaEngine::Refusal(FolderUse::Kind::Match);
+  if (refusal.isEmpty())
+    return false;
+  NOTICE_LOG_FMT(COMMON, "With Friends: not opened: another game runs");
+  ModalMessageBox::critical(nullptr, QObject::tr("Error"), refusal);
+  return true;
+}
+
 bool MainWindow::NetPlayJoin()
 {
   if (!Core::IsUninitialized(m_system))
@@ -1718,6 +1939,9 @@ bool MainWindow::NetPlayJoin()
                               tr("A NetPlay Session is already in progress!"));
     return false;
   }
+
+  if (RefuseWhileAGameRuns())
+    return false;
 
   auto server = Settings::Instance().GetNetPlayServer();
 
@@ -1757,6 +1981,8 @@ bool MainWindow::NetPlayJoin()
       host_ip, host_port, m_netplay_dialog, nickname,
       NetPlay::NetTraversalConfig{is_hosting_netplay ? false : is_traversal, traversal_host,
                                   traversal_port}));
+  Settings::Instance().GetNetPlayClient()->SetOrcaPublicSite(
+      MatchServerSite(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_SERVER)));
 
   if (!Settings::Instance().GetNetPlayClient()->IsConnected())
   {
@@ -1792,6 +2018,9 @@ bool MainWindow::NetPlayHost(const UICommon::GameFile& game)
     return false;
   }
 
+  if (RefuseWhileAGameRuns())
+    return false;
+
   // Settings
   u16 host_port = Config::Get(Config::NETPLAY_HOST_PORT);
   const std::string traversal_choice = Config::Get(Config::NETPLAY_TRAVERSAL_CHOICE);
@@ -1823,6 +2052,11 @@ bool MainWindow::NetPlayHost(const UICommon::GameFile& game)
 
   Settings::Instance().GetNetPlayServer()->SetOrcaTournament(
       static_cast<u8>(TournamentDialog::BestOf()));
+  Settings::Instance().GetNetPlayServer()->SetOrcaPublic(
+      MatchServerSite(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_SERVER)),
+      // [accounts W3] The one "Disallow Spectators" box. W2's bridge sends it to the match server
+      // as "private" plus "unlisted".
+      AccountSettings::DisallowSpectators());
   Settings::Instance().GetNetPlayServer()->ChangeGame(game.GetSyncIdentifier(),
                                                       m_game_list->GetNetPlayName(game));
 

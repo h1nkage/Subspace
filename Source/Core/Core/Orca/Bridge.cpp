@@ -297,7 +297,7 @@ std::optional<picojson::object> Request(picojson::object request, std::chrono::m
     std::lock_guard lock(w.mutex);
     if (w.closed || !w.writer)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca bridge: no {} to the app", w.closed ? "stdin" : "stdout");
+      NOTICE_LOG_FMT(NETPLAY, "Orca bridge: no {} to the app", w.closed ? "stdin" : "stdout");
       return std::nullopt;
     }
     id = ++w.next_id;

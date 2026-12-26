@@ -43,6 +43,17 @@ add_executable(dolphin-emu
   CheatSearchWidget.h
   CheatsManager.cpp
   CheatsManager.h
+  Chat/ChatModel.cpp
+  Chat/ChatModel.h
+  Chat/ChatPanel.cpp
+  Chat/ChatPanel.h
+  Chat/ChatSettings.h
+  Chat/EngineLines.cpp
+  Chat/EngineLines.h
+  Chat/GameChatWindow.cpp
+  Chat/GameChatWindow.h
+  Chat/SaveReplay.cpp
+  Chat/SaveReplay.h
   Achievements/AchievementBox.cpp
   Achievements/AchievementBox.h
   Achievements/AchievementHeaderWidget.cpp
@@ -317,6 +328,8 @@ add_executable(dolphin-emu
   MenuBar.h
   NetPlay/ChunkedProgressDialog.cpp
   NetPlay/ChunkedProgressDialog.h
+  NetPlay/FolderUse.cpp
+  NetPlay/FolderUse.h
   NetPlay/GameDigestDialog.cpp
   NetPlay/GameDigestDialog.h
   NetPlay/GameListDialog.cpp
@@ -339,6 +352,44 @@ add_executable(dolphin-emu
   NetPlay/PadMappingDialog.h
   NetPlay/TournamentDialog.cpp
   NetPlay/TournamentDialog.h
+  NetPlay/WatchDialog.cpp
+  NetPlay/WatchDialog.h
+  # [accounts W3] accounts, friends, invitations
+  Account/AccountBadge.cpp
+  Account/AccountBadge.h
+  Account/AccountHooks.cpp
+  Account/AccountHooks.h
+  Account/AccountLook.cpp
+  Account/AccountLook.h
+  Account/AccountSettings.h
+  Account/AddFriendDialog.cpp
+  Account/AddFriendDialog.h
+  Account/AvatarArt.cpp
+  Account/AvatarArt.h
+  Account/AvatarPicker.cpp
+  Account/AvatarPicker.h
+  Account/FriendCell.cpp
+  Account/FriendCell.h
+  Account/FriendChatDialog.cpp
+  Account/FriendChatDialog.h
+  Account/FriendsListDialog.cpp
+  Account/FriendsListDialog.h
+  Account/GameProgram.cpp
+  Account/GameProgram.h
+  Account/InvitePopup.cpp
+  Account/InvitePopup.h
+  Account/OnlineNowTab.cpp
+  Account/OnlineNowTab.h
+  Account/SignInDialog.cpp
+  Account/SignInDialog.h
+  # [accounts W3] end
+  NetPlay/WatchSettings.h
+  NetPlay/WatchListModel.cpp
+  NetPlay/WatchListModel.h
+  NetPlay/WatchRowDelegate.cpp
+  NetPlay/WatchRowDelegate.h
+  HomeLook.cpp
+  HomeLook.h
   NANDRepairDialog.cpp
   NANDRepairDialog.h
   NKitWarningDialog.cpp
@@ -369,6 +420,7 @@ add_executable(dolphin-emu
   QtUtils/NonAutodismissibleMenu.h
   QtUtils/NonDefaultQPushButton.cpp
   QtUtils/NonDefaultQPushButton.h
+  QtUtils/OneByOne.h
   QtUtils/ParallelProgressDialog.h
   QtUtils/PartiallyClosableTabWidget.cpp
   QtUtils/PartiallyClosableTabWidget.h
@@ -443,6 +495,10 @@ add_executable(dolphin-emu
   TAS/TASSpinBox.h
   TAS/WiiTASInputWindow.cpp
   TAS/WiiTASInputWindow.h
+  ButtonGrid.cpp
+  ButtonGrid.h
+  HomePicture.cpp
+  HomePicture.h
   ToolBar.cpp
   ToolBar.h
   Translation.cpp

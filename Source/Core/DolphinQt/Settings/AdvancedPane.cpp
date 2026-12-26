@@ -277,7 +277,7 @@ void AdvancedPane::CreateLayout()
 
   m_ram_override_checkbox->SetDescription(
       tr("Sets the amount of RAM in the emulated console to the values provided.<br><br>"
-         "<b>WARNING</b>: Enabling this will completely break many games. By default, Dolphin "
+         "<b>WARNING</b>: Enabling this will completely break many games. By default, Subspace "
          "determines what value is required based on the game information."
          "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>"));
 
@@ -315,7 +315,7 @@ void AdvancedPane::CreateLayout()
          "your current system time."
          "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>"));
 
-  auto* reset_group = new QGroupBox(tr("Reset Dolphin Settings"));
+  auto* reset_group = new QGroupBox(tr("Reset Subspace Settings"));
   reset_group->setLayout(new QVBoxLayout());
   main_layout->addWidget(reset_group);
 
@@ -401,8 +401,8 @@ void AdvancedPane::Update()
 void AdvancedPane::OnResetButtonClicked()
 {
   if (ModalMessageBox::question(
-          this, tr("Reset Dolphin Settings"),
-          tr("Are you sure you want to restore all Dolphin settings to their default "
+          this, tr("Reset Subspace Settings"),
+          tr("Are you sure you want to restore all Subspace settings to their default "
              "values? This action cannot be undone!\n"
              "All customizations or changes you have made will be lost.\n\n"
              "Do you want to proceed?"),

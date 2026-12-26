@@ -78,6 +78,12 @@ public:
 
   void TimeBaseSet();
   u64 GetFakeTimeBase() const;
+
+  // Orca, sound rollback: ticks until the next audio DMA block (-1: not known), and setting it. A
+  // load puts the audio clock where it was at the loop top it restores, so the re-run's audio
+  // frames fall where the replaced run's did.
+  s64 TicksToAudioDMA() const;
+  void SetTicksToAudioDMA(s64 ticks);
   // Custom RTC
   s64 GetLocalTimeRTCOffset() const;
 
@@ -116,6 +122,7 @@ private:
   CoreTiming::EventType* m_event_type_vi_guard = nullptr;
   CoreTiming::EventType* m_event_type_vi_pre_boundary = nullptr;
   CoreTiming::EventType* m_event_type_audio_dma = nullptr;
+  u64 m_audio_dma_due = 0;  // Orca: when the next audio DMA block is due (0: not known)
   CoreTiming::EventType* m_event_type_dsp = nullptr;
   CoreTiming::EventType* m_event_type_ipc_hle = nullptr;
   CoreTiming::EventType* m_event_type_gpu_sleeper = nullptr;

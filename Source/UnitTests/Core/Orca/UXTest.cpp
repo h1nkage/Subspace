@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -552,34 +554,68 @@ std::vector<Orca::Events::PortInfo> Ports(std::initializer_list<Orca::Events::Po
 {
   return list;
 }
+
+// The words of Dolphin's on-screen messages, the first queued first. Read from what they draw:
+// ImGui's log copies the text of every window. Reading them clears them.
+std::vector<std::string> TakeOnScreenMessages()
+{
+  ImGuiContext* const before = ImGui::GetCurrentContext();
+  ImGuiContext* const context = ImGui::CreateContext();
+  ImGui::SetCurrentContext(context);
+  ImGuiIO& io = ImGui::GetIO();
+  io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+  io.IniFilename = nullptr;
+  io.DisplaySize = ImVec2(1280, 720);
+  io.DeltaTime = 1.0f / 60;
+  io.Fonts->AddFontDefault();
+  std::string log;
+  ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+  platform.Platform_ClipboardUserData = &log;
+  platform.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+    *static_cast<std::string*>(ImGui::GetPlatformIO().Platform_ClipboardUserData) = text;
+  };
+  ImGui::NewFrame();
+  ImGui::LogToClipboard();
+  OSD::DrawMessages();
+  ImGui::LogFinish();
+  OSD::ClearMessages();
+  // Drawing none puts MessagesBottom back to 0 for the tests that follow.
+  OSD::DrawMessages();
+  ImGui::Render();
+  ImGui::DestroyContext(context);
+  ImGui::SetCurrentContext(before);
+
+  std::vector<std::string> lines(1);
+  for (const char c : log)
+  {
+    if (c == '\n')
+      lines.emplace_back();
+    else if (c != '\r')
+      lines.back() += c;
+  }
+  std::erase(lines, "");
+  return lines;
+}
 }
 
 TEST(OrcaUXOverlay, ToastsFollowThePortListOnceEach)
 {
+  using Lines = std::vector<std::string>;
+  OSD::ClearMessages();
   OverlayModel m;
   m.OnPorts(0, Ports({{0, "cy", false}}), 0);
-  EXPECT_TRUE(m.View(10, Stats::Off).toasts.empty());
+  EXPECT_EQ(TakeOnScreenMessages(), Lines{});
   m.OnPorts(300, Ports({{0, "cy", false}, {1, "ada", true}}), 1000);
   m.OnPorts(300, Ports({{0, "cy", false}, {1, "ada", true}}), 1010);
-  auto v = m.View(1100, Stats::Off);
-  ASSERT_EQ(v.toasts.size(), 1u);
-  EXPECT_EQ(v.toasts[0].text, "ada joined on port 2");
-  EXPECT_FLOAT_EQ(v.toasts[0].alpha, 1);
-  EXPECT_NEAR(m.View(3750, Stats::Off).toasts[0].alpha, 0.5f, 1e-4);
-  EXPECT_TRUE(m.View(4001, Stats::Off).toasts.empty());
+  EXPECT_EQ(TakeOnScreenMessages(), Lines{"ada joined in Port 2"});
   m.OnPorts(900, Ports({{0, "cy", false}}), 5000);
-  v = m.View(5001, Stats::Off);
-  ASSERT_EQ(v.toasts.size(), 1u);
-  EXPECT_EQ(v.toasts[0].text, "ada left");
+  EXPECT_EQ(TakeOnScreenMessages(), Lines{"ada left"});
   m.OnPorts(120, Ports({{0, "bo", true}, {1, "cy", false}}), 5100);
-  const auto joined = m.View(5101, Stats::Off).toasts;
-  ASSERT_EQ(joined.size(), 2u);
-  EXPECT_EQ(joined[1].text, "bo joined on port 1");
+  EXPECT_EQ(TakeOnScreenMessages(), Lines{"bo joined in Port 1"});
 
   OverlayModel joiner;
   joiner.OnPorts(0, Ports({{0, "cy", true}, {1, "ada", false}}), 0);
-  ASSERT_EQ(joiner.View(1, Stats::Off).toasts.size(), 1u);
-  EXPECT_EQ(joiner.View(1, Stats::Off).toasts[0].text, "cy is on port 1");
+  EXPECT_EQ(TakeOnScreenMessages(), Lines{"cy is in Port 1"});
 }
 
 TEST(OrcaUXOverlay, NothingInAPictureTooThinForText)
@@ -603,7 +639,8 @@ protected:
         ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
     io.Fonts->AddFontDefault();
     InitOverlay();
-    ShowToast("ada joined on port 2");
+    // A chat card, since notices are Dolphin's own messages and not the overlay's.
+    ShowChat("ada", "hi");
   }
   void TearDown() override
   {
@@ -790,7 +827,7 @@ TEST(OrcaUXOverlay, WaitingOnlyAfterAQuarterSecondOfStall)
   EXPECT_EQ(m.View(100, Stats::Off).waiting, "");
   link.stalled_ms = 260;
   m.Update(link, 160);
-  EXPECT_EQ(m.View(160, Stats::Off).waiting, "Waiting for ada\u2026");
+  EXPECT_EQ(m.View(160, Stats::Off).waiting, "Waiting for ada...");
   EXPECT_EQ(m.View(160, Stats::Off).signal, Signal::Bad);
   link.stalled_ms = -1;
   m.Update(link, 200);
@@ -915,6 +952,9 @@ TEST(OrcaUXOverlay, FrameMeterColourThresholds)
   };
   auto f = at_rate(18.2);
   EXPECT_EQ(f.perf, "55 fps · 18 ms");
+  EXPECT_EQ(f.perf_level, Signal::Bad);
+  f = at_rate(17.4);
+  EXPECT_EQ(f.perf, "58 fps · 17 ms");
   EXPECT_EQ(f.perf_level, Signal::Ok);
   f = at_rate(22.3);
   EXPECT_EQ(f.perf, "45 fps · 22 ms");
@@ -936,9 +976,28 @@ TEST(OrcaUXOverlay, FrameMeterColourThresholds)
   EXPECT_EQ(f.perf_level, Signal::Good);
   f = one_late(25);
   EXPECT_EQ(f.perf, "60 fps · 25 ms");
-  EXPECT_EQ(f.perf_level, Signal::Ok);
+  EXPECT_EQ(f.perf_level, Signal::Good);
   f = one_late(40);
   EXPECT_EQ(f.perf, "59 fps · 40 ms");
+  EXPECT_EQ(f.perf_level, Signal::Good);
+
+  // Each hitch is caught up at once, so the rate stays full and only the count of hitches is left.
+  const auto hitches = [](int count) {
+    OverlayModel m;
+    Pacer p;
+    p.Until(m, 3000);
+    for (int i = 0; i < count; ++i)
+    {
+      p.Late(m, 34);
+      p.Late(m, 1);
+    }
+    return m.View(p.Until(m, p.t + 200), Stats::Off, Perf::Fps);
+  };
+  f = hitches(OverlayModel::PERF_BAD_HITCHES - 1);
+  EXPECT_EQ(f.perf, "60 fps · 34 ms");
+  EXPECT_EQ(f.perf_level, Signal::Good);
+  f = hitches(OverlayModel::PERF_BAD_HITCHES);
+  EXPECT_EQ(f.perf, "60 fps · 34 ms");
   EXPECT_EQ(f.perf_level, Signal::Bad);
 }
 
@@ -959,9 +1018,9 @@ TEST(OrcaUXOverlay, FrameMeterHoldsTheColourTwoSecondsAfterTheReadoutClears)
   EXPECT_EQ(f.perf, "60 fps · 17 ms");
   EXPECT_EQ(f.perf_level, Signal::Good);
 
-  const double dip = p.Late(m, 26);
+  const double dip = p.Late(m, 60);
   f = m.View(p.Until(m, dip + 400), Stats::Off, Perf::Fps);
-  EXPECT_EQ(f.perf, "60 fps · 26 ms");
+  EXPECT_EQ(f.perf, "58 fps · 60 ms");
   EXPECT_EQ(f.perf_level, Signal::Ok);
   EXPECT_EQ(m.View(p.Until(m, dip + 2900), Stats::Off, Perf::Fps).perf_level, Signal::Ok);
   EXPECT_EQ(m.View(p.Until(m, dip + 3100), Stats::Off, Perf::Fps).perf_level, Signal::Good);
@@ -984,7 +1043,7 @@ TEST(OrcaUXOverlay, FrameMeterCountsShownFramesOnlyAndTimesReRunsIntoThem)
   }
   const auto f = m.View(t - 1, Stats::Off, Perf::Fps);
   EXPECT_EQ(f.perf, "56 fps · 23 ms");
-  EXPECT_EQ(f.perf_level, Signal::Ok);
+  EXPECT_EQ(f.perf_level, Signal::Bad);
 
   OverlayModel joiner;
   Pacer p;
@@ -1400,34 +1459,40 @@ void ExpectBootSaveGroup(const std::vector<GamePatch>& patches)
   EXPECT_EQ(words, 6);
 }
 
-void ExpectItemDefaultGroup(const std::vector<GamePatch>& patches, u32 item_switch)
+void ExpectDefaultRulesGroup(const std::vector<GamePatch>& patches)
 {
   const auto first = std::find_if(patches.begin(), patches.end(),
-                                  [](const GamePatch& p) { return p.address == 0x9017BE50; });
+                                  [](const GamePatch& p) { return p.address == 0x9017F360; });
   ASSERT_NE(first, patches.end());
   ASSERT_GE(patches.end() - first, 4);
   const std::span<const GamePatch> group(&*first, 4);
+  std::vector<u32> originals, landed;
   for (size_t i = 0; i < group.size(); ++i)
   {
-    EXPECT_EQ(group[i].address, 0x9017BE50u + 4 * i);
-    EXPECT_TRUE(group[i].original.has_value()) << std::hex << group[i].address;
+    EXPECT_EQ(group[i].address, 0x9017F360u + 4 * i);
+    ASSERT_TRUE(group[i].original.has_value()) << std::hex << group[i].address;
     EXPECT_EQ(group[i].joins_previous, i != 0) << std::hex << group[i].address;
+    EXPECT_TRUE(group[i].when.empty()) << std::hex << group[i].address;
+    originals.push_back(*group[i].original);
+    landed.push_back(group[i].value);
   }
   if (first + 4 != patches.end())
     EXPECT_FALSE(first[4].joins_previous) << std::hex << first[4].address;
-  constexpr u32 marker = 0x4F524341;
-  std::vector<u32> landed;
-  for (const GamePatch& p : group)
-    landed.push_back(p.value);
-  EXPECT_EQ(landed, (std::vector<u32>{0, marker, item_switch, 0xFFFFFFFF}));
+  EXPECT_EQ(originals, (std::vector<u32>{0x00000002, 0x03000A00, 0x00000100, 0x01000000}));
+  EXPECT_EQ(landed, (std::vector<u32>{0x4F520108, 0x03000A00, 0x08010100, 0x01000000}));
   const auto applies = [&](std::vector<u32> now) { return GroupApplies(group, now); };
-  EXPECT_TRUE(applies({0x02000000, 0, item_switch, 0xFFFFFFFF}));
+  EXPECT_TRUE(applies(originals));
   EXPECT_FALSE(applies(landed));
-  EXPECT_FALSE(applies({0x02000000, marker, item_switch, 0xFFFFFFFF}));
-  EXPECT_FALSE(applies({0x01000000, marker, item_switch, 0xFFFFFFFF}));
-  for (const u32 frequency : {0x00000000u, 0x01000000u, 0x03000000u, 0x02000001u})
-    EXPECT_FALSE(applies({frequency, 0, item_switch, 0xFFFFFFFF})) << std::hex << frequency;
-  EXPECT_FALSE(applies({0x02000000, 0, item_switch & ~1u, 0xFFFFFFFF}));
+  for (size_t i = 0; i < originals.size(); ++i)
+  {
+    std::vector<u32> other = originals;
+    other[i] ^= 1;
+    EXPECT_FALSE(applies(other)) << i;
+  }
+  // The marker stays when a player picks the game's defaults again, so the group doesn't come back.
+  std::vector<u32> picked = originals;
+  picked[0] |= 0x4F520000;
+  EXPECT_FALSE(applies(picked));
 }
 }
 
@@ -1564,12 +1629,34 @@ TEST(OrcaUXGamePatches, BrawlRunsTheVSyncMove)
   EXPECT_EQ(0x80024028u + (0x481C4904u & 0x03FFFFFC), 0x801E892Cu);
 }
 
-TEST(OrcaUXGamePatches, ItemsOffIsOneGroupThatLandsOnlyOnTheGamesDefaults)
+TEST(OrcaUXGamePatches, ItemsAreOffInTheShippedSave)
 {
+  // Items off is no patch: it comes from the standard save, which OrcaEngine.cpp's PrepareUserFolder
+  // copies in before every online game and WiiRoot.cpp's SeedStandardSave for a local game without a
+  // save. The menu data (0x9017BE50 in RAM) is at 0x818 in both copies the save keeps.
+  constexpr size_t MENU_DATA = 0x818;
+  for (const char* name : {"autosv0.bin", "autosv1.bin"})
   {
-    SCOPED_TRACE("RSBE01.patches");
-    ExpectItemDefaultGroup(ShippedPatches("RSBE01.patches"), 0xFFFFFFFF);
+    SCOPED_TRACE(name);
+    const std::string path = (std::filesystem::path(__FILE__).parent_path() /
+                              "../../../../Data/Sys/Subspace/Saves/RSBE01/data" / name)
+                                 .string();
+    std::string save;
+    ASSERT_TRUE(File::ReadFileToString(path, save)) << path;
+    ASSERT_GT(save.size(), MENU_DATA + 0x18);
+    const auto at = [&](size_t offset) { return static_cast<u8>(save[MENU_DATA + offset]); };
+    // The sound balance in the middle shows that the offsets are still the menu data's.
+    ASSERT_EQ(at(0x18), 0x32);
+    EXPECT_EQ(at(0), 0) << "item frequency None";
+    constexpr std::array<u8, 8> item_switch{0x00, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    for (size_t i = 0; i < item_switch.size(); ++i)
+      EXPECT_EQ(at(8 + i), item_switch[i]) << "item switch byte " << i;
   }
+}
+
+TEST(OrcaUXGamePatches, TheDefaultRulesAreOneGroupThatLandsOnlyOnTheGamesDefaults)
+{
+  ExpectDefaultRulesGroup(ShippedPatches("RSBE01.patches"));
 }
 
 TEST(OrcaUXFreeSpace, TheBlockAndTheCavesFitAndNoShippedPatchStraysIntoThem)
@@ -1623,6 +1710,123 @@ TEST(OrcaUXFreeSpace, TheBlockAndTheCavesFitAndNoShippedPatchStraysIntoThem)
   }
 }
 
+namespace
+{
+constexpr u8 LEFT_BEHIND = 5;
+
+std::vector<u8> Profile(u8 rumble, std::array<u8, 0x2D> layout)
+{
+  std::vector<u8> profile{rumble};
+  profile.insert(profile.end(), layout.begin(), layout.end());
+  return profile;
+}
+std::array<u8, 0x2D> CustomLayout()
+{
+  std::array<u8, 0x2D> layout = FakeBrawl::CONTROLS;
+  layout[6] = 0x02;
+  layout[7] = 0x04;
+  layout[11] = 0x00;
+  layout[0x2C] = 0x00;
+  return layout;
+}
+std::vector<u8> Defaults()
+{
+  return Profile(1, FakeBrawl::CONTROLS);
+}
+std::vector<u8> Custom()
+{
+  return Profile(0, CustomLayout());
+}
+// A player's saved tags as a port carries them.
+std::vector<u8> Saved(
+    std::initializer_list<std::pair<std::u16string_view, std::vector<u8>>> tags)
+{
+  std::vector<u8> blob;
+  for (const auto& [name, profile] : tags)
+  {
+    blob.insert(blob.end(), profile.begin(), profile.end());
+    blob.push_back(static_cast<u8>(name.size()));
+    for (const char16_t c : name)
+    {
+      blob.push_back(static_cast<u8>(c >> 8));
+      blob.push_back(static_cast<u8>(c & 0xFF));
+    }
+  }
+  return blob;
+}
+std::array<u8, 0x2D> TagLayout(const FakeBrawl& m, int slot)
+{
+  std::array<u8, 0x2D> layout{};
+  for (u32 i = 0; i < layout.size(); ++i)
+    layout[i] = m.Read8(FakeBrawl::Tag(slot) + 0x14 + i);
+  return layout;
+}
+u8 TagRumble(const FakeBrawl& m, int slot)
+{
+  return m.Read8(FakeBrawl::Tag(slot) + 0x0C);
+}
+u32 OwnerAt(int slot)
+{
+  return FakeBrawl::Tag(slot) + 0x0D;
+}
+u8 TagOwner(const FakeBrawl& m, int slot)
+{
+  return m.Read8(OwnerAt(slot));
+}
+std::vector<int> SlotsNamed(const FakeBrawl& m, const std::u16string& name)
+{
+  std::vector<int> slots;
+  for (int i = 0; i < 120; ++i)
+  {
+    if (m.TagName(i) == name)
+      slots.push_back(i);
+  }
+  return slots;
+}
+void SetControls(FakeBrawl& m, int slot, const std::vector<u8>& profile)
+{
+  m.Write8(FakeBrawl::Tag(slot) + 0x0C, profile[0]);
+  for (u32 i = 0; i < 0x2D; ++i)
+    m.Write8(FakeBrawl::Tag(slot) + 0x14 + i, profile[1 + i]);
+}
+void GameMadeTag(FakeBrawl& m, int slot, const std::u16string& name)
+{
+  m.SetTag(slot, name);
+  SetControls(m, slot, Defaults());
+}
+void Wear(FakeBrawl& m, int port, int slot)
+{
+  m.W32(FakeBrawl::Area(port) + 0x1C8, static_cast<u32>(slot));
+}
+std::u16string Typed(std::u16string_view ascii)
+{
+  std::u16string typed;
+  for (const char16_t c : ascii)
+    typed.push_back(static_cast<char16_t>(c + 0xFEE0));
+  return typed;
+}
+void SavedTapJumpOff(FakeBrawl& m, int slot)
+{
+  m.Write8(FakeBrawl::Tag(slot) + 0x14 + 11, 0x01);
+}
+void OnScene(FakeBrawl& m, const char* name)
+{
+  constexpr u32 at = 0x806ff400;
+  for (size_t i = 0; i <= std::strlen(name); ++i)
+    m.bytes[at + static_cast<u32>(i)] = static_cast<u8>(name[i]);
+  m.W32(FakeBrawl::SCENE, at);
+}
+void OnCharacterSelect(FakeBrawl& m)
+{
+  m.W32(FakeBrawl::SCENE, FakeBrawl::NAME);
+}
+void SavedCustom(FakeBrawl& m, int slot)
+{
+  SetControls(m, slot, Profile(1, CustomLayout()));
+  SavedTapJumpOff(m, slot);
+}
+}
+
 TEST(OrcaUXNameTags, UsernamesBecomeBrawlTags)
 {
   EXPECT_EQ(BrawlTag("ada"), u"ADA");
@@ -1648,44 +1852,59 @@ TEST(OrcaUXNameTags, TheRemoteFlagNeverChangesWhatIsWritten)
   FakeBrawl a, b;
   for (FakeBrawl* m : {&a, &b})
   {
+    GameMadeTag(*m, 4, u"MINE");
     m->Join(0);
     m->Join(1);
+    Wear(*m, 1, 4);
   }
-  ApplyNameTags(a, {{0, "sandbox-ada", false}, {1, "sandbox-bo", true}});
-  ApplyNameTags(b, {{0, "sandbox-ada", true}, {1, "sandbox-bo", false}});
+  const std::vector<u8> ada = Saved({{u"ADA", Custom()}}), bo = Saved({{u"BO", Defaults()}});
+  EXPECT_EQ(ApplyNameTags(a, {{0, "sandbox-ada", false, ada}, {1, "sandbox-bo", true, bo}}), 2);
+  EXPECT_EQ(ApplyNameTags(b, {{0, "sandbox-ada", true, ada}, {1, "sandbox-bo", false, bo}}), 2);
+  EXPECT_EQ(a.bytes, b.bytes);
+  ApplyNameTags(a, {{0, "sandbox-ada", false, ada}});
+  ApplyNameTags(b, {{0, "sandbox-ada", true, ada}});
   EXPECT_EQ(a.bytes, b.bytes);
 }
 
-TEST(OrcaUXNameTags, JoinedPortsGetTheirTagOnTheCharacterSelect)
+TEST(OrcaUXNameTags, EachPortsSavedTagsAreListedOnTheCharacterSelectAndNoneIsPutOn)
 {
   FakeBrawl m;
-  const std::vector<Orca::Events::PortInfo> ports{{0, "cy", false}, {1, "ada", true}};
-  EXPECT_EQ(ApplyNameTags(m, ports), 0);
+  const std::vector<Orca::Events::PortInfo> ports{{0, "cy", false, Saved({{u"CY", Defaults()}})},
+                                                  {1, "ada", true, Saved({{u"ADA", Defaults()}})}};
+  EXPECT_EQ(ApplyNameTags(m, ports), 2);
+  EXPECT_EQ(m.TagName(0), u"CY");
+  EXPECT_EQ(TagOwner(m, 0), 1);
+  EXPECT_EQ(m.TagName(1), u"ADA");
+  EXPECT_EQ(TagOwner(m, 1), 2);
   m.Join(0);
   m.Join(1);
-  EXPECT_EQ(ApplyNameTags(m, ports), 2);
-  EXPECT_EQ(m.NameId(0), 0);
-  EXPECT_EQ(m.TagName(0), u"CY");
-  EXPECT_EQ(m.NameId(1), 1);
-  EXPECT_EQ(m.TagName(1), u"ADA");
-  EXPECT_EQ(m.NameId(2), -1);
   const int writes = m.writes;
   EXPECT_EQ(ApplyNameTags(m, ports), 0);
   EXPECT_EQ(m.writes, writes);
+  for (int port = 0; port < 4; ++port)
+    EXPECT_EQ(m.NameId(port), -1) << port;
 }
 
 TEST(OrcaUXNameTags, ReusesTheSameNameAndLeavesAChosenTagAlone)
 {
   FakeBrawl m;
-  m.SetTag(0, u"MINE");
-  m.SetTag(3, u"ADA");
+  GameMadeTag(m, 0, u"MINE");
+  m.Write8(FakeBrawl::Tag(0) + 0x14 + 2, 0x02);
+  const std::array<u8, 0x2D> mine = TagLayout(m, 0);
+  GameMadeTag(m, 3, u"ADA");
   m.Join(0);
   m.Join(1);
-  m.W32(FakeBrawl::Area(0) + 0x1C8, 0);
-  EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}, {1, "ada", true}}), 1);
+  Wear(m, 0, 0);
+  m.recording = true;
+  EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}, {1, "ada", true, Saved({{u"ADA", Defaults()}})}}),
+            0);
+  EXPECT_EQ(m.written, (std::set<u32>{OwnerAt(0), OwnerAt(3)}));
   EXPECT_EQ(m.NameId(0), 0);
   EXPECT_EQ(m.TagName(0), u"MINE");
-  EXPECT_EQ(m.NameId(1), 3);
+  EXPECT_EQ(TagLayout(m, 0), mine);
+  EXPECT_EQ(TagOwner(m, 0), 1);
+  EXPECT_EQ(m.NameId(1), -1);
+  EXPECT_EQ(TagOwner(m, 3), 2);
   for (int slot : {1, 2, 4, 119})
     EXPECT_EQ(m.TagName(slot), u"") << slot;
 }
@@ -1696,7 +1915,7 @@ TEST(OrcaUXNameTags, ReplayViewNamesReplaceAWornTagAndLaterUpdates)
   m.SetTag(0, u"FILE");
   m.Join(0);
   m.W32(FakeBrawl::Area(0) + 0x1C8, 0);
-  EXPECT_EQ(ApplyNameTags(m, {{0, "Alice", false}}, true), 0);
+  EXPECT_EQ(ApplyNameTags(m, {{0, "Alice", false}}, true), 1);
   EXPECT_EQ(m.TagName(0), u"ALICE");
   EXPECT_EQ(m.NameId(0), 0);
   const int writes = m.writes;
@@ -1711,13 +1930,14 @@ TEST(OrcaUXNameTags, ReplayViewNamesReplaceAWornTagAndLaterUpdates)
 TEST(OrcaUXNameTags, LiveNamesAndNameFreeReplayKeepTagDecisions)
 {
   FakeBrawl live;
-  live.SetTag(0, u"MINE");
+  GameMadeTag(live, 0, u"MINE");
   for (int port = 0; port < 3; ++port)
     live.Join(port);
-  live.W32(FakeBrawl::Area(0) + 0x1C8, 0);
-  const std::vector<Orca::Events::PortInfo> ports{{0, "Alice", false},
-                                                {1, "\xf0\x9f\x90\xac", true},
-                                                {2, "sandbox-ada", true}};
+  Wear(live, 0, 0);
+  const std::vector<Orca::Events::PortInfo> ports{
+      {0, "Alice", false, Saved({{u"ALICE", Defaults()}})},
+      {1, "\xf0\x9f\x90\xac", true},
+      {2, "sandbox-ada", true, Saved({{u"SANDB", Custom()}})}};
   const auto stored = Orca::Net::RecordingPorts(ports);
   FakeBrawl played = live;
   for (int i = 0; i < 60; ++i)
@@ -1734,24 +1954,27 @@ TEST(OrcaUXNameTags, LiveNamesAndNameFreeReplayKeepTagDecisions)
     for (int port = 0; port < 3; ++port)
       EXPECT_EQ(live.NameId(port), played.NameId(port));
   }
-  EXPECT_EQ(live.TagName(live.NameId(2)), u"SANDB");
-  EXPECT_EQ(played.TagName(played.NameId(2)), u"P3");
-  EXPECT_EQ(played.NameId(1), -1);
-  EXPECT_NE(live.bytes, played.bytes);
+  ASSERT_EQ(SlotsNamed(live, u"SANDB").size(), 1u);
+  EXPECT_EQ(TagLayout(live, SlotsNamed(live, u"SANDB")[0]), CustomLayout());
+  EXPECT_EQ(SlotsNamed(live, u"ALICE").size(), 1u);
+  EXPECT_TRUE(SlotsNamed(live, u"P3").empty());
+  EXPECT_EQ(live.bytes, played.bytes);
 }
 
 TEST(OrcaUXNameTags, RollbackReplacesPredictedTagAssignments)
 {
-  const std::vector<Orca::Events::PortInfo> ports{{0, "Alice", false}};
+  const std::vector<Orca::Events::PortInfo> ports{
+      {0, "Alice", false, Saved({{u"ALICE", Custom()}})}};
   for (const bool resimulating : {false, true})
   {
     SCOPED_TRACE(resimulating);
     FakeBrawl confirmed;
-    confirmed.SetTag(3, u"MINE");
+    GameMadeTag(confirmed, 3, u"ALICE");
     confirmed.Join(0);
-    confirmed.W32(FakeBrawl::Area(0) + 0x1C8, 3);
+    Wear(confirmed, 0, 3);
     FakeBrawl predicted = confirmed;
-    predicted.W32(FakeBrawl::Area(0) + 0x1C8, 0xffffffff);
+    predicted.SetTag(3, u"");
+    Wear(predicted, 0, -1);
     Orca::Net::ReplayFrame frame;
     {
       const Orca::Net::ReplayScope scope(&frame, false);
@@ -1759,6 +1982,7 @@ TEST(OrcaUXNameTags, RollbackReplacesPredictedTagAssignments)
     }
     ASSERT_TRUE(frame.tag_assignments);
     ASSERT_EQ(frame.tag_assignments->size(), 1u);
+    EXPECT_EQ(frame.tag_assignments->front(), (Orca::Net::TagAssignment{0, 0, true, true}));
     auto rerun = confirmed;
     {
       const Orca::Net::ReplayScope scope(&frame, resimulating);
@@ -1789,7 +2013,8 @@ TEST(OrcaUXNameTags, RollbackClearsAssignmentsBeforeCharacterSelectChecks)
 {
   FakeBrawl memory;
   memory.Join(0);
-  const std::vector<Orca::Events::PortInfo> ports{{0, "Alice", false}};
+  const std::vector<Orca::Events::PortInfo> ports{
+      {0, "Alice", false, Saved({{u"ALICE", Defaults()}})}};
   Orca::Net::ReplayFrame frame;
   {
     const Orca::Net::ReplayScope scope(&frame, false);
@@ -1814,26 +2039,24 @@ TEST(OrcaUXNameTags, ANewTagIsMadeAsTheGameMakesOneAndNothingElseIsWritten)
   m.W32(entry + 0xF0, 0x261E6EC2);
   m.Join(0);
   m.recording = true;
-  ASSERT_EQ(ApplyNameTags(m, {{0, "cy", false}}), 1);
-  const u32 tag = FakeBrawl::Tag(0);
+  ASSERT_EQ(ApplyNameTags(m, {{0, "cy", false, Saved({{u"CY", Defaults()}})}}), 1);
   EXPECT_EQ(m.TagName(0), u"CY");
-  EXPECT_EQ(m.Read8(tag + 0x0C), 1);
-  for (u32 i = 0; i < FakeBrawl::CONTROLS.size(); ++i)
-    EXPECT_EQ(m.Read8(tag + 0x14 + i), FakeBrawl::CONTROLS[i]) << i;
+  EXPECT_EQ(TagRumble(m, 0), 1);
+  EXPECT_EQ(TagOwner(m, 0), 1);
+  EXPECT_EQ(TagLayout(m, 0), FakeBrawl::CONTROLS);
   for (u32 a = entry + 0x60; a < entry + 0x80; ++a)
     EXPECT_EQ(m.Read8(a), 0);
   EXPECT_EQ(m.Read16(entry + 0xEE), 0);
   EXPECT_EQ(m.Read32(entry + 0xF0), 0u);
+  EXPECT_EQ(m.NameId(0), -1);
   for (const u32 a : m.written)
-  {
-    const bool in_tag = a >= entry && a < entry + 0x124;
-    const bool in_name_id = a >= FakeBrawl::Area(0) + 0x1C8 && a < FakeBrawl::Area(0) + 0x1CC;
-    EXPECT_TRUE(in_tag || in_name_id) << std::hex << a;
-  }
+    EXPECT_TRUE(a >= entry && a < entry + 0x124) << std::hex << a;
 }
 
 TEST(OrcaUXNameTags, ATagGoesInTheLowestFreeSlotAndWritesOnlyItsOwnEntry)
 {
+  const std::vector<Orca::Events::PortInfo> ports{
+      {0, "ada", false, Saved({{u"ADA", Defaults()}})}};
   {
     FakeBrawl m;
     m.Join(0);
@@ -1842,26 +2065,21 @@ TEST(OrcaUXNameTags, ATagGoesInTheLowestFreeSlotAndWritesOnlyItsOwnEntry)
     for (u32 a = FakeBrawl::Entry(1); a < FakeBrawl::Entry(1) + 0xE0; a += 2)
       m.Write16(a, 0x5A5A);
     m.recording = true;
-    ASSERT_EQ(ApplyNameTags(m, {{0, "ada", false}}), 1);
-    ASSERT_EQ(m.NameId(0), 0);
+    ASSERT_EQ(ApplyNameTags(m, ports), 1);
+    ASSERT_EQ(m.TagName(0), u"ADA");
     for (u32 a = FakeBrawl::Entry(0); a < FakeBrawl::Entry(0) + 0xE0; ++a)
       EXPECT_EQ(m.Read8(a), 0) << std::hex << a;
     for (u32 a = FakeBrawl::Entry(1); a < FakeBrawl::Entry(1) + 0xE0; ++a)
       EXPECT_EQ(m.Read8(a), 0x5A) << std::hex << a;
     for (const u32 a : m.written)
-    {
-      const bool in_entry = a >= FakeBrawl::Entry(0) && a < FakeBrawl::Entry(1);
-      const bool in_name_id = a >= FakeBrawl::Area(0) + 0x1C8 && a < FakeBrawl::Area(0) + 0x1CC;
-      EXPECT_TRUE(in_entry || in_name_id) << std::hex << a;
-    }
+      EXPECT_TRUE(a >= FakeBrawl::Entry(0) && a < FakeBrawl::Entry(1)) << std::hex << a;
   }
   {
     FakeBrawl m;
     m.SetTag(0, u"MINE");
     m.SetTag(2, u"ALT");
     m.Join(0);
-    ASSERT_EQ(ApplyNameTags(m, {{0, "ada", false}}), 1);
-    EXPECT_EQ(m.NameId(0), 1);
+    ASSERT_EQ(ApplyNameTags(m, ports), 1);
     EXPECT_EQ(m.TagName(1), u"ADA");
   }
   {
@@ -1870,17 +2088,12 @@ TEST(OrcaUXNameTags, ATagGoesInTheLowestFreeSlotAndWritesOnlyItsOwnEntry)
       m.SetTag(slot, u"T");
     m.Join(0);
     m.recording = true;
-    ASSERT_EQ(ApplyNameTags(m, {{0, "ada", false}}), 1);
-    ASSERT_EQ(m.NameId(0), 119);
+    ASSERT_EQ(ApplyNameTags(m, ports), 1);
     EXPECT_EQ(m.TagName(119), u"ADA");
     for (u32 a = FakeBrawl::END; a < FakeBrawl::END + FakeBrawl::GUARD; ++a)
       EXPECT_EQ(m.Read8(a), FakeBrawl::GuardByte(a)) << std::hex << a;
     for (const u32 a : m.written)
-    {
-      const bool in_entry = a >= FakeBrawl::Entry(119) && a < FakeBrawl::END;
-      const bool in_name_id = a >= FakeBrawl::Area(0) + 0x1C8 && a < FakeBrawl::Area(0) + 0x1CC;
-      EXPECT_TRUE(in_entry || in_name_id) << std::hex << a;
-    }
+      EXPECT_TRUE(a >= FakeBrawl::Entry(119) && a < FakeBrawl::END) << std::hex << a;
   }
   {
     FakeBrawl m;
@@ -1888,73 +2101,70 @@ TEST(OrcaUXNameTags, ATagGoesInTheLowestFreeSlotAndWritesOnlyItsOwnEntry)
       m.SetTag(slot, u"T");
     m.Join(0);
     m.recording = true;
-    EXPECT_EQ(ApplyNameTags(m, {{0, "ada", false}}), 0);
+    EXPECT_EQ(ApplyNameTags(m, ports), 0);
     EXPECT_TRUE(m.written.empty());
+  }
+  {
+    FakeBrawl m;
+    for (int slot = 0; slot < 120; ++slot)
+      m.SetTag(slot, u"T");
+    m.Write8(OwnerAt(5), LEFT_BEHIND);
+    m.Write8(OwnerAt(7), LEFT_BEHIND);
+    m.Join(0);
+    m.Join(1);
+    Wear(m, 1, 5);
+    m.recording = true;
+    EXPECT_EQ(ApplyNameTags(m, ports), 1);
+    EXPECT_EQ(m.TagName(5), u"T");
+    EXPECT_EQ(m.TagName(7), u"ADA");
+    EXPECT_EQ(TagLayout(m, 7), FakeBrawl::CONTROLS);
+    EXPECT_EQ(TagOwner(m, 7), 1);
+    for (const u32 a : m.written)
+      EXPECT_TRUE(a >= FakeBrawl::Entry(7) && a < FakeBrawl::Entry(8)) << std::hex << a;
   }
 }
 
 TEST(OrcaUXNameTags, TwoPortsNeverShareATag)
 {
+  const std::vector<u8> ada0 = Saved({{u"ADA", Defaults()}}), ada1 = Saved({{u"ADA", Custom()}});
+  const std::vector<Orca::Events::PortInfo> both{{0, "ada", false, ada0}, {1, "ada", true, ada1}};
   FakeBrawl m;
   m.Join(0);
   m.Join(1);
-  m.Join(2);
-  EXPECT_EQ(ApplyNameTags(m, {{0, "sandbox-ada", false},
-                              {1, "sandbox-bo", true},
-                              {2, "sandbox-cy", true}}),
-            3);
-  EXPECT_EQ(m.TagName(m.NameId(0)), u"SANDB");
-  EXPECT_EQ(m.TagName(m.NameId(1)), u"SAND2");
-  EXPECT_EQ(m.TagName(m.NameId(2)), u"SAND3");
+  EXPECT_EQ(ApplyNameTags(m, both), 2);
+  ASSERT_EQ(SlotsNamed(m, u"ADA"), (std::vector<int>{0, 1}));
+  EXPECT_EQ(TagOwner(m, 0), 1);
+  EXPECT_EQ(TagLayout(m, 0), FakeBrawl::CONTROLS);
+  EXPECT_EQ(TagOwner(m, 1), 2);
+  EXPECT_EQ(TagLayout(m, 1), CustomLayout());
+  // The guest's is the first in the table: position doesn't say whose it is.
   FakeBrawl late;
-  late.Join(1);
-  EXPECT_EQ(ApplyNameTags(late, {{0, "ada", false}, {1, "ada", true}}), 1);
-  EXPECT_EQ(late.TagName(late.NameId(1)), u"ADA");
-  late.Join(0);
-  EXPECT_EQ(ApplyNameTags(late, {{0, "ada", false}, {1, "ada", true}}), 1);
-  EXPECT_EQ(late.TagName(late.NameId(0)), u"ADA1");
-  FakeBrawl half;
-  half.Join(1);
-  EXPECT_EQ(ApplyNameTags(half, {{0, "cy", false}, {1, "ada", true}}), 1);
-  EXPECT_EQ(half.NameId(0), -1);
-  EXPECT_EQ(half.TagName(half.NameId(1)), u"ADA");
-}
-
-namespace
-{
-std::vector<u8> Profile(u8 rumble, std::array<u8, 0x2D> layout)
-{
-  std::vector<u8> profile{rumble};
-  profile.insert(profile.end(), layout.begin(), layout.end());
-  return profile;
-}
-std::array<u8, 0x2D> CustomLayout()
-{
-  std::array<u8, 0x2D> layout = FakeBrawl::CONTROLS;
-  layout[6] = 0x02;
-  layout[7] = 0x04;
-  layout[11] = 0x00;
-  layout[0x2C] = 0x00;
-  return layout;
-}
-std::array<u8, 0x2D> TagLayout(const FakeBrawl& m, int slot)
-{
-  std::array<u8, 0x2D> layout{};
-  for (u32 i = 0; i < layout.size(); ++i)
-    layout[i] = m.Read8(FakeBrawl::Tag(slot) + 0x14 + i);
-  return layout;
-}
-void GameMadeTag(FakeBrawl& m, int slot, const std::u16string& name)
-{
-  m.SetTag(slot, name);
-  m.Write8(FakeBrawl::Tag(slot) + 0x0C, 1);
-  for (u32 i = 0; i < 0x2D; ++i)
-    m.Write8(FakeBrawl::Tag(slot) + 0x14 + i, FakeBrawl::CONTROLS[i]);
-}
-void Wear(FakeBrawl& m, int port, int slot)
-{
-  m.W32(FakeBrawl::Area(port) + 0x1C8, static_cast<u32>(slot));
-}
+  EXPECT_EQ(ApplyNameTags(late, {{0, "ada", false}, {1, "ada", true, ada1}}), 1);
+  EXPECT_EQ(ApplyNameTags(late, both), 1);
+  const int writes = late.writes;
+  EXPECT_EQ(ApplyNameTags(late, both), 0);
+  EXPECT_EQ(late.writes, writes);
+  ASSERT_EQ(SlotsNamed(late, u"ADA"), (std::vector<int>{0, 1}));
+  EXPECT_EQ(TagOwner(late, 0), 2);
+  EXPECT_EQ(TagLayout(late, 0), CustomLayout());
+  EXPECT_EQ(TagOwner(late, 1), 1);
+  EXPECT_EQ(TagLayout(late, 1), FakeBrawl::CONTROLS);
+  // The host makes its own ADA by hand and wears it, then carries it: both worn tags keep their
+  // buttons, whoever carries which, and each player reads their own.
+  FakeBrawl worn;
+  worn.Join(0);
+  worn.Join(1);
+  EXPECT_EQ(ApplyNameTags(worn, {{0, "ada", false}, {1, "ada", true, ada1}}), 1);
+  Wear(worn, 1, 0);
+  GameMadeTag(worn, 1, u"ADA");
+  Wear(worn, 0, 1);
+  EXPECT_EQ(ApplyNameTags(worn, {{0, "ada", false}, {1, "ada", true, ada1}}), 0);
+  EXPECT_EQ(ApplyNameTags(worn, both), 0);
+  EXPECT_EQ(TagLayout(worn, 0), CustomLayout());
+  EXPECT_EQ(TagLayout(worn, 1), FakeBrawl::CONTROLS);
+  OwnControlsReader host, guest;
+  EXPECT_FALSE(host.Read(worn, both, ada0, 0));
+  EXPECT_FALSE(guest.Read(worn, {{0, "ada", true, ada0}, {1, "ada", false, ada1}}, ada1, 0));
 }
 
 TEST(OrcaUXNameTags, APortsOwnControlsGoIntoTheTagItGets)
@@ -1962,51 +2172,255 @@ TEST(OrcaUXNameTags, APortsOwnControlsGoIntoTheTagItGets)
   FakeBrawl m;
   m.Join(0);
   m.Join(1);
-  const std::vector<Orca::Events::PortInfo> ports{{0, "cy", false, {}},
-                                                  {1, "ada", true, Profile(0, CustomLayout())}};
+  const std::vector<u8> cy = Saved({{u"CY", Defaults()}}), ada = Saved({{u"ADA", Custom()}});
+  const std::vector<Orca::Events::PortInfo> ports{{0, "cy", false, cy}, {1, "ada", true, ada}};
   m.recording = true;
   EXPECT_EQ(ApplyNameTags(m, ports), 2);
-  EXPECT_EQ(TagLayout(m, m.NameId(0)), FakeBrawl::CONTROLS);
-  EXPECT_EQ(m.Read8(FakeBrawl::Tag(m.NameId(0)) + 0x0C), 1);
-  EXPECT_EQ(m.TagName(m.NameId(1)), u"ADA");
-  EXPECT_EQ(TagLayout(m, m.NameId(1)), CustomLayout());
-  EXPECT_EQ(m.Read8(FakeBrawl::Tag(m.NameId(1)) + 0x0C), 0);
+  EXPECT_EQ(m.TagName(0), u"CY");
+  EXPECT_EQ(TagLayout(m, 0), FakeBrawl::CONTROLS);
+  EXPECT_EQ(TagRumble(m, 0), 1);
+  EXPECT_EQ(m.TagName(1), u"ADA");
+  EXPECT_EQ(TagLayout(m, 1), CustomLayout());
+  EXPECT_EQ(TagRumble(m, 1), 0);
   for (const u32 a : m.written)
-  {
-    const bool in_tag = (a >= FakeBrawl::Entry(0) && a < FakeBrawl::Entry(2));
-    const bool in_name_id = (a >= FakeBrawl::Area(0) + 0x1C8 && a < FakeBrawl::Area(0) + 0x1CC) ||
-                            (a >= FakeBrawl::Area(1) + 0x1C8 && a < FakeBrawl::Area(1) + 0x1CC);
-    EXPECT_TRUE(in_tag || in_name_id) << std::hex << a;
-  }
+    EXPECT_TRUE(a >= FakeBrawl::Entry(0) && a < FakeBrawl::Entry(2)) << std::hex << a;
   const int writes = m.writes;
   EXPECT_EQ(ApplyNameTags(m, ports), 0);
   EXPECT_EQ(m.writes, writes);
   FakeBrawl other;
   other.Join(0);
   other.Join(1);
-  ApplyNameTags(other, {{0, "cy", true, {}}, {1, "ada", false, Profile(0, CustomLayout())}});
+  ApplyNameTags(other, {{0, "cy", true, cy}, {1, "ada", false, ada}});
   EXPECT_EQ(m.bytes, other.bytes);
 }
 
-TEST(OrcaUXNameTags, ControlsReplaceThoseOfATagAlreadyHoldingTheName)
+TEST(OrcaUXNameTags, ATagAlreadyHoldingTheNameNeverPutsItsButtonsOverAGuests)
 {
+  const std::vector<u8> ada = Saved({{u"ADA", Custom()}});
+  {
+    // The host's own unworn ADA stays the host's; the guest plays with what they brought.
+    FakeBrawl m;
+    GameMadeTag(m, 7, u"ADA");
+    m.Join(1);
+    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}, {1, "ada", true, ada}}), 1);
+    ASSERT_EQ(SlotsNamed(m, u"ADA"), (std::vector<int>{0, 7}));
+    EXPECT_EQ(TagOwner(m, 0), 2);
+    EXPECT_EQ(TagLayout(m, 0), CustomLayout());
+    EXPECT_EQ(TagRumble(m, 0), 0);
+    EXPECT_EQ(TagOwner(m, 7), 0);
+    EXPECT_EQ(TagLayout(m, 7), FakeBrawl::CONTROLS);
+    EXPECT_EQ(TagRumble(m, 7), 1);
+  }
+  {
+    // Alone it is the player's own, made again, and its buttons are the newer ones.
+    FakeBrawl m;
+    GameMadeTag(m, 7, u"ADA");
+    m.Join(0);
+    const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, ada}};
+    OwnControlsReader reader;
+    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, ada, 0), Saved({{u"ADA", Defaults()}}));
+    EXPECT_EQ(SlotsNamed(m, u"ADA"), (std::vector<int>{7}));
+    EXPECT_EQ(TagOwner(m, 7), 1);
+    EXPECT_EQ(TagLayout(m, 7), FakeBrawl::CONTROLS);
+  }
+  {
+    FakeBrawl chosen;
+    GameMadeTag(chosen, 3, u"MINE");
+    chosen.Join(0);
+    Wear(chosen, 0, 3);
+    chosen.recording = true;
+    EXPECT_EQ(ApplyNameTags(chosen, {{0, "cy", false, Saved({{u"MINE", Custom()}})}}), 0);
+    EXPECT_EQ(chosen.written, (std::set<u32>{OwnerAt(3)}));
+  }
+}
+
+TEST(OrcaUXNameTags, AReturningPlayersNewButtonsWinOverTheOnesTheyLeft)
+{
+  const std::vector<u8> bo = Saved({{u"BO", Defaults()}});
+  const std::vector<u8> old_ada = Saved({{u"ADA", Defaults()}});
+  const std::vector<u8> new_ada = Saved({{u"ADA", Custom()}});
+  for (const char* between : {"scSelctCharacter", "muMenuMain"})
+  {
+    SCOPED_TRACE(between);
+    std::array<FakeBrawl, 2> machines;
+    for (size_t i = 0; i < machines.size(); ++i)
+    {
+      const bool here = i == 1;
+      FakeBrawl& m = machines[i];
+      m.Join(0);
+      m.Join(1);
+      // Ada's is the first in the table: with it emptied, Options > Controls would stop the game.
+      ASSERT_EQ(ApplyNameTags(m, {{0, "bo", here}, {1, "ada", !here, old_ada}}), 1);
+      ASSERT_EQ(ApplyNameTags(m, {{0, "bo", here, bo}, {1, "ada", !here, old_ada}}), 1);
+      Wear(m, 1, 0);
+      m.W32(FakeBrawl::Area(1) + 0x1B4, 0);
+      OnScene(m, between);
+      const std::vector<Orca::Events::PortInfo> alone{{0, "bo", here, bo}};
+      EXPECT_EQ(ApplyNameTags(m, alone), 0);
+      EXPECT_EQ(m.TagName(0), u"ADA");
+      EXPECT_EQ(TagLayout(m, 0), FakeBrawl::CONTROLS);
+      EXPECT_EQ(TagOwner(m, 0), LEFT_BEHIND);
+      EXPECT_EQ(TagOwner(m, 1), 1);
+      const int writes = m.writes;
+      EXPECT_EQ(ApplyNameTags(m, alone), 0);
+      EXPECT_EQ(m.writes, writes);
+      OnCharacterSelect(m);
+      m.Join(1);
+      const std::vector<Orca::Events::PortInfo> back{{0, "bo", here, bo},
+                                                     {1, "ada", !here, new_ada}};
+      OwnControlsReader reader;
+      EXPECT_FALSE(NameTagsFrame(m, back, back, &reader, here ? new_ada : bo, 0));
+      EXPECT_EQ(SlotsNamed(m, u"ADA"), (std::vector<int>{0}));
+      EXPECT_EQ(TagOwner(m, 0), 2);
+      EXPECT_EQ(TagLayout(m, 0), CustomLayout());
+      EXPECT_EQ(TagRumble(m, 0), 0);
+    }
+    EXPECT_EQ(machines[0].bytes, machines[1].bytes);
+  }
+  {
+    // The host took the tag she left: she gets one of her own.
+    FakeBrawl m;
+    m.Join(0);
+    ApplyNameTags(m, {{0, "bo", false}, {1, "ada", true, old_ada}});
+    ApplyNameTags(m, {{0, "bo", false}});
+    Wear(m, 0, 0);
+    EXPECT_EQ(ApplyNameTags(m, {{0, "bo", false}, {1, "ada", true, new_ada}}), 1);
+    EXPECT_EQ(TagOwner(m, 0), LEFT_BEHIND);
+    EXPECT_EQ(TagLayout(m, 0), FakeBrawl::CONTROLS);
+    EXPECT_EQ(m.TagName(1), u"ADA");
+    EXPECT_EQ(TagOwner(m, 1), 2);
+    EXPECT_EQ(TagLayout(m, 1), CustomLayout());
+  }
+  for (const bool resynced : {false, true})
+  {
+    // Back before any frame could mark the old tag: her saved buttons stay as she set them.
+    SCOPED_TRACE(resynced);
+    const u64 resyncs = resynced ? 1 : 0;
+    FakeBrawl home, m;
+    home.Join(0);
+    OwnControlsReader reader;
+    const std::vector<Orca::Events::PortInfo> alone{{resynced ? 1 : 0, "ada", false, new_ada}};
+    EXPECT_FALSE(NameTagsFrame(home, alone, alone, &reader, new_ada, 0));
+    ApplyNameTags(m, {{0, "bo", true}, {1, "ada", false, old_ada}});
+    GameMadeTag(m, 5, u"THEIR");
+    m.Write8(OwnerAt(5), 2);
+    const std::vector<Orca::Events::PortInfo> back{{0, "bo", true}, {1, "ada", false, new_ada}};
+    EXPECT_FALSE(NameTagsFrame(m, back, back, &reader, new_ada, resyncs));
+    EXPECT_FALSE(NameTagsFrame(m, back, back, &reader, new_ada, resyncs));
+    m.Write8(FakeBrawl::Tag(0) + 0x14 + 2, 0x02);
+    std::array<u8, 0x2D> edited = FakeBrawl::CONTROLS;
+    edited[2] = 0x02;
+    EXPECT_EQ(NameTagsFrame(m, back, back, &reader, new_ada, resyncs),
+              Saved({{u"ADA", Profile(1, edited)}}));
+  }
+}
+
+TEST(OrcaUXNameTags, AGuestGoingHomeDoesNotTakeTheOldHostsTags)
+{
+  const std::vector<u8> bo = Saved({{u"BO", Defaults()}, {u"ADA", Defaults()}});
+  const std::vector<u8> ada = Saved({{u"ADA", Custom()}});
+  for (const char* between : {"scSelctCharacter", "muMenuMain"})
+  {
+    SCOPED_TRACE(between);
+    FakeBrawl m;
+    m.Join(0);
+    m.Join(1);
+    OwnControlsReader reader;
+    const std::vector<Orca::Events::PortInfo> room{{0, "bo", true, bo}, {1, "ada", false, ada}};
+    EXPECT_FALSE(NameTagsFrame(m, room, room, &reader, ada, 0));
+    ASSERT_EQ(SlotsNamed(m, u"BO"), (std::vector<int>{0}));
+    // Port 1's panel keeps what the old host wore.
+    Wear(m, 0, 0);
+    OnScene(m, between);
+    const std::vector<Orca::Events::PortInfo> left{{1, "ada", false, ada}};
+    EXPECT_FALSE(NameTagsFrame(m, left, left, &reader, ada, 0));
+    const std::vector<Orca::Events::PortInfo> home{{0, "ada", false, ada}};
+    OnCharacterSelect(m);
+    for (int frame = 0; frame < 3; ++frame)
+      EXPECT_FALSE(NameTagsFrame(m, home, home, &reader, ada, 0));
+    int mine = 0;
+    for (const int slot : SlotsNamed(m, u"ADA"))
+    {
+      if (TagOwner(m, slot) != 1)
+        continue;
+      ++mine;
+      EXPECT_EQ(TagLayout(m, slot), CustomLayout());
+    }
+    EXPECT_EQ(mine, 1);
+    EXPECT_EQ(TagOwner(m, 0), LEFT_BEHIND);
+  }
+}
+
+TEST(OrcaUXNameTags, AGuestHomeAgainCanChangeTheirButtonsBeforeACharacterSelect)
+{
+  const std::vector<u8> ada = Saved({{u"ADA", Custom()}});
+  for (const bool edit : {true, false})
+  {
+    SCOPED_TRACE(edit);
+    FakeBrawl m;
+    m.Join(0);
+    m.Join(1);
+    OwnControlsReader reader;
+    const std::vector<Orca::Events::PortInfo> room{{0, "bo", true}, {1, "ada", false, ada}};
+    EXPECT_FALSE(NameTagsFrame(m, room, room, &reader, ada, 0));
+    const std::vector<int> slots = SlotsNamed(m, u"ADA");
+    ASSERT_EQ(slots.size(), 1u);
+    const int slot = slots[0];
+    ASSERT_EQ(TagOwner(m, slot), 2);
+    // An older run's buttons, or somebody else's tag of this name: not a change of this player's.
+    if (!edit)
+      SetControls(m, slot, Defaults());
+    OnScene(m, "muMenuMain");
+    const std::vector<Orca::Events::PortInfo> left{{1, "ada", false, ada}};
+    EXPECT_FALSE(NameTagsFrame(m, left, left, &reader, ada, 0));
+    const std::vector<Orca::Events::PortInfo> home{{0, "ada", false, ada}};
+    EXPECT_FALSE(NameTagsFrame(m, home, home, &reader, ada, 0));
+    ASSERT_EQ(TagOwner(m, slot), LEFT_BEHIND);
+    OnScene(m, "scButton");
+    EXPECT_FALSE(NameTagsFrame(m, home, home, &reader, ada, 0));
+    EXPECT_FALSE(NameTagsFrame(m, home, home, &reader, ada, 0));
+    std::vector<u8> own = ada;
+    if (edit)
+    {
+      SetControls(m, slot, Defaults());
+      const std::optional<std::vector<u8>> edited = NameTagsFrame(m, home, home, &reader, ada, 0);
+      ASSERT_TRUE(edited);
+      EXPECT_EQ(*edited, Saved({{u"ADA", Defaults()}}));
+      own = *edited;
+    }
+    const std::vector<Orca::Events::PortInfo> now{{0, "ada", false, own}};
+    OnScene(m, "muMenuMain");
+    EXPECT_FALSE(NameTagsFrame(m, now, now, &reader, own, 0));
+    OnCharacterSelect(m);
+    for (int frame = 0; frame < 3; ++frame)
+      EXPECT_FALSE(NameTagsFrame(m, now, now, &reader, own, 0));
+    int mine = 0;
+    for (const int at : SlotsNamed(m, u"ADA"))
+    {
+      if (TagOwner(m, at) != 1)
+        continue;
+      ++mine;
+      EXPECT_EQ(TagLayout(m, at), edit ? FakeBrawl::CONTROLS : CustomLayout());
+    }
+    EXPECT_EQ(mine, 1);
+  }
+}
+
+TEST(OrcaUXNameTags, ATagMadeAgainAndWornIsTheOneThatCounts)
+{
+  const std::vector<u8> ada = Saved({{u"ADA", Custom()}});
+  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, ada}, {1, "bo", true}};
   FakeBrawl m;
-  m.SetTag(7, u"ADA");
-  for (u32 i = 0; i < 0x2D; ++i)
-    m.Write8(FakeBrawl::Tag(7) + 0x14 + i, FakeBrawl::CONTROLS[i]);
-  m.Write8(FakeBrawl::Tag(7) + 0x0C, 1);
-  m.Join(1);
-  EXPECT_EQ(ApplyNameTags(m, {{1, "ada", true, Profile(0, CustomLayout())}}), 1);
-  EXPECT_EQ(m.NameId(1), 7);
-  EXPECT_EQ(TagLayout(m, 7), CustomLayout());
-  EXPECT_EQ(m.Read8(FakeBrawl::Tag(7) + 0x0C), 0);
-  FakeBrawl chosen;
-  chosen.SetTag(3, u"MINE");
-  chosen.Join(0);
-  chosen.W32(FakeBrawl::Area(0) + 0x1C8, 3);
-  chosen.recording = true;
-  EXPECT_EQ(ApplyNameTags(chosen, {{0, "cy", false, Profile(0, CustomLayout())}}), 0);
-  EXPECT_TRUE(chosen.written.empty());
+  m.Join(0);
+  OwnControlsReader reader;
+  EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, ada, 0));
+  ASSERT_EQ(TagOwner(m, 0), 1);
+  GameMadeTag(m, 1, u"ADA");
+  Wear(m, 0, 1);
+  EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, ada, 0), Saved({{u"ADA", Defaults()}}));
+  EXPECT_EQ(TagOwner(m, 0), LEFT_BEHIND);
+  EXPECT_EQ(TagOwner(m, 1), 1);
+  EXPECT_EQ(SlotsNamed(m, u"ADA").size(), 2u);
 }
 
 TEST(OrcaUXNameTags, ATagThePlayerMakesAgainKeepsItsSelectedDefaults)
@@ -2015,15 +2429,17 @@ TEST(OrcaUXNameTags, ATagThePlayerMakesAgainKeepsItsSelectedDefaults)
   GameMadeTag(m, 118, u"MYTAG");
   m.Join(0);
   Wear(m, 0, 118);
-  const std::vector<Orca::Events::PortInfo> ports{{0, "zeke", false, Profile(0, CustomLayout())}};
+  const std::vector<Orca::Events::PortInfo> ports{
+      {0, "zeke", false, Saved({{u"MYTAG", Custom()}})}};
   m.recording = true;
   EXPECT_EQ(ApplyNameTags(m, ports), 0);
   EXPECT_EQ(m.NameId(0), 118);
   EXPECT_EQ(TagLayout(m, 118), FakeBrawl::CONTROLS);
-  EXPECT_EQ(m.Read8(FakeBrawl::Tag(118) + 0x0C), 1);
+  EXPECT_EQ(TagRumble(m, 118), 1);
   EXPECT_EQ(m.TagName(118), u"MYTAG");
   EXPECT_EQ(m.TagName(0), u"");
-  EXPECT_TRUE(m.written.empty());
+  EXPECT_EQ(m.written, (std::set<u32>{OwnerAt(118)}));
+  EXPECT_EQ(TagOwner(m, 118), 1);
   const int writes = m.writes;
   EXPECT_EQ(ApplyNameTags(m, ports), 0);
   EXPECT_EQ(m.writes, writes);
@@ -2035,32 +2451,42 @@ TEST(OrcaUXNameTags, ATagThePlayerMakesAgainKeepsItsSelectedDefaults)
     g->Join(1);
     Wear(*g, 1, 40);
   }
-  ApplyNameTags(host, {{0, "cy", false, {}}, {1, "ada", true, Profile(1, CustomLayout())}});
-  ApplyNameTags(joiner, {{0, "cy", true, {}}, {1, "ada", false, Profile(1, CustomLayout())}});
+  const std::vector<u8> cy = Saved({{u"CY", Defaults()}}), spare = Saved({{u"SPARE", Custom()}});
+  EXPECT_EQ(ApplyNameTags(host, {{0, "cy", false, cy}, {1, "ada", true, spare}}), 1);
+  EXPECT_EQ(ApplyNameTags(joiner, {{0, "cy", true, cy}, {1, "ada", false, spare}}), 1);
   EXPECT_EQ(TagLayout(host, 40), FakeBrawl::CONTROLS);
-  EXPECT_EQ(host.Read8(FakeBrawl::Tag(40) + 0x0C), 1);
-  EXPECT_EQ(host.TagName(host.NameId(0)), u"CY");
-  EXPECT_EQ(TagLayout(host, host.NameId(0)), FakeBrawl::CONTROLS);
+  EXPECT_EQ(TagRumble(host, 40), 1);
+  EXPECT_EQ(TagOwner(host, 40), 2);
+  EXPECT_EQ(host.TagName(0), u"CY");
+  EXPECT_EQ(TagLayout(host, 0), FakeBrawl::CONTROLS);
   EXPECT_EQ(host.bytes, joiner.bytes);
 }
 
 TEST(OrcaUXNameTags, WornTagsKeepEveryMenuChoice)
 {
-  const std::vector<Orca::Events::PortInfo> carries{{0, "zeke", false, Profile(0, CustomLayout())}};
-  const auto untouched = [](FakeBrawl& m, const std::vector<Orca::Events::PortInfo>& ports) {
+  // Lists only the worn tag, with other buttons.
+  const std::vector<Orca::Events::PortInfo> carries{
+      {0, "zeke", false, Saved({{u"MYTAG", Custom()}})}};
+  // A worn tag is marked as its wearer's once; nothing else is ever written.
+  const auto only_marked = [](FakeBrawl& m, const std::vector<Orca::Events::PortInfo>& ports,
+                              const std::set<u32>& marks) {
     m.recording = true;
     EXPECT_EQ(ApplyNameTags(m, ports), 0);
-    EXPECT_TRUE(m.written.empty());
+    EXPECT_EQ(m.written, marks);
+    const int writes = m.writes;
+    EXPECT_EQ(ApplyNameTags(m, ports), 0);
+    EXPECT_EQ(m.writes, writes);
   };
+  std::vector<u8> short_list = Saved({{u"MYTAG", Custom()}});
+  short_list.pop_back();
+  for (const std::vector<u8>& list :
+       {std::vector<u8>{}, short_list, Saved({{u"MYTAG", Defaults()}})})
   {
     FakeBrawl m;
     GameMadeTag(m, 118, u"MYTAG");
     m.Join(0);
     Wear(m, 0, 118);
-    untouched(m, {{0, "zeke", false, {}}});
-    std::vector<u8> short_profile = Profile(0, CustomLayout());
-    short_profile.pop_back();
-    untouched(m, {{0, "zeke", false, short_profile}});
+    only_marked(m, {{0, "zeke", false, list}}, {OwnerAt(118)});
   }
   {
     FakeBrawl rumble_off, one_byte;
@@ -2072,7 +2498,7 @@ TEST(OrcaUXNameTags, WornTagsKeepEveryMenuChoice)
     {
       m->Join(0);
       Wear(*m, 0, 118);
-      untouched(*m, carries);
+      only_marked(*m, carries, {OwnerAt(118)});
     }
   }
   {
@@ -2084,28 +2510,18 @@ TEST(OrcaUXNameTags, WornTagsKeepEveryMenuChoice)
     m.Join(1);
     Wear(m, 0, 101);
     Wear(m, 1, 100);
-    EXPECT_EQ(ApplyNameTags(m, {{1, "ada", true, Profile(0, CustomLayout())}}), 0);
+    only_marked(m, {{1, "ada", true, Saved({{u"ADAS", Custom()}})}}, {OwnerAt(100)});
     EXPECT_EQ(TagLayout(m, 100), FakeBrawl::CONTROLS);
-    EXPECT_EQ(TagLayout(m, 101), FakeBrawl::CONTROLS);
-    EXPECT_EQ(TagLayout(m, 102), FakeBrawl::CONTROLS);
-    EXPECT_EQ(m.Read8(FakeBrawl::Tag(101) + 0x0C), 1);
   }
   {
     FakeBrawl past, unnamed;
     past.Join(0);
     Wear(past, 0, 120);
-    untouched(past, carries);
+    only_marked(past, {{0, "zeke", false, {}}}, {});
     GameMadeTag(unnamed, 118, u"");
     unnamed.Join(0);
     Wear(unnamed, 0, 118);
-    untouched(unnamed, carries);
-  }
-  {
-    FakeBrawl m;
-    GameMadeTag(m, 118, u"MYTAG");
-    m.Join(0);
-    Wear(m, 0, 118);
-    untouched(m, {{0, "zeke", false, Profile(1, FakeBrawl::CONTROLS)}});
+    only_marked(unnamed, {{0, "zeke", false, {}}}, {});
   }
   {
     FakeBrawl m;
@@ -2113,48 +2529,68 @@ TEST(OrcaUXNameTags, WornTagsKeepEveryMenuChoice)
     m.Join(0);
     Wear(m, 0, 118);
     m.bytes.erase(0x80406938 + 0x2C);
-    untouched(m, carries);
+    only_marked(m, {{0, "zeke", false, Saved({{u"MYTAG", Custom()}, {u"OTHER", Custom()}})}},
+                {OwnerAt(118)});
   }
 }
 
 TEST(OrcaUXNameTags, ControlsOnlyAsTheGamesMenusSetThem)
 {
-  std::array<u8, 0x2D> wild = CustomLayout();
-  wild[0] = 0x0F;
-  wild[8] = 0xFF;
-  wild[11] = 0xFF;
-  wild[0x1F] = 0xFF;
-  wild[0x2C] = 0x7F;
-  wild[0x20] = 0x0E;
-  FakeBrawl m;
-  m.Join(0);
-  ASSERT_EQ(ApplyNameTags(m, {{0, "cy", false, Profile(5, wild)}}), 1);
-  const int slot = m.NameId(0);
-  std::array<u8, 0x2D> want = wild;
-  want[0] = FakeBrawl::CONTROLS[0];
-  want[8] = FakeBrawl::CONTROLS[8];
-  want[11] = 0xF0;
-  want[0x1F] = 0xC3;
-  want[0x2C] = 0x00;
-  EXPECT_EQ(TagLayout(m, slot), want);
-  EXPECT_EQ(m.Read8(FakeBrawl::Tag(slot) + 0x0C), 1);
+  std::array<u8, 0x2D> highest{};
+  highest.fill(0x0E);
+  highest[11] = 0xF0;
+  highest[0x1F] = 0xC3;
+  highest[0x2C] = 0x80;
+  {
+    FakeBrawl m;
+    m.Join(0);
+    ASSERT_EQ(ApplyNameTags(m, {{0, "cy", false, Saved({{u"CY", Profile(1, highest)}})}}), 1);
+    EXPECT_EQ(m.TagName(0), u"CY");
+    EXPECT_EQ(TagLayout(m, 0), highest);
+    EXPECT_EQ(TagRumble(m, 0), 1);
+  }
+  // One byte the menus can't set and nothing of the list reaches the game.
+  struct Change
+  {
+    size_t offset;
+    u8 value;
+  };
+  std::vector<std::vector<u8>> wild{Profile(5, highest)};
+  for (const Change change : {Change{0, 0x0F}, Change{8, 0xFF}, Change{11, 0xFF},
+                              Change{0x1F, 0xFF}, Change{0x2C, 0x7F}})
+  {
+    std::array<u8, 0x2D> layout = highest;
+    layout[change.offset] = change.value;
+    wild.push_back(Profile(1, layout));
+  }
+  for (const std::vector<u8>& profile : wild)
+  {
+    FakeBrawl m;
+    m.Join(0);
+    m.recording = true;
+    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false, Saved({{u"OK", Defaults()}, {u"CY", profile}})}}),
+              0);
+    EXPECT_TRUE(m.written.empty());
+  }
 }
 
-TEST(OrcaUXNameTags, AProfileOfAnotherSizeIsNoneAndANamelessPlayerWithOneWearsItsPortLabel)
+TEST(OrcaUXNameTags, AListOfAnotherSizeIsNoneAndANamelessPlayersTagsKeepTheirNames)
 {
   FakeBrawl m;
   m.Join(1);
-  ASSERT_EQ(ApplyNameTags(m, {{1, "\xe5\xb0\x8f", true, Profile(1, CustomLayout())}}), 1);
-  EXPECT_EQ(m.TagName(m.NameId(1)), u"P2");
-  EXPECT_EQ(TagLayout(m, m.NameId(1)), CustomLayout());
-  std::vector<u8> short_profile = Profile(0, CustomLayout());
-  short_profile.pop_back();
+  ASSERT_EQ(ApplyNameTags(m, {{1, "\xe5\xb0\x8f", true, Saved({{u"ADA", Custom()}})}}), 1);
+  EXPECT_EQ(m.TagName(0), u"ADA");
+  EXPECT_EQ(TagOwner(m, 0), 2);
+  EXPECT_EQ(TagLayout(m, 0), CustomLayout());
+  std::vector<u8> short_list = Saved({{u"ADA", Custom()}});
+  short_list.pop_back();
   FakeBrawl n;
   n.Join(0);
   n.Join(1);
-  EXPECT_EQ(ApplyNameTags(n, {{0, "cy", false, short_profile}, {1, "", true, short_profile}}), 1);
-  EXPECT_EQ(TagLayout(n, n.NameId(0)), FakeBrawl::CONTROLS);
-  EXPECT_EQ(n.NameId(1), -1);
+  n.recording = true;
+  // A bare profile, as builds before the list kept it, is none either.
+  EXPECT_EQ(ApplyNameTags(n, {{0, "cy", false, Custom()}, {1, "", true, short_list}}), 0);
+  EXPECT_TRUE(n.written.empty());
 }
 
 TEST(OrcaUXNameTags, OwnControlsFollowTheTagThePlayerWears)
@@ -2166,7 +2602,8 @@ TEST(OrcaUXNameTags, OwnControlsFollowTheTagThePlayerWears)
   for (u32 i = 0; i < 0x2D; ++i)
     m.Write8(FakeBrawl::Tag(119) + 0x14 + i, FakeBrawl::CONTROLS[i]);
   m.Write8(FakeBrawl::Tag(119) + 0x0C, 1);
-  EXPECT_EQ(ReadOwnControls(m, 0, "cy", &last), Profile(1, FakeBrawl::CONTROLS));
+  // A tag named like the player is not theirs for that.
+  EXPECT_TRUE(ReadOwnControls(m, 0, "cy", &last).empty());
   m.SetTag(4, u"MINE");
   for (u32 i = 0; i < 0x2D; ++i)
     m.Write8(FakeBrawl::Tag(4) + 0x14 + i, CustomLayout()[i]);
@@ -2189,16 +2626,15 @@ TEST(OrcaUXNameTags, OwnControlsFollowTheTagThePlayerWears)
   EXPECT_EQ(ReadOwnControls(melee, 0, "cy", &last), Profile(0, CustomLayout()));
   melee.SetTag(4, u"");
   melee.recording = true;
-  EXPECT_EQ(ReadOwnControls(melee, 0, "cy", &last)[0], 0);
-  EXPECT_EQ(ReadOwnControls(melee, 0, "cy", &last).size(), 46u);
+  EXPECT_TRUE(ReadOwnControls(melee, 0, "cy", &last).empty());
   EXPECT_TRUE(melee.written.empty());
 }
 
 TEST(OrcaUXNameTags, AProfileAsTextRoundTripsAndOnlyAsTheMenusSetIt)
 {
-  const std::vector<u8> profile = Profile(0, CustomLayout());
+  const std::vector<u8> profile = Saved({{u"CY", Custom()}});
   const std::string hex = ControlsHex(profile);
-  EXPECT_EQ(hex.size(), 92u);
+  EXPECT_EQ(hex.size(), 102u);
   EXPECT_EQ(hex.substr(0, 6), "000303");
   EXPECT_EQ(ParseControlsHex(hex), profile);
   std::string upper = hex;
@@ -2206,7 +2642,7 @@ TEST(OrcaUXNameTags, AProfileAsTextRoundTripsAndOnlyAsTheMenusSetIt)
     c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
   EXPECT_EQ(ParseControlsHex(upper), profile);
   EXPECT_TRUE(ControlsValid(profile));
-  EXPECT_TRUE(ControlsValid(Profile(1, FakeBrawl::CONTROLS)));
+  EXPECT_TRUE(ControlsValid(Saved({{u"CY", Defaults()}})));
   EXPECT_FALSE(ParseControlsHex(hex.substr(2)));
   EXPECT_FALSE(ParseControlsHex(hex + "00"));
   EXPECT_FALSE(ParseControlsHex(""));
@@ -2222,6 +2658,22 @@ TEST(OrcaUXNameTags, AProfileAsTextRoundTripsAndOnlyAsTheMenusSetIt)
   EXPECT_TRUE(ControlsValid(bad));
   bad[1 + 0x1F] = 0xC3;
   EXPECT_TRUE(ControlsValid(bad));
+  EXPECT_FALSE(ControlsValid(Custom()));
+  EXPECT_FALSE(ControlsValid(Saved({{u"", Custom()}})));
+  EXPECT_TRUE(ControlsValid(Saved({{u"FIVES", Custom()}})));
+  EXPECT_FALSE(ControlsValid(Saved({{u"SIXLET", Custom()}})));
+  EXPECT_TRUE(ControlsValid(Saved({{u"CY", Custom()}, {u"cy", Custom()}})));
+  EXPECT_FALSE(ControlsValid(Saved({{u"CY", Custom()}, {u"CY", Defaults()}})));
+  std::vector<u8> many;
+  for (char16_t c = u'A'; c < u'A' + 25; ++c)
+  {
+    const std::vector<u8> one = Saved({{std::u16string_view(&c, 1), Custom()}});
+    many.insert(many.end(), one.begin(), one.end());
+  }
+  EXPECT_TRUE(ControlsValid(many));
+  EXPECT_EQ(ParseControlsHex(ControlsHex(many)), many);
+  many.insert(many.end(), profile.begin(), profile.end());
+  EXPECT_FALSE(ControlsValid(many));
 }
 
 TEST(OrcaUXNameTags, OnlyThePlayersOwnChangesToTheirTagArePublished)
@@ -2285,64 +2737,78 @@ TEST(OrcaUXNameTags, ASwitchToATagAtTheDefaultsIsNoChange)
     EXPECT_EQ(r.Next(other, u"MINE", custom, false), other);
   }
   {
+    // The reader keeps each tag's own controls: the one switched to is added at its defaults.
     FakeBrawl m;
     GameMadeTag(m, 119, u"ZEKE");
-    for (u32 i = 0; i < 0x2D; ++i)
-      m.Write8(FakeBrawl::Tag(119) + 0x14 + i, custom[1 + i]);
-    m.Write8(FakeBrawl::Tag(119) + 0x0C, 0);
+    SetControls(m, 119, custom);
     m.Join(0);
     Wear(m, 0, 119);
-    const std::vector<Orca::Events::PortInfo> ports{{0, "zeke", false, custom}};
+    std::vector<u8> own = Saved({{u"ZEKE", custom}});
     OwnControlsReader reader;
-    EXPECT_FALSE(reader.Read(m, ports, custom, 0));
+    const auto frame = [&]() -> std::optional<std::vector<u8>> {
+      const std::vector<Orca::Events::PortInfo> ports{{0, "zeke", false, own}};
+      std::optional<std::vector<u8>> changed = NameTagsFrame(m, ports, ports, &reader, own, 0);
+      if (changed)
+        own = *changed;
+      return changed;
+    };
+    EXPECT_FALSE(frame());
     GameMadeTag(m, 118, u"MYTAG");
     Wear(m, 0, 118);
-    EXPECT_FALSE(reader.Read(m, ports, custom, 0));
-    for (u32 i = 0; i < 0x2D; ++i)
-      m.Write8(FakeBrawl::Tag(118) + 0x14 + i, custom[1 + i]);
-    m.Write8(FakeBrawl::Tag(118) + 0x0C, 0);
-    EXPECT_FALSE(reader.Read(m, ports, custom, 0));
+    EXPECT_EQ(frame(), Saved({{u"ZEKE", custom}, {u"MYTAG", defaults}}));
+    EXPECT_FALSE(frame());
+    SetControls(m, 118, custom);
+    EXPECT_EQ(frame(), Saved({{u"ZEKE", custom}, {u"MYTAG", custom}}));
     m.SetTag(118, u"");
     GameMadeTag(m, 119, u"ZEKE");
     m.W32(FakeBrawl::SCENE, 0x806ff300);
-    EXPECT_FALSE(reader.Read(m, ports, custom, 0));
+    EXPECT_FALSE(frame());
   }
 }
 
-TEST(OrcaUXNameTags, AcrossRestartsATagMadeAgainKeepsTheKeptControls)
+TEST(OrcaUXNameTags, AcrossRestartsTheKeptTagsComeBackWithTheirControls)
 {
-  const std::vector<u8> custom = Profile(0, CustomLayout());
-  std::vector<u8> kept = custom;
+  std::vector<u8> kept = Saved({{u"ZEKE", Custom()}});
+  const std::vector<u8> both = Saved({{u"ZEKE", Custom()}, {u"MYTAG", Defaults()}});
   for (int run = 0; run < 2; ++run)
   {
+    SCOPED_TRACE(run);
     FakeBrawl m;
     m.Join(0);
-    const std::vector<Orca::Events::PortInfo> ports{{0, "zeke", false, kept}};
     OwnControlsReader reader;
     std::vector<std::vector<u8>> published;
     const auto frame = [&] {
+      const std::vector<Orca::Events::PortInfo> ports{{0, "zeke", false, kept}};
       if (std::optional<std::vector<u8>> changed = NameTagsFrame(m, ports, ports, &reader, kept, 0))
+      {
         published.push_back(*changed);
+        kept = *changed;
+      }
     };
     for (int f = 0; f < 3; ++f)
       frame();
-    EXPECT_EQ(m.TagName(m.NameId(0)), u"ZEKE");
-    GameMadeTag(m, 118, u"MYTAG");
-    Wear(m, 0, 118);
+    EXPECT_TRUE(published.empty());
+    EXPECT_EQ(m.TagName(0), u"ZEKE");
+    EXPECT_EQ(TagLayout(m, 0), CustomLayout());
+    EXPECT_EQ(TagRumble(m, 0), 0);
+    if (run == 0)
+      GameMadeTag(m, 1, u"MYTAG");
+    ASSERT_EQ(m.TagName(1), u"MYTAG");
+    Wear(m, 0, 1);
     for (int f = 0; f < 3; ++f)
       frame();
-    EXPECT_TRUE(published.empty()) << "run " << run;
-    EXPECT_EQ(TagLayout(m, 118), FakeBrawl::CONTROLS) << "run " << run;
-    EXPECT_EQ(m.Read8(FakeBrawl::Tag(118) + 0x0C), 1) << "run " << run;
-    if (!published.empty())
-      kept = published.back();
+    // The new tag is added once and the kept one stays as it was.
+    EXPECT_EQ(published, run == 0 ? std::vector<std::vector<u8>>{both} :
+                                    std::vector<std::vector<u8>>{});
+    EXPECT_EQ(TagLayout(m, 1), FakeBrawl::CONTROLS);
+    EXPECT_EQ(TagRumble(m, 1), 1);
   }
-  EXPECT_EQ(kept, custom);
+  EXPECT_EQ(kept, both);
 }
 
 TEST(OrcaUXNameTags, TheOwnControlsReadComesAfterTheWrites)
 {
-  const std::vector<u8> custom = Profile(0, CustomLayout());
+  const std::vector<u8> custom = Saved({{u"ZEKE", Custom()}});
   const std::vector<Orca::Events::PortInfo> ports{{0, "zeke", false, custom}};
   {
     FakeBrawl m;
@@ -2353,14 +2819,16 @@ TEST(OrcaUXNameTags, TheOwnControlsReadComesAfterTheWrites)
     EXPECT_EQ(TagLayout(m, 0), CustomLayout());
     GameMadeTag(m, 118, u"MYTAG");
     Wear(m, 0, 118);
-    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, custom, 0));
+    const std::vector<u8> both = Saved({{u"ZEKE", Custom()}, {u"MYTAG", Defaults()}});
+    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, custom, 0), both);
     EXPECT_EQ(TagLayout(m, 118), FakeBrawl::CONTROLS);
-    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, custom, 0));
+    const std::vector<Orca::Events::PortInfo> now{{0, "zeke", false, both}};
+    EXPECT_FALSE(NameTagsFrame(m, now, now, &reader, both, 0));
     m.Write8(FakeBrawl::Tag(118) + 0x14, 0x04);
-    const std::optional<std::vector<u8>> edited =
-        NameTagsFrame(m, ports, ports, &reader, custom, 0);
-    ASSERT_TRUE(edited);
-    EXPECT_EQ((*edited)[1], 0x04);
+    std::array<u8, 0x2D> edited = FakeBrawl::CONTROLS;
+    edited[0] = 0x04;
+    EXPECT_EQ(NameTagsFrame(m, now, now, &reader, both, 0),
+              Saved({{u"ZEKE", Custom()}, {u"MYTAG", Profile(1, edited)}}));
   }
   {
     FakeBrawl m;
@@ -2368,14 +2836,15 @@ TEST(OrcaUXNameTags, TheOwnControlsReadComesAfterTheWrites)
     OwnControlsReader reader;
     EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, custom, 0));
     GameMadeTag(m, 0, u"ZEKE");
-    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, custom, 0), Profile(1, FakeBrawl::CONTROLS));
+    const std::vector<u8> defaults = Saved({{u"ZEKE", Defaults()}});
+    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, custom, 0), defaults);
     EXPECT_EQ(TagLayout(m, 0), FakeBrawl::CONTROLS);
     FakeBrawl old;
     old.Join(0);
     OwnControlsReader before;
     EXPECT_FALSE(NameTagsFrame(old, ports, ports, &before, custom, 0));
     GameMadeTag(old, 0, u"ZEKE");
-    EXPECT_EQ(before.Read(old, ports, custom, 0), Profile(1, FakeBrawl::CONTROLS));
+    EXPECT_EQ(before.Read(old, ports, custom, 0), defaults);
   }
   {
     FakeBrawl m;
@@ -2384,36 +2853,28 @@ TEST(OrcaUXNameTags, TheOwnControlsReadComesAfterTheWrites)
     EXPECT_EQ(TagLayout(m, 0), CustomLayout());
   }
   {
-    std::vector<u8> old = custom;
+    // Controls set from outside while the tag is in the table with the old ones.
+    std::vector<u8> old = Custom();
     old[1] = 0x04;
     FakeBrawl m;
     GameMadeTag(m, 119, u"ZEKE");
-    for (u32 i = 0; i < 0x2D; ++i)
-      m.Write8(FakeBrawl::Tag(119) + 0x14 + i, old[1 + i]);
-    m.Write8(FakeBrawl::Tag(119) + 0x0C, 0);
+    SetControls(m, 119, old);
     m.Join(0);
     Wear(m, 0, 119);
     OwnControlsReader reader;
     reader.Rebase();
     EXPECT_FALSE(reader.Read(m, {{0, "zeke", true, custom}}, custom, 0));
-    EXPECT_FALSE(reader.Read(m, ports, custom, 0));
-    EXPECT_FALSE(reader.Read(m, ports, custom, 0));
+    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, custom, 0));
+    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, custom, 0));
+    std::vector<u8> edited = old;
+    edited[2] = 0x05;
+    SetControls(m, 119, edited);
+    const std::vector<u8> now = Saved({{u"ZEKE", edited}});
+    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, custom, 0), now);
+    // Setting it back is a change like any other.
+    SetControls(m, 119, old);
+    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, now, 0), Saved({{u"ZEKE", old}}));
   }
-}
-
-namespace
-{
-std::u16string Typed(std::u16string_view ascii)
-{
-  std::u16string typed;
-  for (const char16_t c : ascii)
-    typed.push_back(static_cast<char16_t>(c + 0xFEE0));
-  return typed;
-}
-void SavedTapJumpOff(FakeBrawl& m, int slot)
-{
-  m.Write8(FakeBrawl::Tag(slot) + 0x14 + 11, 0x01);
-}
 }
 
 TEST(OrcaUXNameTags, ATagThePlayerTypedInTheGameIsTheirs)
@@ -2424,10 +2885,12 @@ TEST(OrcaUXNameTags, ATagThePlayerTypedInTheGameIsTheirs)
     SavedTapJumpOff(m, 0);
     const std::array<u8, 0x2D> saved = TagLayout(m, 0);
     m.Join(0);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "sandbox-ada", false, {}}}), 1);
-    EXPECT_EQ(m.NameId(0), 0);
+    EXPECT_EQ(ApplyNameTags(
+                  m, {{0, "sandbox-ada", false, Saved({{Typed(u"SANDB"), Defaults()}})}}),
+              0);
+    EXPECT_EQ(TagOwner(m, 0), 1);
     EXPECT_EQ(TagLayout(m, 0), saved);
-    EXPECT_EQ(m.TagName(119), u"");
+    EXPECT_EQ(m.TagName(1), u"");
     FakeBrawl a, b;
     for (FakeBrawl* x : {&a, &b})
     {
@@ -2435,85 +2898,95 @@ TEST(OrcaUXNameTags, ATagThePlayerTypedInTheGameIsTheirs)
       x->Join(0);
       x->Join(1);
     }
-    ApplyNameTags(a, {{0, "sandbox-ada", false}, {1, "sandbox-bo", true}});
-    ApplyNameTags(b, {{0, "sandbox-ada", true}, {1, "sandbox-bo", false}});
+    const std::vector<u8> ada = Saved({{Typed(u"sandb"), Defaults()}});
+    const std::vector<u8> bo = Saved({{Typed(u"SANDB"), Custom()}});
+    ApplyNameTags(a, {{0, "sandbox-ada", false, ada}, {1, "sandbox-bo", true, bo}});
+    ApplyNameTags(b, {{0, "sandbox-ada", true, ada}, {1, "sandbox-bo", false, bo}});
     EXPECT_EQ(a.bytes, b.bytes);
-    EXPECT_EQ(a.NameId(0), 0);
-    EXPECT_EQ(a.TagName(a.NameId(1)), u"SAND2");
+    EXPECT_EQ(TagOwner(a, 0), 1);
+    EXPECT_EQ(a.TagName(1), Typed(u"SANDB"));
+    EXPECT_EQ(TagOwner(a, 1), 2);
+    EXPECT_EQ(TagLayout(a, 1), CustomLayout());
   }
   {
     FakeBrawl m;
     GameMadeTag(m, 0, Typed(u"SAND"));
     GameMadeTag(m, 1, Typed(u"SANDC"));
     m.Join(0);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "sandbox-ada", false}}), 1);
-    EXPECT_EQ(m.NameId(0), 2);
+    EXPECT_EQ(ApplyNameTags(m, {{0, "sandbox-ada", false, Saved({{u"SANDB", Defaults()}})}}), 1);
     EXPECT_EQ(m.TagName(2), u"SANDB");
+    EXPECT_EQ(TagOwner(m, 0), 0);
+    EXPECT_EQ(TagOwner(m, 1), 0);
   }
   {
-    const std::vector<u8> custom = Profile(0, CustomLayout());
+    // One left behind takes the buttons brought back; the game's own save bit stays.
     FakeBrawl m;
     GameMadeTag(m, 0, Typed(u"SANDB"));
     m.Write8(FakeBrawl::Tag(0) + 0x14 + 11, 0x81);
+    m.Write8(OwnerAt(0), LEFT_BEHIND);
     m.Join(0);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "sandbox-ada", false, custom}}), 1);
-    EXPECT_EQ(m.NameId(0), 0);
+    const std::vector<Orca::Events::PortInfo> ports{
+        {0, "sandbox-ada", false, Saved({{Typed(u"SANDB"), Custom()}})}};
+    EXPECT_EQ(ApplyNameTags(m, ports), 1);
     std::array<u8, 0x2D> want = CustomLayout();
     want[11] = 0x01;
     EXPECT_EQ(TagLayout(m, 0), want);
-    EXPECT_EQ(m.Read8(FakeBrawl::Tag(0) + 0x0C), 0);
-    EXPECT_EQ(m.TagName(119), u"");
-    m.W32(FakeBrawl::Area(0) + 0x1C8, 0xFFFFFFFF);
+    EXPECT_EQ(TagRumble(m, 0), 0);
+    EXPECT_EQ(TagOwner(m, 0), 1);
+    EXPECT_EQ(m.TagName(1), u"");
     const int writes = m.writes;
-    ApplyNameTags(m, {{0, "sandbox-ada", false, custom}});
-    EXPECT_EQ(m.NameId(0), 0);
-    EXPECT_EQ(m.writes, writes + 2);
+    EXPECT_EQ(ApplyNameTags(m, ports), 0);
+    EXPECT_EQ(m.writes, writes);
   }
 }
 
 TEST(OrcaUXNameTags, ControlsSavedInTheGamesMenusArePublishedThere)
 {
-  const std::vector<Orca::Events::PortInfo> ports{{0, "sandbox-ada", false, {}}};
   {
-    FakeBrawl m("muMenuMain");
+    // Made before any character select, and never worn.
+    const std::vector<Orca::Events::PortInfo> ports{{0, "sandbox-ada", false, {}}};
+    FakeBrawl m("scButton");
     OwnControlsReader reader;
     EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, {}, 0));
     GameMadeTag(m, 0, Typed(u"SANDB"));
-    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, {}, 0));
+    const std::vector<u8> made = Saved({{Typed(u"SANDB"), Defaults()}});
+    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, {}, 0), made);
     SavedTapJumpOff(m, 0);
-    const std::optional<std::vector<u8>> saved = NameTagsFrame(m, ports, ports, &reader, {}, 0);
+    const std::optional<std::vector<u8>> saved =
+        NameTagsFrame(m, ports, ports, &reader, made, 0);
+    std::array<u8, 0x2D> tap_jump_off = FakeBrawl::CONTROLS;
+    tap_jump_off[11] = 0x00;
     ASSERT_TRUE(saved);
-    EXPECT_EQ((*saved)[1 + 11], 0x00);
+    EXPECT_EQ(*saved, Saved({{Typed(u"SANDB"), Profile(1, tap_jump_off)}}));
     EXPECT_TRUE(ControlsValid(*saved));
     EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, *saved, 0));
+    // An older kept entry of the same name gives way too.
+    OwnControlsReader kept;
+    EXPECT_EQ(kept.Read(m, ports, Saved({{Typed(u"SANDB"), Custom()}}), 0), *saved);
+    // With another player here it can't be told whose an unmarked tag is.
+    OwnControlsReader room;
+    EXPECT_FALSE(room.Read(m, {{0, "sandbox-ada", false}, {1, "bo", true}}, {}, 0));
   }
   {
-    const std::vector<u8> custom = Profile(0, CustomLayout());
+    const std::vector<u8> custom = Saved({{Typed(u"SANDB"), Custom()}});
     FakeBrawl m;
     m.Join(0);
     OwnControlsReader reader;
     const std::vector<Orca::Events::PortInfo> carried{{0, "sandbox-ada", false, custom}};
     EXPECT_FALSE(NameTagsFrame(m, carried, carried, &reader, custom, 0));
-    ASSERT_EQ(m.TagName(m.NameId(0)), u"SANDB");
-    const std::array<u8, 0x2D> orcas = TagLayout(m, 119);
-    m.W32(FakeBrawl::SCENE, 0x806ff300);
-    GameMadeTag(m, 0, Typed(u"SANDB"));
+    ASSERT_EQ(m.TagName(0), Typed(u"SANDB"));
+    OnScene(m, "scButton");
     EXPECT_FALSE(NameTagsFrame(m, carried, carried, &reader, custom, 0));
-    SavedTapJumpOff(m, 0);
-    const std::optional<std::vector<u8>> edited =
-        NameTagsFrame(m, carried, carried, &reader, custom, 0);
-    ASSERT_TRUE(edited);
-    std::array<u8, 0x2D> tap_jump_off = FakeBrawl::CONTROLS;
-    tap_jump_off[11] = 0x00;
-    EXPECT_EQ(*edited, Profile(1, tap_jump_off));
-    m.W32(FakeBrawl::SCENE, FakeBrawl::NAME);
-    m.W32(FakeBrawl::Area(0) + 0x1C8, 0xFFFFFFFF);
-    const std::vector<Orca::Events::PortInfo> now{{0, "sandbox-ada", false, *edited}};
-    EXPECT_FALSE(NameTagsFrame(m, now, now, &reader, *edited, 0));
-    EXPECT_EQ(m.NameId(0), 0);
-    EXPECT_EQ(m.TagName(0), Typed(u"SANDB"));
-    EXPECT_EQ(m.Read8(FakeBrawl::Tag(0) + 0x14 + 11), 0x01);
-    EXPECT_EQ(TagLayout(m, 119), orcas);
+    m.Write8(FakeBrawl::Tag(0) + 0x14 + 2, 0x02);
+    std::array<u8, 0x2D> layout = CustomLayout();
+    layout[2] = 0x02;
+    const std::vector<u8> edited = Saved({{Typed(u"SANDB"), Profile(0, layout)}});
+    EXPECT_EQ(NameTagsFrame(m, carried, carried, &reader, custom, 0), edited);
+    OnCharacterSelect(m);
+    const std::vector<Orca::Events::PortInfo> now{{0, "sandbox-ada", false, edited}};
+    EXPECT_FALSE(NameTagsFrame(m, now, now, &reader, edited, 0));
+    EXPECT_EQ(TagLayout(m, 0), layout);
+    EXPECT_EQ(m.TagName(1), u"");
   }
 }
 
@@ -2521,10 +2994,10 @@ TEST(OrcaUXNameTags, InARoomATagSavedInTheGamesMenusKeepsWhatWasSaved)
 {
   std::array<u8, 0x2D> cy_layout = FakeBrawl::CONTROLS;
   cy_layout[3] = 0x02;
-  const std::vector<u8> cy = Profile(1, cy_layout);
-  const std::vector<u8> ada = Profile(0, CustomLayout());
+  const std::vector<u8> cy = Saved({{u"CY", Profile(1, cy_layout)}});
+  const std::vector<u8> ada = Saved({{u"ADA", Custom()}});
   const auto room = [&](bool ada_remote) {
-    return std::vector<Orca::Events::PortInfo>{{0, "cy", ada_remote ? false : true, cy},
+    return std::vector<Orca::Events::PortInfo>{{0, "cy", !ada_remote, cy},
                                                {1, "ada", ada_remote, ada}};
   };
   const auto saved_in_room = [](FakeBrawl& m, int slot) {
@@ -2532,10 +3005,9 @@ TEST(OrcaUXNameTags, InARoomATagSavedInTheGamesMenusKeepsWhatWasSaved)
     m.Write8(FakeBrawl::Tag(slot) + 0x14 + 2, 0x02);
     m.Write8(FakeBrawl::Tag(slot) + 0x14 + 11, 0x81);
   };
-  const auto next_character_select = [](FakeBrawl& m) {
-    m.W32(FakeBrawl::Area(0) + 0x1C8, 0xFFFFFFFF);
-    m.W32(FakeBrawl::Area(1) + 0x1C8, 0xFFFFFFFF);
-  };
+  std::array<u8, 0x2D> edited = CustomLayout();
+  edited[2] = 0x02;
+  edited[11] = 0x81;
   std::array<FakeBrawl, 2> machines;
   for (size_t i = 0; i < machines.size(); ++i)
   {
@@ -2543,90 +3015,59 @@ TEST(OrcaUXNameTags, InARoomATagSavedInTheGamesMenusKeepsWhatWasSaved)
     m.Join(0);
     m.Join(1);
     ASSERT_EQ(ApplyNameTags(m, room(i == 0)), 2);
-    const int slot = m.NameId(1);
-    ASSERT_EQ(m.TagName(slot), u"ADA");
-    EXPECT_EQ(TagLayout(m, slot), CustomLayout());
-    saved_in_room(m, slot);
-    std::array<u8, 0x2D> edited = CustomLayout();
-    edited[2] = 0x02;
-    edited[11] = 0x81;
-    ASSERT_EQ(TagLayout(m, slot), edited);
-    next_character_select(m);
-    EXPECT_EQ(ApplyNameTags(m, room(i == 0)), 2);
-    EXPECT_EQ(m.NameId(1), slot);
-    EXPECT_EQ(TagLayout(m, slot), edited);
-    EXPECT_EQ(m.Read8(FakeBrawl::Tag(slot) + 0x0C), 1);
-    next_character_select(m);
-    ApplyNameTags(m, room(i == 0));
-    EXPECT_EQ(TagLayout(m, slot), edited);
-    EXPECT_EQ(TagLayout(m, m.NameId(0)), cy_layout);
+    ASSERT_EQ(m.TagName(1), u"ADA");
+    EXPECT_EQ(TagLayout(m, 1), CustomLayout());
+    Wear(m, 1, 1);
+    saved_in_room(m, 1);
+    ASSERT_EQ(TagLayout(m, 1), edited);
+    for (int visit = 0; visit < 2; ++visit)
+    {
+      Wear(m, 1, -1);
+      EXPECT_EQ(ApplyNameTags(m, room(i == 0)), 0);
+      EXPECT_EQ(TagLayout(m, 1), edited);
+      EXPECT_EQ(TagRumble(m, 1), 1);
+      EXPECT_EQ(TagLayout(m, 0), cy_layout);
+    }
   }
   EXPECT_EQ(machines[0].bytes, machines[1].bytes);
   {
-    FakeBrawl m;
-    m.Join(1);
-    const std::vector<Orca::Events::PortInfo> solo{{1, "ada", false, ada}};
-    ASSERT_EQ(ApplyNameTags(m, solo), 1);
-    const int slot = m.NameId(1);
-    saved_in_room(m, slot);
-    m.W32(FakeBrawl::Area(1) + 0x1C8, 0xFFFFFFFF);
-    ApplyNameTags(m, solo);
-    std::array<u8, 0x2D> written = CustomLayout();
-    written[11] = 0x01;
-    EXPECT_EQ(TagLayout(m, slot), written);
-    EXPECT_EQ(m.Read8(FakeBrawl::Tag(slot) + 0x0C), 0);
+    // Still there after the others have gone, whatever the port carries.
+    FakeBrawl m = machines[1];
+    EXPECT_EQ(ApplyNameTags(m, {{1, "ada", false, ada}}), 0);
+    EXPECT_EQ(TagLayout(m, 1), edited);
+    EXPECT_EQ(TagRumble(m, 1), 1);
   }
   {
+    // A guest brings ADA while an ADA nobody wears is in the table.
     FakeBrawl m;
     GameMadeTag(m, 0, u"ADA");
     m.Write8(FakeBrawl::Tag(0) + 0x14 + 6, 0x03);
+    const std::array<u8, 0x2D> hosts = TagLayout(m, 0);
     m.Join(0);
     m.Join(1);
-    ApplyNameTags(m, room(true));
-    EXPECT_EQ(m.NameId(1), 0);
-    EXPECT_EQ(TagLayout(m, 0), CustomLayout());
+    EXPECT_EQ(ApplyNameTags(m, room(true)), 2);
+    ASSERT_EQ(SlotsNamed(m, u"ADA"), (std::vector<int>{0, 2}));
+    EXPECT_EQ(TagOwner(m, 2), 2);
+    EXPECT_EQ(TagLayout(m, 2), CustomLayout());
+    EXPECT_EQ(TagLayout(m, 0), hosts);
   }
   {
-    const std::vector<u8> bo = Profile(1, cy_layout);
-    const std::vector<Orca::Events::PortInfo> pair{{0, "sandbox-ada", false, ada},
-                                                   {1, "sandbox-bo", true, bo}};
+    const std::vector<Orca::Events::PortInfo> pair{
+        {0, "sandbox-ada", false, Saved({{u"SANDB", Custom()}})},
+        {1, "sandbox-bo", true, Saved({{u"SANDB", Profile(1, cy_layout)}})}};
     FakeBrawl m;
     m.Join(0);
     m.Join(1);
     ASSERT_EQ(ApplyNameTags(m, pair), 2);
-    const int sandb = m.NameId(0);
-    ASSERT_EQ(m.TagName(sandb), u"SANDB");
-    saved_in_room(m, sandb);
-    next_character_select(m);
-    m.Join(1);
+    ASSERT_EQ(SlotsNamed(m, u"SANDB"), (std::vector<int>{0, 1}));
+    saved_in_room(m, 0);
     m.W32(FakeBrawl::Area(0) + 0x1B4, 0);
-    ApplyNameTags(m, pair);
-    ASSERT_EQ(m.NameId(1), sandb);
-    std::array<u8, 0x2D> bo_in_saved = cy_layout;
-    bo_in_saved[11] |= 0x01;
-    EXPECT_EQ(TagLayout(m, sandb), bo_in_saved);
+    EXPECT_EQ(ApplyNameTags(m, pair), 0);
     m.Join(0);
-    ApplyNameTags(m, pair);
-    ASSERT_EQ(m.TagName(m.NameId(0)), u"SAND1");
-    EXPECT_EQ(TagLayout(m, m.NameId(0)), CustomLayout());
+    EXPECT_EQ(ApplyNameTags(m, pair), 0);
+    EXPECT_EQ(TagLayout(m, 0), edited);
+    EXPECT_EQ(TagLayout(m, 1), cy_layout);
   }
-}
-
-namespace
-{
-void OnScene(FakeBrawl& m, const char* name)
-{
-  constexpr u32 at = 0x806ff400;
-  for (size_t i = 0; i <= std::strlen(name); ++i)
-    m.bytes[at + static_cast<u32>(i)] = static_cast<u8>(name[i]);
-  m.W32(FakeBrawl::SCENE, at);
-}
-void SavedCustom(FakeBrawl& m, int slot)
-{
-  for (u32 i = 0; i < 0x2D; ++i)
-    m.Write8(FakeBrawl::Tag(slot) + 0x14 + i, CustomLayout()[i]);
-  m.Write8(FakeBrawl::Tag(slot) + 0x14 + 11, 0x01);
-}
 }
 
 TEST(OrcaUXNameTags, RumbleWiiRemoteAndClassicEditsDoNotNeedTheGameCubeSaveBitToBeRead)
@@ -2656,10 +3097,10 @@ TEST(OrcaUXNameTags, RumbleWiiRemoteAndClassicEditsDoNotNeedTheGameCubeSaveBitTo
           m.Join(0);
           Wear(m, 0, 0);
         }
-        const std::vector<u8> own = Profile(1, FakeBrawl::CONTROLS);
+        const std::vector<u8> own = Saved({{Typed(u"MINE"), Defaults()}});
         const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, own}};
         OwnControlsReader reader;
-        EXPECT_FALSE(reader.Read(m, ports, own, 0));
+        EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, own, 0));
         m.Write8(FakeBrawl::Tag(0) + edit.offset, edit.value);
         if (saved_bit)
           m.Write8(FakeBrawl::Tag(0) + 0x14 + 11, 0x81);
@@ -2678,7 +3119,7 @@ TEST(OrcaUXNameTags, RumbleWiiRemoteAndClassicEditsDoNotNeedTheGameCubeSaveBitTo
   }
 }
 
-TEST(OrcaUXNameTags, RumbleWiiRemoteAndClassicRoomEditsKeepOnlyTagsWithTheSaveBit)
+TEST(OrcaUXNameTags, RumbleWiiRemoteAndClassicRoomEditsStayWithOrWithoutTheSaveBit)
 {
   for (const u32 offset : {0x0Cu, 0x14u + 0x0C, 0x14u + 0x20})
   {
@@ -2690,24 +3131,24 @@ TEST(OrcaUXNameTags, RumbleWiiRemoteAndClassicRoomEditsKeepOnlyTagsWithTheSaveBi
       for (size_t i = 0; i < machines.size(); ++i)
       {
         FakeBrawl& m = machines[i];
-        const auto own = Profile(1, FakeBrawl::CONTROLS);
-        const std::vector<Orca::Events::PortInfo> ports{{0, "ada", i == 0, own},
-                                                       {1, "cy", i != 0, own}};
+        const std::vector<Orca::Events::PortInfo> ports{
+            {0, "ada", i == 0, Saved({{u"ADA", Defaults()}})},
+            {1, "cy", i != 0, Saved({{u"CY", Defaults()}})}};
         m.Join(0);
         m.Join(1);
         ASSERT_EQ(ApplyNameTags(m, ports), 2);
-        const int slot = m.NameId(0);
-        m.Write8(FakeBrawl::Tag(slot) + offset, offset == 0x0C ? 0 : 0x02);
+        ASSERT_EQ(m.TagName(0), u"ADA");
+        const u8 value = static_cast<u8>(offset == 0x0C ? 0 : 0x02);
+        ASSERT_NE(m.Read8(FakeBrawl::Tag(0) + offset), value);
+        m.Write8(FakeBrawl::Tag(0) + offset, value);
         if (saved_bit)
-          m.Write8(FakeBrawl::Tag(slot) + 0x14 + 11, 0x81);
-        const auto edited_layout = TagLayout(m, slot);
-        const u8 edited_rumble = m.Read8(FakeBrawl::Tag(slot) + 0x0C);
-        Wear(m, 0, -1);
-        Wear(m, 1, -1);
-        ASSERT_EQ(ApplyNameTags(m, ports), 2);
-        EXPECT_EQ(m.NameId(0), slot);
-        EXPECT_EQ(TagLayout(m, slot), saved_bit ? edited_layout : FakeBrawl::CONTROLS);
-        EXPECT_EQ(m.Read8(FakeBrawl::Tag(slot) + 0x0C), saved_bit ? edited_rumble : 1);
+          m.Write8(FakeBrawl::Tag(0) + 0x14 + 11, 0x81);
+        const auto edited_layout = TagLayout(m, 0);
+        const u8 edited_rumble = TagRumble(m, 0);
+        EXPECT_EQ(ApplyNameTags(m, ports), 0);
+        EXPECT_EQ(TagLayout(m, 0), edited_layout);
+        EXPECT_EQ(TagRumble(m, 0), edited_rumble);
+        EXPECT_EQ(TagLayout(m, 1), FakeBrawl::CONTROLS);
       }
       EXPECT_EQ(machines[0].bytes, machines[1].bytes);
     }
@@ -2718,126 +3159,155 @@ TEST(OrcaUXNameTags, ATemplateWithTheSaveBitDoesNotMakeNewRoomTagsReadAsEdited)
 {
   FakeBrawl m;
   m.Write8(0x80406938 + 11, 0x81);
-  const auto custom = Profile(0, CustomLayout());
-  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, custom},
-                                                 {1, "cy", true, custom}};
+  const std::vector<u8> ada = Saved({{u"ADA", Custom()}});
+  const std::vector<Orca::Events::PortInfo> ports{{0, "ada", false, ada},
+                                                 {1, "cy", true, Saved({{u"CY", Custom()}})}};
   m.Join(0);
   m.Join(1);
   ASSERT_EQ(ApplyNameTags(m, ports), 2);
   auto want = CustomLayout();
   want[11] |= 0x01;
-  for (const int port : {0, 1})
+  for (const int slot : {0, 1})
   {
-    EXPECT_EQ(TagLayout(m, m.NameId(port)), want);
-    EXPECT_EQ(m.Read8(FakeBrawl::Tag(m.NameId(port)) + 0x0C), 0);
+    EXPECT_EQ(TagLayout(m, slot), want);
+    EXPECT_EQ(TagRumble(m, slot), 0);
   }
+  OwnControlsReader reader;
+  EXPECT_FALSE(reader.Read(m, ports, ada, 0));
 }
 
 TEST(OrcaUXNameTags, ButtonsSetOnTheControlsPageAreThePlayersOwnWhateverTheTagIsCalled)
 {
+  const std::u16string sandb = Typed(u"SANDB"), mine = Typed(u"MINE");
+  const std::vector<u8> custom = Profile(1, CustomLayout());
   const std::vector<Orca::Events::PortInfo> ports{{0, "sandbox-ada", false, {}}};
   {
     FakeBrawl m;
     m.Join(0);
     OwnControlsReader reader;
     EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, {}, 0));
-    ASSERT_EQ(m.TagName(m.NameId(0)), u"SANDB");
-    ASSERT_EQ(m.NameId(0), 0);
     OnScene(m, "muMenuMain");
-    GameMadeTag(m, 1, Typed(u"MINE"));
+    GameMadeTag(m, 1, mine);
     EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, {}, 0));
     OnScene(m, "scButton");
-    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, {}, 0));
+    const std::vector<u8> made = Saved({{mine, Defaults()}});
+    EXPECT_EQ(NameTagsFrame(m, ports, ports, &reader, {}, 0), made);
+    // The save bit alone is no change of the buttons.
     m.Write8(FakeBrawl::Tag(1) + 0x14 + 11, 0x81);
-    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, {}, 0));
+    EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, made, 0));
     SavedCustom(m, 1);
-    const std::optional<std::vector<u8>> edited = NameTagsFrame(m, ports, ports, &reader, {}, 0);
+    const std::optional<std::vector<u8>> edited = NameTagsFrame(m, ports, ports, &reader, made, 0);
     ASSERT_TRUE(edited);
-    EXPECT_EQ(*edited, Profile(1, CustomLayout()));
+    EXPECT_EQ(*edited, Saved({{mine, custom}}));
     EXPECT_TRUE(ControlsValid(*edited));
     OnScene(m, "muMenuMain");
     EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, *edited, 0));
     EXPECT_FALSE(NameTagsFrame(m, ports, ports, &reader, *edited, 0));
-    m.W32(FakeBrawl::SCENE, FakeBrawl::NAME);
-    m.W32(FakeBrawl::Area(0) + 0x1C8, 0xFFFFFFFF);
+    OnCharacterSelect(m);
     const std::vector<Orca::Events::PortInfo> now{{0, "sandbox-ada", false, *edited}};
     EXPECT_FALSE(NameTagsFrame(m, now, now, &reader, *edited, 0));
-    EXPECT_EQ(m.NameId(0), 0);
-    EXPECT_EQ(TagLayout(m, 0), CustomLayout());
+    EXPECT_EQ(SlotsNamed(m, mine), (std::vector<int>{1}));
+    EXPECT_EQ(TagOwner(m, 1), 1);
     EXPECT_EQ(m.Read8(FakeBrawl::Tag(1) + 0x14 + 11), 0x01);
     OnScene(m, "muMenuMain");
     EXPECT_FALSE(NameTagsFrame(m, now, now, &reader, *edited, 0));
   }
   {
+    // Made, deleted and renamed on the page.
     FakeBrawl m("scButton");
-    GameMadeTag(m, 0, Typed(u"SANDB"));
+    GameMadeTag(m, 0, sandb);
     GameMadeTag(m, 1, Typed(u"OLD"));
     SavedCustom(m, 1);
     OwnControlsReader reader;
+    std::vector<u8> own;
     const auto read = [&] {
       m.written.clear();
       m.recording = true;
-      std::optional<std::vector<u8>> got = reader.Read(m, ports, {}, 0);
+      const std::optional<std::vector<u8>> got = reader.Read(m, ports, own, 0);
       m.recording = false;
       EXPECT_TRUE(m.written.empty());
-      return got;
+      if (got)
+        own = *got;
+      return got.has_value();
     };
+    EXPECT_TRUE(read());
+    EXPECT_EQ(own, Saved({{sandb, Defaults()}, {Typed(u"OLD"), custom}}));
     EXPECT_FALSE(read());
     m.SetTag(1, u"");
     GameMadeTag(m, 2, Typed(u"NEW"));
     SavedCustom(m, 2);
-    EXPECT_FALSE(read());
+    EXPECT_TRUE(read());
+    EXPECT_EQ(own, Saved({{sandb, Defaults()}, {Typed(u"NEW"), custom}}));
     m.SetTag(2, Typed(u"NEWER"));
-    m.Write8(FakeBrawl::Tag(2) + 0x14 + 2, 0x02);
-    EXPECT_FALSE(read());
+    EXPECT_TRUE(read());
+    EXPECT_EQ(own, Saved({{sandb, Defaults()}, {Typed(u"NEWER"), custom}}));
     m.Write8(FakeBrawl::Tag(2) + 0x14 + 3, 0x02);
-    const std::optional<std::vector<u8>> edited = read();
-    ASSERT_TRUE(edited);
-    EXPECT_EQ((*edited)[1 + 3], 0x02);
+    EXPECT_TRUE(read());
+    std::array<u8, 0x2D> layout = CustomLayout();
+    layout[3] = 0x02;
+    EXPECT_EQ(own, Saved({{sandb, Defaults()}, {Typed(u"NEWER"), Profile(1, layout)}}));
+    EXPECT_FALSE(read());
   }
   {
+    // Kept tags that this run's table never had are not deleted ones, on the page or after it.
     FakeBrawl m("scButton");
-    GameMadeTag(m, 0, Typed(u"SANDB"));
-    GameMadeTag(m, 5, Typed(u"MINE"));
+    const std::vector<u8> own = Saved({{sandb, Defaults()}, {mine, custom}});
     OwnControlsReader reader;
-    EXPECT_FALSE(reader.Read(m, ports, {}, 0));
+    EXPECT_FALSE(reader.Read(m, ports, own, 0));
+    OnScene(m, "muMenuMain");
+    EXPECT_FALSE(reader.Read(m, ports, own, 0));
+  }
+  {
+    // The last change can come as the scene goes; later ones, or another game's table, never count.
+    FakeBrawl m("scButton");
+    GameMadeTag(m, 0, sandb);
+    GameMadeTag(m, 5, mine);
+    std::vector<u8> own = Saved({{sandb, Defaults()}, {mine, Defaults()}});
+    OwnControlsReader reader;
+    EXPECT_FALSE(reader.Read(m, ports, own, 0));
     OnScene(m, "muMenuMain");
     SavedCustom(m, 5);
-    const std::optional<std::vector<u8>> edited = reader.Read(m, ports, {}, 0);
+    const std::optional<std::vector<u8>> edited = reader.Read(m, ports, own, 0);
     ASSERT_TRUE(edited);
-    EXPECT_EQ(*edited, Profile(1, CustomLayout()));
+    own = Saved({{sandb, Defaults()}, {mine, custom}});
+    EXPECT_EQ(*edited, own);
     m.Write8(FakeBrawl::Tag(0) + 0x14 + 2, 0x02);
-    EXPECT_FALSE(reader.Read(m, ports, *edited, 0));
-    EXPECT_FALSE(reader.Read(m, ports, *edited, 0));
+    EXPECT_FALSE(reader.Read(m, ports, own, 0));
+    EXPECT_FALSE(reader.Read(m, ports, own, 0));
+    SetControls(m, 0, Defaults());
+    OnScene(m, "scButton");
+    EXPECT_FALSE(reader.Read(m, ports, own, 0));
+    OnScene(m, "muMenuMain");
+    m.SetTag(0, u"");
     m.Write8(FakeBrawl::Tag(5) + 0x14 + 4, 0x02);
-    EXPECT_FALSE(reader.Read(m, ports, *edited, 1));
+    EXPECT_FALSE(reader.Read(m, ports, own, 1));
   }
   for (const bool saved_bit : {false, true})
   {
     SCOPED_TRACE(saved_bit);
     FakeBrawl m("scButton");
-    GameMadeTag(m, 0, Typed(u"SANDB"));
+    GameMadeTag(m, 0, sandb);
     SavedCustom(m, 0);
-    GameMadeTag(m, 1, Typed(u"MINE"));
+    GameMadeTag(m, 1, mine);
     SavedCustom(m, 1);
-    const std::vector<u8> own = Profile(1, CustomLayout());
+    const std::vector<u8> own = Saved({{sandb, custom}, {mine, custom}});
     OwnControlsReader reader;
     EXPECT_FALSE(reader.Read(m, ports, own, 0));
-    for (u32 i = 0; i < 0x2D; ++i)
-      m.Write8(FakeBrawl::Tag(1) + 0x14 + i, FakeBrawl::CONTROLS[i]);
+    SetControls(m, 1, Defaults());
     if (saved_bit)
       m.Write8(FakeBrawl::Tag(1) + 0x14 + 11, 0x81);
-    const std::optional<std::vector<u8>> edited = reader.Read(m, ports, own, 0);
-    ASSERT_TRUE(edited);
-    EXPECT_EQ(*edited, Profile(1, FakeBrawl::CONTROLS));
+    EXPECT_EQ(reader.Read(m, ports, own, 0), Saved({{sandb, custom}, {mine, Defaults()}}));
   }
 }
 
 TEST(OrcaUXNameTags, UnmappedPointersWriteNothing)
 {
+  const std::vector<Orca::Events::PortInfo> ports{{0, "cy", false, Saved({{u"CY", Defaults()}})}};
   {
     FakeBrawl m;
+    GameMadeTag(m, 4, u"MINE");
     m.Join(0);
+    Wear(m, 0, 4);
     m.W32(FakeBrawl::TASK + 0x44, 0x83000000);
     m.recording = true;
     EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}}), 0);
@@ -2847,41 +3317,57 @@ TEST(OrcaUXNameTags, UnmappedPointersWriteNothing)
     FakeBrawl m;
     m.Join(0);
     m.W32(FakeBrawl::SCENE + 0x400, 0x83000000);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}}), 0);
+    m.recording = true;
+    EXPECT_EQ(ApplyNameTags(m, ports), 0);
+    EXPECT_TRUE(m.written.empty());
   }
   {
     FakeBrawl m;
     m.Join(0);
     m.bytes.erase(FakeBrawl::END - 1);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}}), 0);
+    m.recording = true;
+    EXPECT_EQ(ApplyNameTags(m, ports), 0);
+    EXPECT_TRUE(m.written.empty());
   }
 }
 
 TEST(OrcaUXNameTags, NothingOutsideTheCharacterSelectOrWhenItDoesNotLookRight)
 {
+  const std::vector<u8> cy = Saved({{u"CY", Defaults()}});
+  for (const char* scene : {"scMelee", "scButton", "muMenuMain"})
   {
-    FakeBrawl m("scMelee");
+    SCOPED_TRACE(scene);
+    FakeBrawl m(scene);
     m.Join(0);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}}), 0);
+    m.recording = true;
+    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false, cy}}), 0);
+    EXPECT_TRUE(m.written.empty());
   }
   {
     FakeBrawl m;
+    GameMadeTag(m, 4, u"MINE");
     m.Join(0);
+    Wear(m, 0, 4);
     m.W32(FakeBrawl::Area(0) + 0x1B0, 2);
+    m.recording = true;
     EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}}), 0);
-    EXPECT_EQ(m.NameId(0), -1);
+    EXPECT_TRUE(m.written.empty());
   }
   {
     FakeBrawl m;
     m.Join(0);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "\xe2\x98\x83", false}, {5, "ada", true}}), 0);
+    m.recording = true;
+    EXPECT_EQ(ApplyNameTags(m, {{0, "\xe2\x98\x83", false}, {5, "ada", true, cy}}), 0);
+    EXPECT_TRUE(m.written.empty());
   }
   {
     FakeBrawl m;
     for (int i = 0; i < 120; ++i)
       m.SetTag(i, u"T");
     m.Join(0);
-    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false}}), 0);
+    m.recording = true;
+    EXPECT_EQ(ApplyNameTags(m, {{0, "cy", false, cy}}), 0);
+    EXPECT_TRUE(m.written.empty());
   }
 }
 
@@ -3355,17 +3841,18 @@ TEST(OrcaUXChat, RefusesControlCharactersNewlinesAndBadEncodings)
 
 TEST(OrcaUXOverlay, ChatLinesStayEightSecondsTheNewestThree)
 {
+  OSD::ClearMessages();
   OverlayModel m;
-  m.AddToast("ada joined on port 2", 0);
+  m.AddToast("ada joined in Port 2", 0);
+  EXPECT_EQ(TakeOnScreenMessages(), std::vector<std::string>{"ada joined in Port 2"});
   m.AddChat("ada", "hi", 0);
+  EXPECT_EQ(TakeOnScreenMessages(), std::vector<std::string>{});
   auto v = m.View(10, Stats::Off);
   ASSERT_EQ(v.chats.size(), 1u);
   EXPECT_EQ(v.chats[0].name, "ada");
   EXPECT_EQ(v.chats[0].text, "hi");
   EXPECT_FLOAT_EQ(v.chats[0].alpha, 1);
-  ASSERT_EQ(v.toasts.size(), 1u);
   v = m.View(5000, Stats::Off);
-  EXPECT_TRUE(v.toasts.empty());
   ASSERT_EQ(v.chats.size(), 1u);
   EXPECT_NEAR(m.View(7750, Stats::Off).chats[0].alpha, 0.5f, 1e-4);
   EXPECT_TRUE(m.View(8001, Stats::Off).chats.empty());
@@ -4118,8 +4605,9 @@ TEST(OrcaUXAppOrb, LiveWordsKeepTheirEndAndAreCutBeforeAWord)
 TEST(OrcaUXNameTags, SelectedSmashControlsSurviveAStaleAccountTiltProfile)
 {
   FakeBrawl host, joiner;
-  auto tilt = FakeBrawl::CONTROLS;
-  tilt[8] = 0;
+  auto tilt_layout = FakeBrawl::CONTROLS;
+  tilt_layout[8] = 0;
+  const std::vector<u8> tilt = Saved({{u"SMASH", Profile(1, tilt_layout)}});
   for (auto* memory : {&host, &joiner})
   {
     GameMadeTag(*memory, 40, u"SMASH");
@@ -4129,14 +4617,15 @@ TEST(OrcaUXNameTags, SelectedSmashControlsSurviveAStaleAccountTiltProfile)
   }
   for (int frame = 0; frame < 60; ++frame)
   {
-    ApplyNameTags(host, {{0, "host", false}, {1, "friend", true, Profile(1, tilt)}});
-    ApplyNameTags(joiner, {{0, "host", true}, {1, "friend", false, Profile(1, tilt)}});
+    ApplyNameTags(host, {{0, "host", false}, {1, "friend", true, tilt}});
+    ApplyNameTags(joiner, {{0, "host", true}, {1, "friend", false, tilt}});
     EXPECT_EQ(TagLayout(host, 40), FakeBrawl::CONTROLS);
+    EXPECT_EQ(SlotsNamed(host, u"SMASH").size(), 1u);
     EXPECT_EQ(host.bytes, joiner.bytes);
   }
   host.W32(FakeBrawl::SCENE, 0x806ff300);
   host.recording = true;
-  ApplyNameTags(host, {{1, "friend", true, Profile(1, tilt)}});
+  ApplyNameTags(host, {{1, "friend", true, tilt}});
   EXPECT_TRUE(host.written.empty());
 }
 

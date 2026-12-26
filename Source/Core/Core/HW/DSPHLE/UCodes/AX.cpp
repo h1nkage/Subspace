@@ -22,6 +22,8 @@
 #include "Core/HW/DSPHLE/UCodes/AXStructs.h"
 #include "Core/HW/Memmap.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/SoundDiag.h"
+#include "Core/System.h"
 
 #define AX_GC
 #include "Core/HW/DSPHLE/UCodes/AXVoice.h"
@@ -736,6 +738,8 @@ void AXUCode::HandleMail(u32 mail)
     break;
 
   case MailState::WaitingForCmdListAddress:
+    // One audio frame: its command list's address, for the hand-off ring hunt (SoundDiag).
+    Rollback::SoundDiag::NoteCommandList(m_dsphle->GetSystem().GetMemory(), mail);
     CopyCmdList(mail, m_cmdlist_size);
     HandleCommandList();
     m_cmdlist_size = 0;

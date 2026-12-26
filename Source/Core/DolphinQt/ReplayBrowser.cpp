@@ -5,14 +5,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
 
+#include <fmt/format.h>
+
+#include <QAbstractItemView>
+#include <QAbstractListModel>
+#include <QAction>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCalendarWidget>
@@ -29,40 +37,58 @@
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHelpEvent>
 #include <QIcon>
 #include <QImage>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListView>
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QPaintEvent>
 #include <QPainter>
+#include <QPainterPath>
+#include <QPen>
 #include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
-#include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
+#include <QStackedWidget>
 #include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QStyledItemDelegate>
 #include <QTextCharFormat>
-#include <QTabWidget>
 #include <QTime>
 #include <QTimer>
 #include <QToolButton>
+#include <QToolTip>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidgetAction>
 
 #include "Common/Config/Config.h"
+#include "Common/FileUtil.h"
+#include "Common/Logging/Log.h"
 #include "Common/StringUtil.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Orca/Games/Brawl/ReplayArt.h"
 #include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/Orca/Games/Brawl/ReplayVideoInfo.h"
+#include "Core/Orca/WatchList.h"
+#include "DolphinQt/ButtonGrid.h"
+#include "DolphinQt/Chat/ChatModel.h"
+#include "DolphinQt/Chat/SaveReplay.h"
+#include "DolphinQt/HomeLook.h"
+#include "DolphinQt/NetPlay/OrcaEngine.h"
 #include "DolphinQt/ReplayLaunch.h"
+#include "DolphinQt/Resources.h"
 
 namespace
 {
@@ -72,15 +98,12 @@ namespace Art = Orca::UX::ReplayArt;
 constexpr int PAGE_SIZE = 20;
 constexpr int STAGE_W = 64;
 constexpr int STAGE_H = 50;
-constexpr int LENGTH_W = 72;
+
 constexpr int FILE_SEARCH_WIDTH = 320;
-constexpr int PLAYER_GAP = 20;
-constexpr int SIDE_GAP = 18;
-constexpr int STOCK_ICON = 16;
-constexpr int MOST_STOCK_ICONS = 3;
+
 constexpr int CPU_STOCK_ICON = 4;
 constexpr int LONGEST_GAME_SECONDS = 600;
-constexpr int ICON = 24;
+
 constexpr int RESCAN_MS = 1500;
 constexpr int FRAMES_PER_SECOND = 60;
 const QString ALL = QStringLiteral("All");
@@ -90,10 +113,7 @@ const QString RANKED = QStringLiteral("Ranked");
 const QString TOURNAMENT = QStringLiteral("Tournament");
 constexpr const char* FOLDERS = "My Folders";
 constexpr const char* OLD_FOLDERS = "Folders";
-constexpr const char* ROW_NAME = "replayRow";
-constexpr const char* SELECTED = "selected";
-constexpr const char* FIRST_ROW = "firstRow";
-constexpr const char* HOVER_COLOUR = "rgba(51, 153, 255, 56)";
+
 constexpr const char* MODE_INDEX = "modes.txt";
 constexpr const char* RENDERS_DIR = "Renders";
 constexpr const char* CLIPS_DIR = "Clips";
@@ -108,39 +128,95 @@ constexpr int COUNT_BUTTON_WIDTH = 36;
 constexpr int OLDEST = 1;
 constexpr int TRAINER_GROUP = 28;
 constexpr std::array<int, 3> TRAINER_ICONS{28, 29, 30};
+// The Pokemon Trainer's own portrait; no character id leads to it.
+constexpr int TRAINER_FACE = 27;
+constexpr int NO_FACE = -1;
+// Around what stands on a panel, and between the page's parts.
+constexpr int PANEL_PAD = 10;
+constexpr int PAGE_SPACING = 8;
 
-class Row final : public QFrame
+// The shown page's rows, each one plain line (for a screen reader and the tool tip). The list
+// that owns it keeps the rows.
+class RowModel final : public QAbstractListModel
 {
 public:
-  Row(std::function<void(Qt::KeyboardModifiers)> click, std::function<void()> open,
-      std::function<void(const QPoint&)> menu, QWidget* parent)
-      : QFrame(parent), m_click(std::move(click)), m_open(std::move(open)),
-        m_menu(std::move(menu))
+  RowModel(std::function<int()> count, std::function<QString(int)> text, QObject* parent)
+      : QAbstractListModel(parent), m_count(std::move(count)), m_text(std::move(text))
   {
-    setObjectName(QString::fromLatin1(ROW_NAME));
-    setAttribute(Qt::WA_Hover);
   }
 
-protected:
-  void mousePressEvent(QMouseEvent* event) override
+  int rowCount(const QModelIndex& parent = QModelIndex()) const override
   {
-    if (event->button() == Qt::LeftButton)
-      m_click(event->modifiers());
-    QFrame::mousePressEvent(event);
+    return parent.isValid() ? 0 : m_count();
   }
-  void mouseDoubleClickEvent(QMouseEvent* event) override
+  QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override
   {
-    if (event->button() == Qt::LeftButton)
-      m_open();
+    if (!index.isValid() || role != Qt::DisplayRole)
+      return {};
+    return m_text(index.row());
   }
-  void contextMenuEvent(QContextMenuEvent* event) override { m_menu(event->globalPos()); }
+  // The rows were made anew.
+  void Reset()
+  {
+    beginResetModel();
+    endResetModel();
+  }
 
 private:
-  std::function<void(Qt::KeyboardModifiers)> m_click;
-  std::function<void()> m_open;
-  std::function<void(const QPoint&)> m_menu;
+  std::function<int()> m_count;
+  std::function<QString(int)> m_text;
 };
 
+// A row as a panel of its own, as a game of the Spectate window is. Only the rows in view are
+// drawn; there is no widget for a row.
+class RowDelegate final : public QStyledItemDelegate
+{
+public:
+  using Paint = std::function<void(QPainter*, const QStyleOptionViewItem&, int)>;
+  using Tip = std::function<QString(int, const QPoint&, QRect*)>;
+
+  RowDelegate(Paint paint, Tip tip, std::function<int()> stock_line, QObject* parent)
+      : QStyledItemDelegate(parent), m_paint(std::move(paint)), m_tip(std::move(tip)),
+        m_stock_line(std::move(stock_line))
+  {
+  }
+
+  void paint(QPainter* painter, const QStyleOptionViewItem& option,
+             const QModelIndex& index) const override
+  {
+    if (index.isValid())
+      m_paint(painter, option, index.row());
+  }
+  QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const override
+  {
+    // The portrait, the name and the stocks left (at their pictures' own size); or three lines
+    // of facts.
+    return {200, HomeLook::CellRowHeight(option.fontMetrics, 3, true, m_stock_line())};
+  }
+  // The whole row as a tool tip (in the row itself long names and facts are cut), or the stage's
+  // name over its picture. Escaped: a tool tip takes what looks like markup for markup.
+  bool helpEvent(QHelpEvent* event, QAbstractItemView* view, const QStyleOptionViewItem& option,
+                 const QModelIndex& index) override
+  {
+    if (!event || !view || event->type() != QEvent::ToolTip || !index.isValid())
+      return QStyledItemDelegate::helpEvent(event, view, option, index);
+    QRect place = view->visualRect(index);
+    const QString line = m_tip(index.row(), event->pos(), &place);
+    if (line.isEmpty())
+    {
+      QToolTip::hideText();
+      return true;
+    }
+    const QString shown = QStringLiteral("<qt>") + line.toHtmlEscaped() + QStringLiteral("</qt>");
+    QToolTip::showText(event->globalPos(), shown, view->viewport(), place);
+    return true;
+  }
+
+private:
+  Paint m_paint;
+  Tip m_tip;
+  std::function<int()> m_stock_line;
+};
 std::filesystem::path Root()
 {
   return StringToPath(Orca::UX::ReplayCapture::ReplayFolder());
@@ -288,6 +364,37 @@ std::filesystem::path UsualDir(const ReplayBrowser::Entry& entry)
          QStringLiteral("%1").arg(date.month(), 2, 10, QLatin1Char('0')).toStdString();
 }
 
+// "<replay>.server", which the engine writes beside a replay it uploaded. It goes wherever the
+// replay goes: without it the replay can't be saved online any more.
+std::filesystem::path ServerFile(const std::filesystem::path& replay)
+{
+  std::filesystem::path path = replay;
+  path += ".server";
+  return path;
+}
+
+// Whether a replay can have this name: a .server file left there would name another game.
+bool NameTaken(const std::filesystem::path& path)
+{
+  std::error_code ec;
+  return std::filesystem::exists(path, ec) || std::filesystem::exists(ServerFile(path), ec);
+}
+
+void MoveServerFile(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+  std::error_code ec;
+  if (!std::filesystem::exists(ServerFile(from), ec))
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: moved or renamed; it has no .server file");
+    return;
+  }
+  std::filesystem::rename(ServerFile(from), ServerFile(to), ec);
+  NOTICE_LOG_FMT(COMMON, "Replays: moved or renamed; its .server file {}",
+                 ec ? "couldn't follow" : "went along");
+  SaveReplay::FileMoved(QString::fromStdString(PathToString(from)),
+                        QString::fromStdString(PathToString(to)));
+}
+
 std::optional<std::filesystem::path> MoveInto(const std::string& path,
                                               const std::filesystem::path& dir)
 {
@@ -297,16 +404,19 @@ std::optional<std::filesystem::path> MoveInto(const std::string& path,
   const std::filesystem::path stem = source.stem();
   const std::filesystem::path extension = source.extension();
   std::filesystem::path target = dir / source.filename();
-  for (int n = 2; std::filesystem::exists(target, ec) && n < 1000; ++n)
+  if (NameTaken(target))
+    NOTICE_LOG_FMT(COMMON, "Replays: the name is taken there; a number is added");
+  for (int n = 2; NameTaken(target) && n < 1000; ++n)
   {
     target = dir / StringToPath(PathToString(stem) + "-" + std::to_string(n) +
                                 PathToString(extension));
   }
-  if (std::filesystem::exists(target, ec))
+  if (NameTaken(target))
     return std::nullopt;
   std::filesystem::rename(source, target, ec);
   if (ec)
     return std::nullopt;
+  MoveServerFile(source, target);
   return target;
 }
 
@@ -401,6 +511,32 @@ QPixmap ToPixmap(const std::optional<Art::Image>& image)
   return QPixmap::fromImage(view.copy());
 }
 
+// The ports of each side: the teams, or every player alone.
+std::vector<std::vector<int>> SidesOf(const ReplayBrowser::Entry& entry)
+{
+  std::vector<std::vector<int>> sides;
+  if (entry.info.teams)
+  {
+    std::map<int, std::vector<int>> teams;
+    for (int port = 0; port < 4; ++port)
+    {
+      if (entry.info.players[port].present)
+        teams[entry.info.players[port].team].push_back(port);
+    }
+    for (auto& team : teams)
+      sides.push_back(std::move(team.second));
+  }
+  else
+  {
+    for (int port = 0; port < 4; ++port)
+    {
+      if (entry.info.players[port].present)
+        sides.push_back({port});
+    }
+  }
+  return sides;
+}
+
 QString Length(int frames)
 {
   const int seconds = frames / FRAMES_PER_SECOND;
@@ -453,35 +589,140 @@ ReplayBrowser::ReplayBrowser(QWidget* parent, Kind kind)
     BuildList();
     return;
   }
-  ApplyRowStyle();
+  // The home screen's background, which comes with the app.
+  m_light = QImage(QString::fromStdString(File::GetSysDirectory() + "Resources/home_light.png"))
+                .convertToFormat(QImage::Format_RGB32);
   auto* outer = new QVBoxLayout(this);
-  outer->setContentsMargins(0, 0, 0, 0);
-  auto* tabs = new QTabWidget;
-  outer->addWidget(tabs);
+  outer->setContentsMargins(14, 10, 14, 10);
+  outer->setSpacing(PAGE_SPACING);
+  // The three lists; one of them is shown at a time.
+  auto* lists = new HomeLook::Panel;
+  auto* lists_layout = new QHBoxLayout(lists);
+  lists_layout->setContentsMargins(PANEL_PAD, 8, PANEL_PAD, 8);
+  lists_layout->setSpacing(6);
+  m_pages = new QStackedWidget;
+  HomeLook::SeeThrough(m_pages, QStringLiteral("replay_pages"));
   m_replays = new ReplayBrowser(nullptr, Kind::Replays);
   m_renders = new ReplayBrowser(nullptr, Kind::Renders);
   m_clips = new ReplayBrowser(nullptr, Kind::Clips);
-  tabs->addTab(m_replays, tr("Replays"));
-  tabs->addTab(m_renders, tr("Renders"));
-  tabs->addTab(m_clips, tr("Clips"));
+  const auto add = [this, lists_layout](ReplayBrowser* page, const QString& name) {
+    m_pages->addWidget(page);
+    page->m_chosen_changed = [this] { UpdatePlay(); };
+    auto* button = new HomeLook::ModeButton(name);
+    button->setChecked(page == m_replays);
+    connect(button, &QAbstractButton::toggled, this, [this, page](bool on) {
+      if (!on)
+        return;
+      m_pages->setCurrentWidget(page);
+      UpdatePlay();
+    });
+    lists_layout->addWidget(button);
+  };
+  add(m_replays, tr("Replays"));
+  add(m_renders, tr("Renders"));
+  add(m_clips, tr("Clips"));
+  lists_layout->addStretch(1);
+  outer->addWidget(lists);
+  outer->addWidget(m_pages, 1);
+
+  // As in the Spectate window: Play does what a double click on the chosen row does.
+  m_play = new QAction(tr("Play"), this);
+  m_close = new QAction(tr("Close"), this);
+  SetIcons();
+  connect(m_play, &QAction::triggered, this, [this] { PlayChosen(); });
+  connect(m_close, &QAction::triggered, this, [this] {
+    if (m_on_close)
+      m_on_close();
+  });
+  auto* buttons = new QHBoxLayout;
+  buttons->addStretch();
+  buttons->addWidget(new RaisedButton(m_play, true));
+  buttons->addWidget(new RaisedButton(m_close, true));
+  outer->addLayout(buttons);
+  UpdatePlay();
 }
 
+void ReplayBrowser::SetClose(std::function<void()> close)
+{
+  m_on_close = std::move(close);
+}
+
+void ReplayBrowser::SetIcons()
+{
+  // Before the buttons are made there is nothing to give them to.
+  if (!m_play || !m_close)
+    return;
+  m_play->setIcon(Resources::GetThemeIcon("play"));
+  m_close->setIcon(style()->standardIcon(QStyle::SP_DialogCloseButton));
+}
+
+void ReplayBrowser::UpdatePlay()
+{
+  if (!m_play || !m_pages)
+    return;
+  const auto* const page = static_cast<const ReplayBrowser*>(m_pages->currentWidget());
+  m_play->setEnabled(page && page->m_selected.size() == 1);
+}
+
+void ReplayBrowser::PlayChosen()
+{
+  auto* const page = m_pages ? static_cast<ReplayBrowser*>(m_pages->currentWidget()) : nullptr;
+  if (!page || page->m_selected.size() != 1)
+    return;
+  // A copy: the list may be made anew while a message is shown.
+  const std::string path = *page->m_selected.begin();
+  page->Play(path);
+}
+
+void ReplayBrowser::paintEvent(QPaintEvent* event)
+{
+  if (m_kind != Kind::Host)
+  {
+    QWidget::paintEvent(event);
+    return;
+  }
+  const double dpr = devicePixelRatioF();
+  const QSize pixels = (QSizeF(size()) * dpr).toSize();
+  const bool warm = HomeLook::Warm();
+  if (m_back.size() != pixels || m_back_warm != warm)
+  {
+    m_back_warm = warm;
+    m_back = QPixmap(pixels);
+    m_back.setDevicePixelRatio(dpr);
+    QPainter painter(&m_back);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    const QRectF place(rect());
+    HomeLook::PaintBack(&painter, place, m_light, warm,
+                        QPointF(place.center().x(), place.height() * HomeLook::BACK_MIDDLE));
+  }
+  QPainter(this).drawPixmap(0, 0, m_back);
+}
 void ReplayBrowser::BuildList()
 {
   m_inputs = this;
+  // The page stands on the host's background picture.
+  HomeLook::SeeThrough(this, QStringLiteral("replay_list"));
   auto* layout = new QVBoxLayout(m_inputs);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(PAGE_SPACING);
+  // What narrows the list, on a panel as the Spectate window's search and modes are.
+  auto* top = new HomeLook::Panel(true);
+  auto* top_layout = new QVBoxLayout(top);
+  top_layout->setContentsMargins(PANEL_PAD, 8, PANEL_PAD, 8);
   m_top_holder = new QWidget;
+  m_top_holder->setObjectName(QString::fromLatin1(HomeLook::CLEAR_NAME));
   m_top = new QBoxLayout(QBoxLayout::LeftToRight, m_top_holder);
   m_top->setContentsMargins(0, 0, 0, 0);
   m_top->setSpacing(TOP_SPACING);
   m_mode_part = new QWidget;
+  m_mode_part->setObjectName(QString::fromLatin1(HomeLook::CLEAR_NAME));
   auto* mode_bar = new QHBoxLayout(m_mode_part);
   mode_bar->setContentsMargins(0, 0, 0, 0);
   mode_bar->addWidget(new QLabel(tr("Mode:")));
   m_modes = new QButtonGroup(this);
   m_modes->setExclusive(true);
   m_any_mode = nullptr;
-  for (const QString& mode : {ALL, FRIENDS, CASUAL, RANKED, TOURNAMENT})
+  for (const QString& mode : {ALL, FRIENDS, RANKED, TOURNAMENT, CASUAL})
   {
     auto* button = new QPushButton(mode == ALL ? tr("Any") : mode);
     button->setCheckable(true);
@@ -500,6 +741,7 @@ void ReplayBrowser::BuildList()
   m_top->addWidget(m_mode_part);
 
   m_count_part = new QWidget;
+  m_count_part->setObjectName(QString::fromLatin1(HomeLook::CLEAR_NAME));
   auto* count_bar = new QHBoxLayout(m_count_part);
   count_bar->setContentsMargins(0, 0, 0, 0);
   count_bar->addWidget(new QLabel(tr("Player count:")));
@@ -517,7 +759,7 @@ void ReplayBrowser::BuildList()
   }
   count_bar->addStretch(1);
   m_top->addWidget(m_count_part, 1);
-  layout->addWidget(m_top_holder);
+  top_layout->addWidget(m_top_holder);
 
   auto* filter_bar = new QHBoxLayout;
   filter_bar->addWidget(new QLabel(tr("Player name(s):")));
@@ -586,7 +828,7 @@ void ReplayBrowser::BuildList()
   connect(m_calendar, &QCalendarWidget::clicked, this, &ReplayBrowser::PickDate);
   connect(m_date_from_box, &QLineEdit::textChanged, this, &ReplayBrowser::TypedDates);
   connect(m_date_to_box, &QLineEdit::textChanged, this, &ReplayBrowser::TypedDates);
-  layout->addLayout(filter_bar);
+  top_layout->addLayout(filter_bar);
 
   auto* folder_bar = new QHBoxLayout;
   folder_bar->addWidget(new QLabel(tr("Current folder:")));
@@ -639,25 +881,54 @@ void ReplayBrowser::BuildList()
     m_page = 0;
     Rebuild();
   });
-  layout->addLayout(folder_bar);
+  top_layout->addLayout(folder_bar);
 
   m_chip_bar = new QWidget;
+  m_chip_bar->setObjectName(QString::fromLatin1(HomeLook::CLEAR_NAME));
   m_chips = new QHBoxLayout(m_chip_bar);
   m_chips->setContentsMargins(0, 0, 0, 0);
-  layout->addWidget(m_chip_bar);
+  top_layout->addWidget(m_chip_bar);
   m_chip_bar->hide();
+  layout->addWidget(top);
 
-  auto* scroll = new QScrollArea;
-  scroll->setWidgetResizable(true);
-  scroll->setFrameShape(QFrame::NoFrame);
-  auto* list = new QWidget;
-  m_rows = new QVBoxLayout(list);
-  m_rows->setContentsMargins(0, 0, 0, 0);
-  m_rows->setSpacing(0);
-  scroll->setWidget(list);
-  layout->addWidget(scroll, 1);
+  // The rows draw their own panels; between them the background shows. Which rows are chosen is
+  // kept here (m_selected), as it was, and not by the view.
+  auto* model = new RowModel([this] { return static_cast<int>(m_page_rows.size()); },
+                             [this](int row) { return RowText(row); }, this);
+  m_model = model;
+  m_list = new QListView;
+  m_list->setModel(model);
+  m_list->setItemDelegate(new RowDelegate(
+      [this](QPainter* painter, const QStyleOptionViewItem& option, int row) {
+        PaintRow(painter, option, row);
+      },
+      [this](int row, const QPoint& at, QRect* place) { return RowTip(row, at, place); },
+      [this] { return StockLine(); }, m_list));
+  m_list->setSelectionMode(QAbstractItemView::NoSelection);
+  m_list->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  m_list->setUniformItemSizes(true);
+  m_list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+  m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  m_list->setFrameShape(QFrame::NoFrame);
+  m_list->setMouseTracking(true);
+  m_list->viewport()->setAttribute(Qt::WA_Hover);
+  m_list->viewport()->setAutoFillBackground(false);
+  {
+    QPalette clear = m_list->palette();
+    clear.setColor(QPalette::Base, Qt::transparent);
+    m_list->setPalette(clear);
+  }
+  HomeLook::SeeThrough(m_list, QStringLiteral("replay_rows"));
+  m_list->setAccessibleName(Videos() ? tr("Videos") : tr("Replays"));
+  m_list->setMinimumHeight(72);
+  m_list->installEventFilter(this);
+  m_list->viewport()->installEventFilter(this);
+  m_empty = new HomeLook::Note(m_list);
+  layout->addWidget(m_list, 1);
 
-  auto* pager = new QHBoxLayout;
+  auto* foot = new HomeLook::Panel(true);
+  auto* pager = new QHBoxLayout(foot);
+  pager->setContentsMargins(PANEL_PAD, 6, PANEL_PAD, 6);
   m_status = new QLabel;
   m_prev = new QPushButton(tr("Previous"));
   m_next = new QPushButton(tr("Next"));
@@ -666,7 +937,7 @@ void ReplayBrowser::BuildList()
   pager->addWidget(m_prev);
   pager->addWidget(m_page_label);
   pager->addWidget(m_next);
-  layout->addLayout(pager);
+  layout->addWidget(foot);
   connect(m_prev, &QPushButton::clicked, this, [this] {
     m_page = std::max(0, m_page - 1);
     Rebuild();
@@ -675,7 +946,6 @@ void ReplayBrowser::BuildList()
     ++m_page;
     Rebuild();
   });
-
   m_watcher = new QFileSystemWatcher(this);
   m_rescan = new QTimer(this);
   m_rescan->setSingleShot(true);
@@ -703,6 +973,75 @@ bool ReplayBrowser::eventFilter(QObject* watched, QEvent* event)
 {
   if (watched == m_inputs && event->type() == QEvent::Resize)
     ArrangeTop();
+  if (m_list && watched == m_list->viewport())
+  {
+    // What a row does: a click chooses it (with Ctrl and Shift as before), a double click plays
+    // it, the right button opens its menu.
+    const auto path_at = [this](const QPoint& at) {
+      const Entry* const entry = RowEntry(m_list->indexAt(at).row());
+      return entry ? entry->path : std::string();
+    };
+    if (event->type() == QEvent::MouseButtonPress)
+    {
+      const auto* const mouse = static_cast<QMouseEvent*>(event);
+      const std::string path = path_at(mouse->pos());
+      if (mouse->button() == Qt::LeftButton && !path.empty())
+        Click(path, mouse->modifiers());
+    }
+    else if (event->type() == QEvent::MouseButtonDblClick)
+    {
+      const auto* const mouse = static_cast<QMouseEvent*>(event);
+      const std::string path = path_at(mouse->pos());
+      if (mouse->button() == Qt::LeftButton && !path.empty())
+      {
+        Play(path);
+        return true;
+      }
+    }
+    else if (event->type() == QEvent::ContextMenu)
+    {
+      const auto* const menu = static_cast<QContextMenuEvent*>(event);
+      const std::string path = path_at(menu->pos());
+      if (!path.empty())
+      {
+        ShowMenu(path, menu->globalPos());
+        return true;
+      }
+    }
+  }
+  if (m_list && watched == m_list && event->type() == QEvent::KeyPress)
+  {
+    // The arrows choose the row above or below; Enter plays the chosen one.
+    const auto* const key = static_cast<QKeyEvent*>(event);
+    const int rows = static_cast<int>(m_page_rows.size());
+    if ((key->key() == Qt::Key_Up || key->key() == Qt::Key_Down) && rows > 0)
+    {
+      int row = -1;
+      for (int i = 0; i < rows; ++i)
+      {
+        const Entry* const entry = RowEntry(i);
+        if (entry && entry->path == m_anchor)
+          row = i;
+      }
+      row = row < 0 ? 0 : std::clamp(row + (key->key() == Qt::Key_Down ? 1 : -1), 0, rows - 1);
+      if (const Entry* const entry = RowEntry(row))
+      {
+        const std::string path = entry->path;
+        Click(path, Qt::NoModifier);
+        m_list->scrollTo(m_model->index(row, 0));
+      }
+      return true;
+    }
+    if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter) && m_selected.size() == 1)
+    {
+      if (!key->isAutoRepeat())
+      {
+        const std::string path = *m_selected.begin();
+        Play(path);
+      }
+      return true;
+    }
+  }
   return QWidget::eventFilter(watched, event);
 }
 
@@ -712,8 +1051,9 @@ void ReplayBrowser::ArrangeTop()
     return;
   m_top_holder->setMinimumWidth(std::max(m_mode_part->minimumSizeHint().width(),
                                          m_count_part->minimumSizeHint().width()));
+  // The page's width, less the panel's own edges.
   const QMargins margins = m_inputs->layout()->contentsMargins();
-  const int room = m_inputs->width() - margins.left() - margins.right();
+  const int room = m_inputs->width() - margins.left() - margins.right() - 2 * PANEL_PAD;
   const int needed =
       m_mode_part->sizeHint().width() + m_count_part->sizeHint().width() + m_top->spacing();
   const QBoxLayout::Direction direction =
@@ -753,7 +1093,8 @@ void ReplayBrowser::Scan()
   m_dirty = false;
   MakeFolders();
   const int generation = ++m_generation;
-  const bool want_art = !m_art_ready;
+  // For the test of a page without pictures, as the Spectate window has it.
+  const bool want_art = !m_art_ready && Chat::TestSwitch("ORCA_TEST_WATCH_NO_ART").isEmpty();
   m_status->setText(tr("Loading %1...").arg(Many()));
   QPointer<ReplayBrowser> self(this);
   const bool videos = Videos();
@@ -763,7 +1104,16 @@ void ReplayBrowser::Scan()
     if (want_art)
     {
       if (const std::optional<std::string> disc = ReplayLaunch::FindBrawlDisc())
+      {
         art = Art::Load(*disc);
+      }
+      else
+      {
+        // Every scan looks again, in each list; said once.
+        static std::atomic<bool> s_said{false};
+        if (!s_said.exchange(true))
+          NOTICE_LOG_FMT(COMMON, "Replays: no portraits: no Brawl disc in the game folders");
+      }
     }
     std::vector<Entry> entries;
     const auto count_players = [](Entry* entry) {
@@ -927,6 +1277,7 @@ void ReplayBrowser::OnScanned(int generation, std::vector<Entry> entries, QStrin
   {
     m_art_ready = true;
     m_art.clear();
+    m_stock_line = 0;
   }
   m_entries = std::move(entries);
   m_folders = std::move(folders);
@@ -1045,13 +1396,6 @@ bool ReplayBrowser::MatchesCharacters(const Entry& entry, const QStringList& ter
 
 void ReplayBrowser::Rebuild()
 {
-  while (QLayoutItem* item = m_rows->takeAt(0))
-  {
-    if (QWidget* widget = item->widget())
-      widget->deleteLater();
-    delete item;
-  }
-  m_row_widgets.clear();
   ShowChips();
   const QStringList terms = Terms();
   const std::set<int> counts = PlayerCounts();
@@ -1111,32 +1455,27 @@ void ReplayBrowser::Rebuild()
   });
   const int pages = std::max(1, (static_cast<int>(shown.size()) + PAGE_SIZE - 1) / PAGE_SIZE);
   m_page = std::clamp(m_page, 0, pages - 1);
+  // What an empty list says, in its middle.
+  QString none;
   if (shown.empty())
   {
-    QString text = tr("No %1 match.").arg(Many());
+    none = tr("No %1 match.").arg(Many());
     if (m_entries.empty())
     {
-      text = tr("No %1 yet saved.").arg(Many());
+      none = tr("No %1 yet saved.").arg(Many());
     }
     else if (!m_folder.isEmpty() && !Filtering())
     {
-      text = tr("This folder is empty. Right-click replays and choose Move to Folder to add "
+      none = tr("This folder is empty. Right-click replays and choose Move to Folder to add "
                 "them.");
     }
-    auto* empty = new QLabel(text);
-    empty->setAlignment(Qt::AlignCenter);
-    empty->setMinimumHeight(120);
-    m_rows->addWidget(empty);
   }
+  m_page_rows.clear();
   const std::size_t first = static_cast<std::size_t>(m_page) * PAGE_SIZE;
   for (std::size_t i = first; i < shown.size() && i < first + PAGE_SIZE; ++i)
-  {
-    QWidget* row = MakeRow(*shown[i]);
-    row->setProperty(FIRST_ROW, i == first);
-    m_rows->addWidget(row);
-  }
-  m_rows->addStretch(1);
-  m_page_label->setText(tr("Page %1 of %2").arg(m_page + 1).arg(pages));
+    m_page_rows.push_back(static_cast<std::size_t>(shown[i] - m_entries.data()));
+  RowsChanged();
+  m_empty->Say(none);  m_page_label->setText(tr("Page %1 of %2").arg(m_page + 1).arg(pages));
   m_prev->setEnabled(m_page > 0);
   m_next->setEnabled(m_page + 1 < pages);
   ShowSelection();
@@ -1173,21 +1512,10 @@ void ReplayBrowser::Click(const std::string& path, Qt::KeyboardModifiers modifie
 
 void ReplayBrowser::ShowSelection()
 {
-  for (const auto& [path, row] : m_row_widgets)
-  {
-    const bool selected = m_selected.contains(path);
-    if (row->property(SELECTED).toBool() == selected)
-      continue;
-    row->setProperty(SELECTED, selected);
-    QList<QWidget*> widgets = row->findChildren<QWidget*>();
-    widgets.push_front(row);
-    for (QWidget* widget : widgets)
-    {
-      widget->style()->unpolish(widget);
-      widget->style()->polish(widget);
-    }
-  }
-  QString text =
+  if (m_list)
+    m_list->viewport()->update();
+  if (m_chosen_changed)
+    m_chosen_changed();  QString text =
       QStringLiteral("%1 %2").arg(m_shown.size()).arg(m_shown.size() == 1 ? One() : Many());
   if (m_selected.size() > 1)
     text += tr(", %n selected", nullptr, static_cast<int>(m_selected.size()));
@@ -1204,190 +1532,271 @@ const ReplayBrowser::Entry* ReplayBrowser::Find(const std::string& path) const
   return nullptr;
 }
 
-QWidget* ReplayBrowser::MakeSide(const Entry& entry, const std::vector<int>& ports)
+const ReplayBrowser::Entry* ReplayBrowser::RowEntry(int row) const
 {
-  auto* side = new QWidget;
-  auto* layout = new QHBoxLayout(side);
-  layout->setContentsMargins(0, 0, 0, 0);
-  layout->setSpacing(PLAYER_GAP);
-  const auto& result = entry.info.result;
-  for (const int port : ports)
-  {
-    const Info::Player& player = entry.info.players[port];
-    auto* cell = new QVBoxLayout;
-    cell->setSpacing(2);
-    auto* who = new QHBoxLayout;
-    who->setSpacing(6);
-    auto* icon = new QLabel;
-    icon->setFixedSize(ICON, ICON);
-    const QPixmap pixmap = StockPixmap(player.character, player.colour);
-    if (!pixmap.isNull())
-      icon->setPixmap(pixmap.scaled(ICON, ICON, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    who->addWidget(icon);
-    QString name = DisplayName(player);
-    if (name.isEmpty())
-      name = tr("Player %1").arg(port + 1);
-    auto* label = new QLabel(name);
-    label->setTextFormat(Qt::PlainText);
-    bool won = false;
-    for (int mate = 0; mate < 4 && result && result->kind == Info::Result::Kind::Win; ++mate)
-    {
-      const bool same_side =
-          mate == port || (entry.info.teams && entry.info.players[mate].present &&
-                           entry.info.players[mate].team == player.team);
-      won = won || (same_side && (result->winners >> mate & 1) != 0);
-    }
-    QFont font = label->font();
-    font.setBold(won);
-    label->setFont(font);
-    who->addWidget(label);
-    cell->addLayout(who);
-    auto* stocks = new QHBoxLayout;
-    stocks->setSpacing(2);
-    stocks->addSpacing(ICON + 6);
-    const int left = result ? result->stocks[port] : 0;
-    const QPixmap stock = PortStockPixmap(player.cpu ? CPU_STOCK_ICON : port);
-    const int icons = left > MOST_STOCK_ICONS ? 1 : std::max(left, 0);
-    for (int n = 0; n < icons; ++n)
-    {
-      auto* stock_icon = new QLabel;
-      stock_icon->setFixedSize(STOCK_ICON, STOCK_ICON);
-      if (!stock.isNull())
-      {
-        stock_icon->setPixmap(
-            stock.scaled(STOCK_ICON, STOCK_ICON, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-      }
-      stocks->addWidget(stock_icon);
-    }
-    if (left > MOST_STOCK_ICONS)
-      stocks->addWidget(new QLabel(QStringLiteral("x%1").arg(left)));
-    stocks->addStretch(1);
-    auto* stock_holder = new QWidget;
-    stock_holder->setFixedHeight(STOCK_ICON);
-    stocks->setContentsMargins(0, 0, 0, 0);
-    stock_holder->setLayout(stocks);
-    cell->addWidget(stock_holder);
-    layout->addLayout(cell);
-  }
-  return side;
+  if (row < 0 || static_cast<std::size_t>(row) >= m_page_rows.size())
+    return nullptr;
+  const std::size_t index = m_page_rows[static_cast<std::size_t>(row)];
+  return index < m_entries.size() ? &m_entries[index] : nullptr;
 }
 
-QWidget* ReplayBrowser::MakeRow(const Entry& entry)
+void ReplayBrowser::RowsChanged()
 {
-  const std::string path = entry.path;
-  auto* row = new Row(
-      [this, path](Qt::KeyboardModifiers modifiers) { Click(path, modifiers); },
-      [this, path] { Play(path); },
-      [this, path](const QPoint& where) { ShowMenu(path, where); }, nullptr);
-  m_row_widgets[path] = row;
-  row->setFrameShape(QFrame::StyledPanel);
-  auto* layout = new QHBoxLayout(row);
-  layout->setContentsMargins(8, 6, 8, 6);
-  layout->setSpacing(12);
-  auto* stage = new QLabel;
-  stage->setFixedSize(STAGE_W, STAGE_H);
-  layout->addWidget(stage);
-  const QString file = QFileInfo(QString::fromStdString(entry.path)).completeBaseName();
-  if (!entry.info.readable)
+  // The rows are made anew: the list stays where the user left it.
+  const int scrolled = m_list->verticalScrollBar()->value();
+  static_cast<RowModel*>(m_model)->Reset();
+  m_list->doItemsLayout();
+  m_list->verticalScrollBar()->setValue(scrolled);
+  m_list->viewport()->update();
+}
+
+QString ReplayBrowser::PlayersText(const Entry& entry) const
+{
+  QStringList sides;
+  for (const std::vector<int>& side : SidesOf(entry))
   {
-    auto* text = new QLabel(
-        (entry.video ? tr("This video has no match info.") :
-                       tr("Replay unable to be read; either it is still being written, or the "
-                          "data is corrupted.")) +
-        QStringLiteral("\n") + file);
-    text->setTextFormat(Qt::PlainText);
-    text->setWordWrap(true);
-    layout->addWidget(text, 1);
-    return row;
-  }
-  const QPixmap picture = StagePixmap(entry.info.stage);
-  if (!picture.isNull())
-  {
-    stage->setPixmap(
-        picture.scaled(STAGE_W, STAGE_H, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
-  }
-  else if (m_art_ready)
-  {
-    stage->setText(tr("Custom Stage"));
-    stage->setAlignment(Qt::AlignCenter);
-    stage->setWordWrap(true);
-  }
-  std::vector<std::vector<int>> sides;
-  if (entry.info.teams)
-  {
-    std::map<int, std::vector<int>> teams;
-    for (int port = 0; port < 4; ++port)
+    QStringList names;
+    for (const int port : side)
     {
-      if (entry.info.players[port].present)
-        teams[entry.info.players[port].team].push_back(port);
+      const QString name = DisplayName(entry.info.players[port]);
+      names.push_back(name.isEmpty() ? tr("Player %1").arg(port + 1) : name);
     }
-    for (auto& team : teams)
-      sides.push_back(std::move(team.second));
+    sides.push_back(names.join(QStringLiteral(" & ")));
   }
-  else
-  {
-    for (int port = 0; port < 4; ++port)
-    {
-      if (entry.info.players[port].present)
-        sides.push_back({port});
-    }
-  }
-  auto* players = new QHBoxLayout;
-  players->setSpacing(SIDE_GAP);
-  for (std::size_t i = 0; i < sides.size(); ++i)
-  {
-    if (i > 0)
-      players->addWidget(new QLabel(tr("vs")));
-    players->addWidget(MakeSide(entry, sides[i]));
-  }
-  players->addStretch(1);
-  layout->addLayout(players, 1);
+  return sides.join(tr(" vs. "));
+}
+
+// The match clock runs from "GO!", so it is a few seconds under the recording's own length. Without
+// a stored clock (older replays, clips) the recording's length is shown and named so. Empty for a
+// clip made while spectating: the game was not over, so its length is not known.
+QString ReplayBrowser::LengthText(const Entry& entry) const
+{
   const auto& result = entry.info.result;
-  const int game_seconds = result && result->game_seconds >= 0 ?
-                               result->game_seconds :
-                               entry.info.frames / FRAMES_PER_SECOND;
-  auto* length = new QWidget;
-  length->setFixedWidth(LENGTH_W);
-  auto* length_lines = new QVBoxLayout(length);
-  length_lines->setContentsMargins(0, 0, 0, 0);
-  length_lines->setSpacing(2);
-  auto* length_title = new QLabel(tr("Length:"));
-  length_title->setAlignment(Qt::AlignHCenter);
-  auto* length_value =
-      new QLabel(game_seconds > LONGEST_GAME_SECONDS ?
-                     QStringLiteral(">") + Length(LONGEST_GAME_SECONDS * FRAMES_PER_SECOND) :
-                     Length(game_seconds * FRAMES_PER_SECOND));
-  length_value->setAlignment(Qt::AlignHCenter);
-  length_lines->addWidget(length_title);
-  length_lines->addWidget(length_value);
-  layout->addWidget(length);
-  auto* details = new QVBoxLayout;
+  const bool has_clock = result && result->game_seconds >= 0;
+  if (entry.video && !has_clock && entry.info.frames <= 0)
+    return {};
+  const int game_seconds =
+      has_clock ? result->game_seconds : entry.info.frames / FRAMES_PER_SECOND;
+  const QString value = game_seconds > LONGEST_GAME_SECONDS ?
+                            QStringLiteral(">") + Length(LONGEST_GAME_SECONDS * FRAMES_PER_SECOND) :
+                            Length(game_seconds * FRAMES_PER_SECOND);
+  return (has_clock ? tr("Match time:") : tr("Length:")) + QStringLiteral(" ") + value;
+}
+
+// The three lines at a row's right: when, where it belongs, how long. The stage's name is written
+// only where no picture says it.
+QStringList ReplayBrowser::Facts(const Entry& entry, bool stage_pictured) const
+{
+  const QString between = QStringLiteral(" \u00B7 ");
   QStringList tags;
   if (!entry.mode.isEmpty())
     tags.push_back(entry.mode);
   if (!entry.folder.isEmpty() && entry.folder != m_folder)
     tags.push_back(entry.folder);
-  auto* mode = new QLabel(tags.join(QStringLiteral(" · ")));
-  mode->setTextFormat(Qt::PlainText);
-  mode->setAlignment(Qt::AlignRight);
-  QStringList facts{When(entry.seconds)};
+  if (const std::string stage = Orca::WatchList::StageName(entry.info.stage);
+      !stage_pictured && !stage.empty())
+  {
+    tags.push_back(QString::fromStdString(stage));
+  }
+  QStringList last;
+  if (const QString length = LengthText(entry); !length.isEmpty())
+    last.push_back(length);
   if (entry.video)
   {
-    facts.push_back(entry.render ? tr("Whole replay") :
-                                   QStringLiteral("%1-%2").arg(Length(entry.from_frame),
-                                                               Length(entry.to_frame)));
+    last.push_back(entry.render ? tr("Whole replay") :
+                                  QStringLiteral("%1-%2").arg(Length(entry.from_frame),
+                                                              Length(entry.to_frame)));
     if (entry.height > 0)
-      facts.push_back(QStringLiteral("%1p").arg(entry.height));
-    facts.push_back(QLocale().formattedDataSize(entry.bytes, 1, QLocale::DataSizeSIFormat));
+      last.push_back(QStringLiteral("%1p").arg(entry.height));
+    last.push_back(QLocale().formattedDataSize(entry.bytes, 1, QLocale::DataSizeSIFormat));
   }
-  auto* when = new QLabel(facts.join(QStringLiteral(" · ")));
-  when->setAlignment(Qt::AlignRight);
-  details->addWidget(mode);
-  details->addWidget(when);
-  layout->addLayout(details);
-  return row;
+  return {When(entry.seconds), tags.join(between), last.join(between)};
 }
 
+// Whether this port won, or a team mate of it.
+static bool Won(const Info::Info& info, int port)
+{
+  if (!info.result || info.result->kind != Info::Result::Kind::Win)
+    return false;
+  bool won = false;
+  for (int mate = 0; mate < 4; ++mate)
+  {
+    const bool same_side = mate == port || (info.teams && info.players[mate].present &&
+                                            info.players[mate].team == info.players[port].team);
+    won = won || (same_side && (info.result->winners >> mate & 1) != 0);
+  }
+  return won;
+}
+
+// A winner's percent on the last stock and the player's edge grabs, each only where the replay
+// has it (older ones have neither). In a team game a winner who is out has no percent; without
+// teams a winner may have no stock left (sudden death). `words`: "3 edge grabs", otherwise "3".
+static QStringList StatsOf(const Info::Info& info, int port, bool words)
+{
+  QStringList parts;
+  if (!info.result)
+    return parts;
+  const int percent = info.result->stats.percent[port];
+  const int grabs = info.result->stats.edge_grabs[port];
+  if (percent >= 0 && (!info.teams || info.result->stocks[port] > 0) && Won(info, port))
+    parts.push_back(QStringLiteral("%1%").arg(percent));
+  if (grabs >= 0)
+  {
+    parts.push_back(!words     ? QString::number(grabs) :
+                    grabs == 1 ? QObject::tr("1 edge grab") :
+                                 QObject::tr("%1 edge grabs").arg(grabs));
+  }
+  return parts;
+}
+
+std::vector<HomeLook::CellPlayer> ReplayBrowser::Players(const Entry& entry)
+{
+  std::vector<HomeLook::CellPlayer> players;
+  const auto& result = entry.info.result;
+  for (const std::vector<int>& side : SidesOf(entry))
+  {
+    bool first = true;
+    for (const int port : side)
+    {
+      const Info::Player& player = entry.info.players[port];
+      HomeLook::CellPlayer shown;
+      shown.name = DisplayName(player);
+      if (shown.name.isEmpty())
+        shown.name = tr("Player %1").arg(port + 1);
+      shown.bold = Won(entry.info, port);
+      // The disc's wide portrait over the name. Without one (no disc, or a disc with no
+      // portraits) it is the small stock icon beside the name, as it was before portraits.
+      shown.face = FacePixmap(player.character);
+      if (shown.face.isNull())
+        shown.icon = StockPixmap(player.character, player.colour);
+      shown.stock = PortStockPixmap(player.cpu ? CPU_STOCK_ICON : port);
+      shown.stocks = result ? result->stocks[port] : 0;
+      const QString between = QStringLiteral(" \u00B7 ");
+      shown.note = StatsOf(entry.info, port, true).join(between);
+      shown.note_short = StatsOf(entry.info, port, false).join(between);
+      // "vs." stands between the sides; team mates stand side by side.
+      shown.versus = first;
+      first = false;
+      players.push_back(std::move(shown));
+    }
+  }
+  return players;
+}
+
+QString ReplayBrowser::RowText(int row)
+{
+  const Entry* const entry = RowEntry(row);
+  if (!entry)
+    return {};
+  if (!entry->info.readable)
+  {
+    const QString file = QFileInfo(QString::fromStdString(entry->path)).completeBaseName();
+    return (entry->video ? tr("This video has no match info.") :
+                           tr("Replay unable to be read; either it is still being written, or the "
+                              "data is corrupted.")) +
+           QStringLiteral("\n") + file;
+  }
+  QStringList parts{PlayersText(*entry)};
+  for (const QString& fact : Facts(*entry, !StagePixmap(entry->info.stage).isNull()))
+  {
+    if (!fact.isEmpty())
+      parts.push_back(fact);
+  }
+  // Last, in words: the row may have had room for the short form only.
+  for (const std::vector<int>& side : SidesOf(*entry))
+  {
+    for (const int port : side)
+    {
+      const QStringList stats = StatsOf(entry->info, port, true);
+      if (stats.isEmpty())
+        continue;
+      const QString name = DisplayName(entry->info.players[port]);
+      parts.push_back(QStringLiteral("%1: %2").arg(
+          name.isEmpty() ? tr("Player %1").arg(port + 1) : name, stats.join(QStringLiteral(", "))));
+    }
+  }
+  return parts.join(QStringLiteral(", "));
+}
+
+QString ReplayBrowser::RowTip(int row, const QPoint& at, QRect* place)
+{
+  const Entry* const entry = RowEntry(row);
+  if (!entry)
+    return {};
+  // The stage's picture says its name here: the row does not write it beside the picture.
+  if (entry->info.readable && !StagePixmap(entry->info.stage).isNull())
+  {
+    const QRect picture = HomeLook::CellStagePlace(QRectF(*place)).toAlignedRect();
+    // A custom stage has a picture of its own and no name.
+    const std::string name = Orca::WatchList::StageName(entry->info.stage);
+    const QString said = !name.empty()                            ? QString::fromStdString(name) :
+                         entry->info.stage == Info::CUSTOM_STAGE ? tr("Custom Stage") :
+                                                                   QString();
+    if (picture.contains(at) && !said.isEmpty())
+    {
+      *place = picture;
+      return said;
+    }
+  }
+  return RowText(row);
+}
+
+void ReplayBrowser::PaintRow(QPainter* painter, const QStyleOptionViewItem& option, int row)
+{
+  const Entry* const entry = RowEntry(row);
+  if (!entry)
+    return;
+
+  painter->save();
+  painter->setClipRect(option.rect);
+  painter->setRenderHint(QPainter::Antialiasing);
+  painter->setRenderHint(QPainter::SmoothPixmapTransform);
+
+  // The window's colours, not the list's own: the rule that makes the list see-through also turns
+  // its own Window colour into "nothing".
+  const QPalette colors = option.widget ? option.widget->window()->palette() : option.palette;
+  const HomeLook::Cell cell =
+      HomeLook::PaintCell(painter, QRectF(option.rect), colors, m_selected.contains(entry->path),
+                          option.state.testFlag(QStyle::State_MouseOver), entry->info.readable);
+  double left = cell.panel.left() + HomeLook::CELL_PAD;
+  double right = cell.panel.right() - HomeLook::CELL_PAD;
+  if (!entry->info.readable)
+  {
+    // Where the stage's picture would be stays empty, as it was.
+    left += HomeLook::STAGE_W + HomeLook::CELL_COLUMN_GAP;
+    painter->setFont(option.font);
+    painter->setPen(cell.letters);
+    painter->drawText(QRectF(left, cell.panel.top(), right - left, cell.panel.height()),
+                      Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap, RowText(row));
+    painter->restore();
+    return;
+  }
+
+  // The stage's picture; a stage the disc has no picture of is named so in its place.
+  const QPixmap stage = StagePixmap(entry->info.stage);
+  left = HomeLook::PaintCellStage(painter, cell, option.font, left, stage,
+                                  stage.isNull() && m_art_ready ? tr("Custom Stage") : QString());
+  // The facts at the cell's right edge, in a column as wide as the longest line of the page's
+  // rows (PAGE_SIZE at most), so that the facts of every row begin at the same place.
+  int column = 0;
+  for (int other = 0; other < static_cast<int>(m_page_rows.size()); ++other)
+  {
+    const Entry* const shown = RowEntry(other);
+    if (shown && shown->info.readable)
+    {
+      column = std::max(column,
+                        HomeLook::CellFactsWidth(
+                            option.font, Facts(*shown, !StagePixmap(shown->info.stage).isNull())));
+    }
+  }
+  right = HomeLook::PaintCellFacts(painter, cell, option.font, left, right,
+                                   Facts(*entry, !stage.isNull()),
+                                   HomeLook::CellPlayersLeast(option.font, tr("vs.")), column);
+  // Each player's portrait over the name, the stocks left under it, "vs." between the sides.
+  HomeLook::PaintCellPlayers(painter, cell, option.font, left, right, Players(*entry), tr("vs."),
+                             true, StockLine());
+  painter->restore();
+}
 QPixmap ReplayBrowser::StagePixmap(int stage)
 {
   return FramePixmap(Info::StageFrame(stage));
@@ -1407,6 +1816,22 @@ QPixmap ReplayBrowser::FramePixmap(int frame)
 QPixmap ReplayBrowser::StockPixmap(int character, int colour)
 {
   return NumberPixmap(Info::IconNumber(character), colour);
+}
+
+QPixmap ReplayBrowser::FacePixmap(int character)
+{
+  if (!m_art_ready)
+    return {};
+  // An id with no name is not a fighter (or is one a mod added): the disc's "no entry" plate.
+  int number = Info::CharacterName(character).empty() ? NO_FACE : Info::IconNumber(character);
+  // The trainer's three Pokemon share the trainer's portrait, as in Brawl's own list.
+  if (std::find(TRAINER_ICONS.begin(), TRAINER_ICONS.end(), number) != TRAINER_ICONS.end())
+    number = TRAINER_FACE;
+  const QString key = QStringLiteral("face:%1").arg(number);
+  auto it = m_art.find(key);
+  if (it == m_art.end())
+    it = m_art.emplace(key, ToPixmap(Art::Face(number))).first;
+  return it->second;
 }
 
 QPixmap ReplayBrowser::NumberPixmap(int number, int colour)
@@ -1429,6 +1854,30 @@ QPixmap ReplayBrowser::PortStockPixmap(int index)
   if (it == m_art.end())
     it = m_art.emplace(key, ToPixmap(Art::PortStock(index))).first;
   return it->second;
+}
+
+int ReplayBrowser::StockLine()
+{
+  // Until the disc's pictures are there the rows keep the room they always had.
+  if (!m_art_ready)
+    return HomeLook::CELL_STOCK;
+  if (m_stock_line == 0)
+  {
+    // The four ports' and the CPU's. Each is drawn at its own size; the row is as high as the
+    // tallest of them.
+    double tallest = 0;
+    std::string sizes;
+    for (int index = 0; index <= CPU_STOCK_ICON; ++index)
+    {
+      const QPixmap stock = PortStockPixmap(index);
+      tallest = std::max(tallest, HomeLook::StockSize(stock).height());
+      sizes += fmt::format("{}{}x{}", index > 0 ? ", " : "", stock.width(), stock.height());
+    }
+    m_stock_line = std::max(HomeLook::CELL_STOCK, static_cast<int>(std::ceil(tallest)));
+    NOTICE_LOG_FMT(COMMON, "Replays: the stock icons' own sizes are {}; their row is {} px high",
+                   sizes, m_stock_line);
+  }
+  return m_stock_line;
 }
 
 QPixmap ReplayBrowser::GroupPixmap(int group)
@@ -1466,6 +1915,13 @@ void ReplayBrowser::Play(const std::string& path)
     QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(path)));
     return;
   }
+  // A replay's start makes the user folder anew that a running game may be using.
+  if (const QString refusal = OrcaEngine::Refusal(FolderUse::Kind::Replay); !refusal.isEmpty())
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: not opened: another game runs");
+    m_status->setText(refusal);
+    return;
+  }
   if (m_play_allowed && !m_play_allowed())
   {
     QMessageBox::information(this, tr("Replays"),
@@ -1476,12 +1932,18 @@ void ReplayBrowser::Play(const std::string& path)
   const std::optional<std::string> disc = ReplayLaunch::FindBrawlDisc();
   std::string error;
   if (!disc)
-    error = "Brawl (NTSC-U, revision 1 or 2) wasn't found in your game folders";
-  else if (const Entry* entry = Find(path);
-           ReplayLaunch::StartEngine(path, *disc, &error,
-                                     entry ? entry->mode.toStdString() : std::string()))
   {
-    return;
+    error = "Brawl (NTSC-U, revision 1 or 2) wasn't found in your game folders";
+  }
+  else
+  {
+    const Entry* const entry = Find(path);
+    const ReplayLaunch::Result result = ReplayLaunch::StartEngine(
+        path, *disc, &error, entry ? entry->mode.toStdString() : std::string());
+    if (result == ReplayLaunch::Result::Refused)
+      m_status->setText(QString::fromStdString(error));
+    if (result != ReplayLaunch::Result::Failed)
+      return;
   }
   QMessageBox::warning(this, tr("Replays"),
                        tr("The replay couldn't start: %1.").arg(QString::fromStdString(error)));
@@ -1508,6 +1970,8 @@ void ReplayBrowser::ShowMenu(const std::string& path, const QPoint& where)
     play->setEnabled(Videos() || !m_play_allowed || m_play_allowed());
     menu.addAction(tr("Show in Folder"), this, [this, path] { ShowInFolder(path); });
     menu.addAction(tr("Rename"), this, [this, path] { Rename(path); });
+    if (!Videos())
+      AddSaveAction(&menu, path);
     menu.addSeparator();
   }
   AddFolderActions(&menu, paths);
@@ -1554,6 +2018,75 @@ void ReplayBrowser::ShowMenu(const std::string& path, const QPoint& where)
       paths.size() == 1 ? tr("Delete") : tr("Delete %1 %2").arg(paths.size()).arg(Many());
   menu.addAction(delete_text, this, [this, paths] { Delete(paths); });
   menu.exec(where);
+}
+
+// Only for a replay this PC uploaded to the match server it still uses. After this time the server
+// has removed it, unless somebody saved it; the server has the last word.
+void ReplayBrowser::AddSaveAction(QMenu* menu, const std::string& path)
+{
+  constexpr qint64 OFFER_SECONDS = 20 * 60;
+  const QString replay = QString::fromStdString(path);
+  const QFileInfo server(replay + QStringLiteral(".server"));
+  if (!server.exists())
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: menu: no .server file");
+    return;
+  }
+  SaveReplay* const save = SaveReplay::ForFile(replay);
+  if (!save)
+  {
+    NOTICE_LOG_FMT(COMMON, "Replays: menu: the .server file can't be used, or is another server's");
+    return;
+  }
+  const SaveReplay::State state = save->GetState();
+  const qint64 age = server.lastModified().secsTo(QDateTime::currentDateTime());
+  NOTICE_LOG_FMT(COMMON, "Replays: menu: .server file {} s old, state {}", age,
+                 SaveReplay::StateName(state));
+  if (state == SaveReplay::State::Saved)
+  {
+    menu->addAction(tr("View Online"), this, [save] {
+      NOTICE_LOG_FMT(COMMON, "Replays: view chosen");
+      Chat::OpenLink(save->Link());
+    });
+    return;
+  }
+  if (state == SaveReplay::State::Idle)
+  {
+    if (age > OFFER_SECONDS)
+      return;
+    menu->addAction(tr("Save Replay Online"), this, [this, save] {
+      NOTICE_LOG_FMT(COMMON, "Replays: save chosen");
+      disconnect(save, nullptr, this, nullptr);
+      connect(save, &SaveReplay::Changed, this, [this, save] { ShowSave(save); });
+      save->Ask("the replay browser");
+    });
+    return;
+  }
+  menu->addAction(SaveText(state))->setEnabled(false);
+}
+
+QString ReplayBrowser::SaveText(SaveReplay::State state) const
+{
+  switch (state)
+  {
+  case SaveReplay::State::Saved:
+    return tr("Replay saved online");
+  case SaveReplay::State::Retrying:
+    return tr("Saving, trying again");
+  case SaveReplay::State::Refused:
+    return tr("Couldn't be saved online");
+  case SaveReplay::State::Gone:
+    return tr("No longer on the server");
+  default:
+    return tr("Saving...");
+  }
+}
+
+void ReplayBrowser::ShowSave(SaveReplay* save)
+{
+  const SaveReplay::State state = save->GetState();
+  NOTICE_LOG_FMT(COMMON, "Replays: save shown as {}", SaveReplay::StateName(state));
+  m_status->setText(SaveText(state));
 }
 
 void ReplayBrowser::AddFolderActions(QMenu* menu, const std::vector<std::string>& paths)
@@ -1632,11 +2165,13 @@ void ReplayBrowser::Rename(const std::string& path)
     return;
   }
   const QString target = info.absoluteDir().filePath(name + suffix);
-  if (QFileInfo::exists(target) || !QFile::rename(info.absoluteFilePath(), target))
+  if (NameTaken(StringToPath(target.toStdString())) ||
+      !QFile::rename(info.absoluteFilePath(), target))
   {
     QMessageBox::warning(this, title, tr("The %1 couldn't be renamed.").arg(One()));
     return;
   }
+  MoveServerFile(StringToPath(path), StringToPath(target.toStdString()));
   const Entry* entry = Find(path);
   if (entry && !entry->folder.isEmpty() && !Videos())
   {
@@ -1678,7 +2213,18 @@ void ReplayBrowser::Delete(const std::vector<std::string>& paths)
   for (const std::string& path : paths)
   {
     if (!QFile::moveToTrash(QString::fromStdString(path)))
+    {
       ++failed;
+      continue;
+    }
+    const QString server =
+        QString::fromStdString(PathToString(ServerFile(StringToPath(path))));
+    if (QFileInfo::exists(server))
+    {
+      const bool moved = QFile::moveToTrash(server);
+      NOTICE_LOG_FMT(COMMON, "Replays: moved to the Recycle Bin; its .server file {}",
+                     moved ? "too" : "couldn't be moved");
+    }
   }
   if (failed != 0)
   {
@@ -1902,31 +2448,17 @@ void ReplayBrowser::AddCharacter(int group)
   Rebuild();
 }
 
-void ReplayBrowser::ApplyRowStyle()
-{
-  const QString outline = OutlineColour(this);
-  if (outline == m_row_outline)
-    return;
-  m_row_outline = outline;
-  setStyleSheet(QStringLiteral("QFrame#%1 { background-color: palette(base);"
-                               " border: 2px solid %5; border-top-width: 0px; }"
-                               " QFrame#%1[%4=\"true\"] { border-top-width: 2px; }"
-                               " QFrame#%1:hover { background-color: %3; }"
-                               " QFrame#%1[%2=\"true\"] { background-color: palette(highlight); }"
-                               " QFrame#%1[%2=\"true\"] QLabel { color: palette(highlighted-text);"
-                               " }")
-                    .arg(QString::fromLatin1(ROW_NAME), QString::fromLatin1(SELECTED),
-                         QString::fromLatin1(HOVER_COLOUR), QString::fromLatin1(FIRST_ROW),
-                         outline));
-}
-
 void ReplayBrowser::changeEvent(QEvent* event)
 {
   QWidget::changeEvent(event);
-  if (m_kind == Kind::Host && event->type() == QEvent::PaletteChange)
-    ApplyRowStyle();
+  if (m_kind == Kind::Host &&
+      (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange))
+  {
+    m_back = {};
+    SetIcons();
+    update();
+  }
 }
-
 QString ReplayBrowser::PickStyle() const
 {
   return QStringLiteral("QToolButton { border: 2px solid transparent; padding: 1px;"

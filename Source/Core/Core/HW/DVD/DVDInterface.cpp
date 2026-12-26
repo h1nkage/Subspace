@@ -17,6 +17,7 @@
 #include "Common/ChunkFile.h"
 #include "Common/CommonTypes.h"
 #include "Common/Config/Config.h"
+#include "Common/FPURoundMode.h"
 #include "Common/Logging/Log.h"
 
 #include "Core/AchievementManager.h"
@@ -419,7 +420,7 @@ void DVDInterface::SetDisc(std::unique_ptr<DiscIO::VolumeDisc> disc,
       OSD::AddMessage("You are running a disc image with a very large block size.", 60000);
       OSD::AddMessage("This will likely lead to performance problems.", 60000);
       if (!Orca::SessionActive())
-        OSD::AddMessage("You can use Dolphin's convert feature to reduce the block size.", 60000);
+        OSD::AddMessage("You can use Subspace's convert feature to reduce the block size.", 60000);
     }
   }
 
@@ -1369,6 +1370,10 @@ void DVDInterface::FinishExecutingCommand(ReplyType reply_type, DIInterruptType 
 void DVDInterface::ScheduleReads(u64 offset, u32 length, const DiscIO::Partition& partition,
                                  u32 output_address, ReplyType reply_type)
 {
+  // The read's timing is host floating-point math whose result the guest sees: compute it in the
+  // host's default FPU mode, the same on every host, not the guest's rounding/flush mode.
+  const Common::FPU::ScopedDefaultSIMDState default_fpu_mode;
+
   // The drive continues to read 1 MiB beyond the last read position when idle.
   // If a future read falls within this window, part of the read may be returned
   // from the buffer. Data can be transferred from the buffer at up to 32 MiB/s.

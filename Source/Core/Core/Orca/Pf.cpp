@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <set>
@@ -40,6 +41,9 @@ constexpr int VERSION = 1;
 constexpr u64 MAX_FILE_BYTES = u64{64} << 20;
 constexpr int MAX_DEPTH = 6;
 constexpr std::string_view MANIFEST = "pf.txt";
+
+std::mutex s_launcher_disc_lock;
+std::string s_launcher_disc;
 
 using Bytes = std::vector<u8>;
 
@@ -423,7 +427,7 @@ std::vector<Texture> Convert(const Bytes& original, const Bytes& pf, const std::
     const std::optional<Tex> new_tex = ReadTex(new_entry);
     if (!old_tex || !new_tex)
     {
-      WARN_LOG_FMT(VIDEO, "Subspace pf: {}: {} can't be read", label, key);
+      NOTICE_LOG_FMT(VIDEO, "Subspace pf: {}: {} can't be read", label, key);
       continue;
     }
     std::vector<std::string> ids = Ids(*old_tex);
@@ -432,7 +436,7 @@ std::vector<Texture> Convert(const Bytes& original, const Bytes& pf, const std::
     const std::string file = fmt::format("t{}", index++);
     if (!WritePng(*new_tex, dir + file))
     {
-      WARN_LOG_FMT(VIDEO, "Subspace pf: {}: {} can't be decoded", label, key);
+      NOTICE_LOG_FMT(VIDEO, "Subspace pf: {}: {} can't be decoded", label, key);
       continue;
     }
     manifest += file + ".png";
@@ -446,13 +450,24 @@ std::vector<Texture> Convert(const Bytes& original, const Bytes& pf, const std::
 }
 }  // namespace
 
+void SetLauncherDisc(std::string path)
+{
+  std::lock_guard lk(s_launcher_disc_lock);
+  s_launcher_disc = std::move(path);
+}
+
 std::vector<Texture> Build()
 {
-  const std::string disc = Orca::UX::Kit::GameDisc();
+  std::string disc = Orca::UX::Kit::GameDisc();
+  if (disc.empty())
+  {
+    std::lock_guard lk(s_launcher_disc_lock);
+    disc = s_launcher_disc;
+  }
   const auto start = std::chrono::steady_clock::now();
   const std::string root = File::GetExeDirectory() + "/Textures/RSBE01/Load/";
   std::vector<std::string> files;
-  for (const char* folder : {"Fighter", "Stage"})
+  for (const char* folder : {"fighter", "stage"})
   {
     const std::string dir = root + folder;
     if (File::IsDirectory(dir))
@@ -471,7 +486,7 @@ std::vector<Texture> Build()
   const DiscIO::FileSystem* fs = volume ? volume->GetFileSystem(partition) : nullptr;
   if (!fs)
   {
-    WARN_LOG_FMT(VIDEO, "Subspace pf: can't open the disc '{}'", disc);
+    NOTICE_LOG_FMT(VIDEO, "Subspace pf: can't open the disc '{}'", disc);
     return {};
   }
   std::map<std::string, std::string> index;
@@ -491,13 +506,13 @@ std::vector<Texture> Build()
     }
     if (it == index.end())
     {
-      WARN_LOG_FMT(VIDEO, "Subspace pf: {} isn't a file on the disc", path);
+      NOTICE_LOG_FMT(VIDEO, "Subspace pf: {} isn't a file on the disc", path);
       continue;
     }
     const std::optional<Bytes> pf = ReadLocal(path);
     if (!pf)
     {
-      WARN_LOG_FMT(VIDEO, "Subspace pf: {} can't be read", path);
+      NOTICE_LOG_FMT(VIDEO, "Subspace pf: {} can't be read", path);
       continue;
     }
     const std::string key =
@@ -517,7 +532,7 @@ std::vector<Texture> Build()
     if (DiscIO::ReadFile(*volume, partition, info.get(), original.data(), original.size()) !=
         original.size())
     {
-      WARN_LOG_FMT(VIDEO, "Subspace pf: {} can't be read from the disc", it->second);
+      NOTICE_LOG_FMT(VIDEO, "Subspace pf: {} can't be read from the disc", it->second);
       continue;
     }
     File::CreateFullPath(dir);
@@ -552,12 +567,6 @@ bool CostumeName(const std::string& lower, const std::string& prefix)
          lower.ends_with(".pac");
 }
 
-bool StageName(const std::string& lower, const std::string& prefix)
-{
-  return lower == prefix + ".pac" ||
-         (lower.starts_with(prefix + "_") && lower.ends_with(".pac"));
-}
-
 void IndexGuideFiles(const DiscIO::FileInfo& dir, const std::string& path,
                      std::map<std::string, std::string>* out)
 {
@@ -578,16 +587,17 @@ void IndexGuideFiles(const DiscIO::FileInfo& dir, const std::string& path,
   }
 }
 
-void WritePreview(const DiscIO::Volume& volume, const DiscIO::Partition& partition,
+// Written beside its place first, so that the app closing meanwhile leaves no cut picture.
+bool WritePreview(const DiscIO::Volume& volume, const DiscIO::Partition& partition,
                   const DiscIO::FileSystem& fs, const std::string& disc_path,
                   const std::string& base)
 {
   const std::unique_ptr<DiscIO::FileInfo> info = fs.FindFileInfo(disc_path);
   if (!info || info->GetSize() > MAX_FILE_BYTES)
-    return;
+    return false;
   Bytes data(info->GetSize());
   if (DiscIO::ReadFile(volume, partition, info.get(), data.data(), data.size()) != data.size())
-    return;
+    return false;
   Entries entries;
   Walk(std::move(data), "", &entries, 0);
   std::optional<Tex> best;
@@ -598,12 +608,96 @@ void WritePreview(const DiscIO::Volume& volume, const DiscIO::Partition& partiti
       best = std::move(tex);
   }
   if (!best)
-    return;
+    return false;
   best->levels = 1;
-  WritePng(*best, base);
+  const std::string part = base + ".part";
+  if (WritePng(*best, part) && File::Rename(part + ".png", base + ".png"))
+    return true;
+  File::Delete(part + ".png", File::IfAbsentBehavior::NoConsoleWarning);
+  return false;
+}
+}  // namespace
+
+bool StageName(const std::string& lower, const std::string& prefix)
+{
+  return lower == prefix + ".pac" ||
+         (lower.starts_with(prefix + "_") && lower.ends_with(".pac"));
 }
 
-std::string GuideText(const std::string& folder, bool stages,
+std::span<const StageFolder> StageFolders()
+{
+  // The names of Core/Orca/WatchList.cpp.
+  static constexpr StageFolder FOLDERS[] = {
+      {"battlefield", "Battlefield"},
+      {"final", "Final Destination"},
+      {"dolpic", "Delfino Plaza"},
+      {"mansion", "Luigi's Mansion"},
+      {"mariopast", "Mushroomy Kingdom"},
+      {"kart", "Mario Circuit"},
+      {"donkey", "75m"},
+      {"jungle", "Rumble Falls"},
+      {"pirates", "Pirate Ship"},
+      {"norfair", "Norfair"},
+      {"orpheon", "Frigate Orpheon"},
+      {"crayon", "Yoshi's Island"},
+      {"halberd", "Halberd"},
+      {"starfox", "Lylat Cruise"},
+      {"stadium", "Pokemon Stadium 2"},
+      {"tengan", "Spear Pillar"},
+      {"fzero", "Port Town Aero Dive"},
+      {"ice", "Summit"},
+      {"gw", "Flat Zone 2"},
+      {"emblem", "Castle Siege"},
+      {"madein", "WarioWare, Inc."},
+      {"earth", "Distant Planet"},
+      {"palutena", "Skyworld"},
+      {"famicom", "Mario Bros."},
+      {"newpork", "New Pork City"},
+      {"village", "Smashville"},
+      {"metalgear", "Shadow Moses Island"},
+      {"greenhill", "Green Hill Zone"},
+      {"pictchat", "PictoChat"},
+      {"plankton", "Hanenbow"},
+      {"dxshrine", "Temple"},
+      {"dxyorster", "Yoshi's Island (Melee)"},
+      {"dxgarden", "Jungle Japes"},
+      {"dxonett", "Onett"},
+      {"dxgreens", "Green Greens"},
+      {"dxpstadium", "Pokemon Stadium"},
+      {"dxrcruise", "Rainbow Cruise"},
+      {"dxcorneria", "Corneria"},
+      {"dxbigblue", "Big Blue"},
+      {"dxzebes", "Brinstar"},
+      {"oldin", "Bridge of Eldin"},
+  };
+  return FOLDERS;
+}
+
+// The owner's text (2026-12-26).
+std::string MainReadme()
+{
+  return "Custom textures for Subspace\r\n"
+         "\r\n"
+         "You can use either method, or both. Restart the game after adding files.\r\n"
+         "\r\n"
+         "1. Costume and stage files (.pac)\r\n"
+         "Put the file in its character's folder in Load\\fighter, or its stage's folder in "
+         "Load\\stage. It must have the same name as the game file it replaces, such as "
+         "FitMario00.pac. The readme in each folder lists the names. Only the textures are used, "
+         "not custom models.\r\n"
+         "\r\n"
+         "2. Dolphin textures (tex1_... .png or .dds)\r\n"
+         "Put them in Load\\dol, and don't change their names. You can use folders inside dol to "
+         "keep them sorted.\r\n"
+         "To make your own, turn on texture dumping in the graphics settings and play. The game's "
+         "textures are saved in Dump. Edit the ones you want, then move them to Load\\dol. Files "
+         "left in Dump are not used.\r\n"
+         "\r\n"
+         "If both methods change the same texture, the Dolphin one is used.\r\n"
+         "Only you see your custom textures. They work online.\r\n";
+}
+
+std::string GuideText(const std::string& title, bool stages,
                       const std::vector<std::pair<std::string, std::string>>& files)
 {
   std::string text;
@@ -613,7 +707,7 @@ std::string GuideText(const std::string& folder, bool stages,
         "Custom {} textures\r\n\r\n"
         "Put the stage's .pac file in this folder. Its file name has to be the name the game\r\n"
         "uses for this stage, so rename it to {}:\r\n\r\n",
-        folder, files.size() == 1 ? "this" : "the one it replaces");
+        title, files.size() == 1 ? "this" : "the one it replaces");
   }
   else
   {
@@ -621,7 +715,7 @@ std::string GuideText(const std::string& folder, bool stages,
         "Custom {} costumes\r\n\r\n"
         "Put a costume's .pac file in this folder. Its file name has to be the name of the\r\n"
         "costume it replaces, so rename it to one of these:\r\n\r\n",
-        folder);
+        title);
   }
   for (const auto& [name, disc_path] : files)
     text += "  " + name + "\r\n";
@@ -631,73 +725,121 @@ std::string GuideText(const std::string& folder, bool stages,
     if (files.size() > 1)
     {
       text += "This stage is made of more than one file. The Previews folder shows each file's\r\n"
-              "main texture, so you can see which part is which.\r\n\r\n";
+              "largest texture, so you can see which part is which.\r\n\r\n";
     }
     else
     {
-      text += "The Previews folder shows the stage's main texture.\r\n\r\n";
+      text += "The Previews folder shows the stage's largest texture.\r\n\r\n";
     }
     text += "Only the stage's textures are used. Its model, collisions and everything else are\r\n"
             "ignored, so it works online and the other player never sees it.\r\n";
   }
   else
   {
-    text += "00 is the default costume. The Previews folder shows each costume's main texture,\r\n"
-            "so you can see which number is which color.\r\n\r\n"
+    text += "00 is the default costume. The Previews folder shows each costume's largest "
+            "texture. For\r\nmost characters that tells you which number is which color.\r\n\r\n"
             "Only the costume's textures are used. Its model, bones and animations are\r\n"
             "ignored, so it works online and the other player never sees it.\r\n";
   }
   text += "\r\n"
-          "Textures dumped from Dolphin (files named tex1_...png) work too. They don't need\r\n"
-          "renaming: put them in this folder or anywhere else in the Textures folder.\r\n";
+          "Textures dumped from Subspace (files named tex1_...) work too: put them in "
+          "Load\\dol and\r\ndon't change their names.\r\n";
   return text;
 }
+
+namespace
+{
+struct Guide
+{
+  std::string dir;
+  std::string title;
+  std::string prefix;
+  bool stage;
+  std::vector<std::pair<std::string, std::string>> files;
+};
 }  // namespace
 
-void WriteGuides(const std::string& disc, const std::string& root, bool stages,
-                 const std::vector<std::pair<std::string, std::vector<std::string>>>& folders)
+void WriteTextureFolders(const std::string& disc, const std::string& load,
+                         const std::function<bool()>& may_preview)
 {
-  if (disc.empty())
-    return;
+  const auto start = std::chrono::steady_clock::now();
   const std::unique_ptr<DiscIO::Volume> volume = DiscIO::CreateVolume(disc);
-  if (!volume)
-    return;
-  const DiscIO::Partition partition = volume->GetGamePartition();
-  const DiscIO::FileSystem* fs = volume->GetFileSystem(partition);
+  const DiscIO::Partition partition = volume ? volume->GetGamePartition() : DiscIO::Partition{};
+  const DiscIO::FileSystem* fs = volume ? volume->GetFileSystem(partition) : nullptr;
   if (!fs)
+  {
+    NOTICE_LOG_FMT(COMMON, "Textures: can't open the disc '{}'", disc);
     return;
+  }
   std::map<std::string, std::string> index;
   IndexGuideFiles(fs->GetRoot(), "", &index);
 
-  for (const auto& [folder, prefixes] : folders)
+  std::vector<Guide> guides;
+  const std::unique_ptr<DiscIO::FileInfo> fighters = fs->FindFileInfo("fighter");
+  if (fighters && fighters->IsDirectory())
   {
-    const std::string dir = root + "/" + folder + "/";
-    std::vector<std::pair<std::string, std::string>> files;
+    for (const DiscIO::FileInfo& child : *fighters)
+    {
+      const std::string name = Lower(child.GetName());
+      if (child.IsDirectory())
+        guides.push_back({load + "/fighter/" + name + "/", name, "fit" + name, false, {}});
+    }
+  }
+  for (const StageFolder& stage : StageFolders())
+  {
+    const std::string name(stage.folder);
+    guides.push_back(
+        {load + "/stage/" + name + "/", std::string(stage.title), "stg" + name, true, {}});
+  }
+
+  // Every folder and readme first: the previews take a while.
+  int readmes = 0;
+  for (Guide& guide : guides)
+  {
     for (const auto& [name, disc_path] : index)
     {
       const std::string lower = Lower(name);
-      for (const std::string& prefix : prefixes)
-      {
-        if (stages ? StageName(lower, Lower(prefix)) : CostumeName(lower, Lower(prefix)))
-          files.emplace_back(name, disc_path);
-      }
+      if (guide.stage ? StageName(lower, guide.prefix) : CostumeName(lower, guide.prefix))
+        guide.files.emplace_back(name, disc_path);
     }
-    if (files.empty())
+    if (guide.files.empty())
     {
-      WARN_LOG_FMT(VIDEO, "Subspace pf: no disc files for the {} guide", folder);
+      NOTICE_LOG_FMT(COMMON, "Textures: no disc files for {}", guide.title);
       continue;
     }
-    std::sort(files.begin(), files.end());
-    if (const std::string readme = dir + "README.txt"; !File::Exists(readme))
-      File::WriteStringToFile(readme, GuideText(folder, stages, files));
-    const std::string previews = dir + "Previews/";
-    File::CreateFullPath(previews);
-    for (const auto& [name, disc_path] : files)
+    const std::string readme = guide.dir + "readme.txt";
+    File::CreateFullPath(readme);
+    if (!File::Exists(readme) &&
+        File::WriteStringToFile(readme, GuideText(guide.title, guide.stage, guide.files)))
     {
-      const std::string base = previews + name.substr(0, name.size() - 4);
-      if (!File::Exists(base + ".png"))
-        WritePreview(*volume, partition, *fs, disc_path, base);
+      ++readmes;
     }
   }
+
+  int previews = 0;
+  bool stopped = false;
+  for (const Guide& guide : guides)
+  {
+    const std::string dir = guide.dir + "Previews/";
+    for (const auto& [name, disc_path] : guide.files)
+    {
+      const std::string base = dir + name.substr(0, name.size() - 4);
+      if (File::Exists(base + ".png"))
+        continue;
+      stopped = !may_preview();
+      if (stopped)
+        break;
+      File::CreateFullPath(dir);
+      if (WritePreview(*volume, partition, *fs, disc_path, base))
+        ++previews;
+    }
+    if (stopped)
+      break;
+  }
+  NOTICE_LOG_FMT(COMMON, "Textures: {} folders, {} new readmes, {} new previews{} in {} ms",
+                 guides.size(), readmes, previews, stopped ? " (stopped: a game runs)" : "",
+                 std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - start)
+                     .count());
 }
 }  // namespace Orca::Pf

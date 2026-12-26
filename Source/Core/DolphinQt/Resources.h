@@ -20,7 +20,8 @@ public:
   enum class MiscID
   {
     BannerMissing,
-    Logo,
+    Logo,     // the About picture (subspace_logo)
+    AppIcon,  // the window and taskbar icon (subspace_icon)
   };
 
   static void Init();

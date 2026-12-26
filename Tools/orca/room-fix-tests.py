@@ -277,6 +277,8 @@ def main():
                     "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT": "0x0000/0x0000"}
         if os.name == "nt":
             test_env["SystemRoot"] = os.environ.get("SystemRoot", r"C:\Windows")
+            # Windows' temporary files go by these, not by TMPDIR.
+            test_env["TMP"] = test_env["TEMP"] = temp
         result = subprocess.run(sys.argv[1:], env=test_env)
     room_server.shutdown()
     keyframes.shutdown()

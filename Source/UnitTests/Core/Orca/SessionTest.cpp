@@ -1405,7 +1405,10 @@ TEST(OrcaSessionDelay, SteadyHighRoundTripRaises)
 
 TEST(OrcaSessionDelay, LinkRaisesAtOnceAndFallsAFrameAtATime)
 {
-  Match match(Config{}, 5, 1);
+  // The steps below were recorded at this cap.
+  Config config;
+  config.max_delay = 6;
+  Match match(config, 5, 1);
   match.rtt_samples = true;
   match.relay_rtt_ms = {250, 250};
   for (Player* p : {match.a.get(), match.b.get()})
@@ -1416,7 +1419,7 @@ TEST(OrcaSessionDelay, LinkRaisesAtOnceAndFallsAFrameAtATime)
   match.Play(180);
   for (const Player* p : {match.a.get(), match.b.get()})
   {
-    EXPECT_EQ(p->session.Delay(), Config{}.max_delay);
+    EXPECT_EQ(p->session.Delay(), config.max_delay);
     EXPECT_EQ(p->session.GetStats().delay_raises, 1);
     EXPECT_EQ(p->filled, 1);
   }
@@ -1896,6 +1899,89 @@ TEST(OrcaSession, DepthOneRollbacksLoadTheCorrectedState)
   EXPECT_GT(compared, 300);
 }
 
+// Step 5 measurement logging, plan test 17: the counts Session::StartRollback keeps
+// (Step5Counts). The other player's input for a frame always arrives one frame late and changes
+// in one pad byte only, so every rollback corrects a guess that was one frame old and wrong in
+// that byte's group: buttons (bytes 0-1), main stick (2-3), C-stick (4-5), triggers (6-7).
+// The counts are read by nothing: the frames the game ran are compared with a straight run, as in
+// the test above. (That the packets are unchanged is what the OrcaLegacy044 goldens check.)
+TEST(OrcaSession, Step5CountsNameWhatTheWrongGuessDifferedIn)
+{
+  struct Late final : Transport
+  {
+    explicit Late(std::function<Pad(int)> remote_pad) : pad(std::move(remote_pad)) {}
+    void Send(const Packet&) override {}
+    std::vector<Packet> Receive() override
+    {
+      Packet packet;
+      packet.seat = 1;
+      packet.first_frame = next;
+      for (; next < session->CurrentFrame(); ++next)
+        packet.pads.push_back(pad(next));
+      packet.current_frame = session->CurrentFrame();
+      return {packet};
+    }
+    bool Connected() const override { return true; }
+    std::function<Pad(int)> pad;
+    Session* session = nullptr;
+    int next = 0;
+  };
+  // {the pad byte that changes, the value it changes to, the cause index expected}
+  for (const auto& [byte, value, cause] :
+       {std::tuple{0, 1, 0}, std::tuple{2, 40, 1}, std::tuple{4, 40, 2}, std::tuple{6, 40, 3}})
+  {
+    SCOPED_TRACE(fmt::format("pad byte {}", byte));
+    const int changing_byte = byte;
+    const int changed_value = value;
+    const auto remote = [changing_byte, changed_value](int f) {
+      Pad pad{};
+      pad[static_cast<size_t>(changing_byte)] =
+          static_cast<u8>((f / 7) % 2 == 1 ? changed_value : 0);
+      return pad;
+    };
+    FakeGame game;
+    Late net(remote);
+    Config config;
+    config.time_sync = false;
+    Session session(config, game, net);
+    net.session = &session;
+    int completed = -1;
+    for (int i = 0; i < 1000; ++i)
+    {
+      const Step step = session.OnBoundary(completed, Pad{});
+      ASSERT_NE(step.kind, StepKind::Ended) << session.Error();
+      if (step.kind == StepKind::Run || step.kind == StepKind::Rollback)
+        completed = game.Run();
+    }
+    const Stats& stats = session.GetStats();
+    const Step5Counts& counts = session.GetStep5();
+    EXPECT_GT(stats.rollbacks, 20);
+    // (The guess's age is counted from the oldest wrong frame, not from the snapshot loaded, so
+    // it is 1 here whatever the snapshot spacing makes of the rollback's depth.)
+    for (int index = 0; index < static_cast<int>(counts.cause.size()); ++index)
+    {
+      EXPECT_EQ(counts.cause[static_cast<size_t>(index)], index == cause ? stats.rollbacks : 0)
+          << "cause " << index;
+    }
+    for (int index = 0; index < static_cast<int>(counts.guess_age.size()); ++index)
+    {
+      EXPECT_EQ(counts.guess_age[static_cast<size_t>(index)], index == 0 ? stats.rollbacks : 0)
+          << "guess age " << index + 1;
+    }
+
+    FakeGame straight;
+    for (int f = 0; f <= stats.confirmed_frame; ++f)
+    {
+      straight.SetPads(f, Pads{Pad{}, remote(f)});
+      straight.Run();
+    }
+    int compared = 0;
+    for (int f = 0; f <= stats.confirmed_frame; ++f, ++compared)
+      EXPECT_EQ(game.m_history.at(f), straight.m_history.at(f)) << "frame " << f;
+    EXPECT_GT(compared, 300);
+  }
+}
+
 namespace
 {
 void LateBurst(Match& match, bool hitch = false, int late = 10)
@@ -2141,12 +2227,15 @@ TEST(OrcaSessionDelay, FixedDelayNeverAdapts)
 
 TEST(OrcaSessionDelay, AnInflatedFirstMedianComesBackDown)
 {
-  Match match(Config{}, 1, 0);
+  // The steps below were recorded at this cap.
+  Config config;
+  config.max_delay = 6;
+  Match match(config, 1, 0);
   match.rtt_samples = true;
   match.relay_rtt_ms = {300, 300};
   match.Play(70);
   for (const Player* p : {match.a.get(), match.b.get()})
-    EXPECT_EQ(p->session.Delay(), Config{}.max_delay);
+    EXPECT_EQ(p->session.Delay(), config.max_delay);
   match.relay_rtt_ms = {16, 16};
   match.Play(600);
   ExpectClean(match);
@@ -2258,6 +2347,8 @@ TEST(OrcaSessionDelay, StallsWeighByWhatARaiseWouldSpare)
   Scripted net;
   Config config;
   config.time_sync = false;
+  // The adaptive rule is tuned for this cap. Online matches set their delay and don't use it.
+  config.max_delay = 6;
   Session session(config, game, net);
   net.session = &session;
   int completed = -1;
@@ -2743,7 +2834,10 @@ TEST(OrcaSessionRelay, LongDropoutsEverySecondRaiseNothing)
     mac.spike_len_ms = {150, 300};
     mac.spike_from_s = 60;
     mac.spike_to_s = 120;
-    RelayMatch match(Config{}, mac, CleanPc(), std::nullopt, seed);
+    // The adaptive rule is tuned for this cap. Online matches set their delay and don't use it.
+    Config config;
+    config.max_delay = 6;
+    RelayMatch match(config, mac, CleanPc(), std::nullopt, seed);
     match.PlaySeconds(60);
     match.MarkDelays();
     match.PlaySeconds(75);
@@ -4194,6 +4288,8 @@ struct FriendsMesh
   std::array<Packet, MAX_SEATS> last_sent;
   std::array<int, MAX_SEATS> reported_rtt{-1, -1, -1, -1};
   std::vector<std::string> wire;
+  // Leaves "sb" and "sb1" out of the recorded wire only; what is delivered keeps them.
+  bool without_seat_stalls = false;
   int tick = 0;
 
   struct End final : Transport
@@ -4218,7 +4314,13 @@ struct FriendsMesh
         Packet decoded;
         EXPECT_TRUE(DecodePacket(EncodePacket(packet), &decoded));
         mesh.pending[to].push_back({mesh.tick + mesh.latency[to] + mesh.latency[seat] + mesh.pair_latency[seat][to], std::move(decoded)});
-        mesh.wire.push_back(EncodePacket(packet));
+        Packet recorded = packet;
+        if (mesh.without_seat_stalls)
+        {
+          recorded.stalls_by_seat.reset();
+          recorded.spared_by_seat.reset();
+        }
+        mesh.wire.push_back(EncodePacket(recorded));
         if (packet.history_seat == to && !packet.history.empty())
           ++mesh.history_sends[to];
       }
@@ -4257,14 +4359,19 @@ struct FriendsMesh
   };
 };
 
+// The cap the wire and frame goldens were recorded at; it decides the plug and unplug frames.
+constexpr int GOLDEN_MAX_DELAY = 6;
+
 struct MeshPlayer
 {
-  MeshPlayer(FriendsMesh& network, int local, int start, bool enabled)
+  MeshPlayer(FriendsMesh& network, int local, int start, bool enabled,
+             int max_delay = Config{}.max_delay)
       : transport(network, local), completed(start - 1)
   {
     Config config = DropInConfig(local, start);
     config.per_peer_inputs = enabled;
     config.time_sync = false;
+    config.max_delay = max_delay;
     session = std::make_unique<Session>(config, game, transport);
     session->SetValuesHeld(4);
   }
@@ -4302,16 +4409,16 @@ struct MeshPlayer
 
 struct FourFriends
 {
-  explicit FourFriends(bool enabled = true, int friends = 3)
+  explicit FourFriends(bool enabled = true, int friends = 3, int max_delay = Config{}.max_delay)
   {
-    players[0] = std::make_unique<MeshPlayer>(mesh, 0, 300, enabled);
+    players[0] = std::make_unique<MeshPlayer>(mesh, 0, 300, enabled, max_delay);
     auto log = PlaySolo(&players[0]->game, 0, 300);
     players[0]->session->SetLog(240, {log.begin() + 240, log.end()});
     std::vector<int> seats;
     for (int seat = 1; seat <= friends; ++seat)
     {
       seats.push_back(seat);
-      players[seat] = std::make_unique<MeshPlayer>(mesh, seat, 240, enabled);
+      players[seat] = std::make_unique<MeshPlayer>(mesh, seat, 240, enabled, max_delay);
       players[seat]->game.m_state = At(players[0]->game.m_history, 240);
       players[0]->session->RequireValues(seat, 4);
     }
@@ -4786,7 +4893,7 @@ TEST(OrcaDoubles, BatchPlugMarginIncludesSeatedPeers)
 
 TEST(OrcaLegacy044, SessionPacketStreamGolden)
 {
-  FourFriends ordinary(false, 1);
+  FourFriends ordinary(false, 1, GOLDEN_MAX_DELAY);
   ordinary.mesh.latency = {0, 3, 1, 2};
   ordinary.Play(400);
   ordinary.Compare();
@@ -5276,8 +5383,8 @@ TEST(OrcaDoubles, FasterBatchKeepsThePreviousUnconfirmedGateEnd)
 
 TEST(OrcaCoSeats, CoSeatsOffIsIdentical)
 {
-  FourFriends ordinary(false, 1);
-  FourFriends enabled(true, 1);
+  FourFriends ordinary(false, 1, GOLDEN_MAX_DELAY);
+  FourFriends enabled(true, 1, GOLDEN_MAX_DELAY);
   ordinary.Play(400);
   enabled.Play(400);
   EXPECT_EQ(ordinary.mesh.wire, enabled.mesh.wire);
@@ -5775,16 +5882,19 @@ namespace
 {
 std::array<u64, 2> SingleSeatGolden(int scenario)
 {
-  FourFriends friends;
+  FourFriends friends(true, 3, GOLDEN_MAX_DELAY);
   friends.mesh.latency = {0, 1, 2, 3};
   if (scenario == 2)
   {
+    // The optional "sb" and "sb1" came after this golden was recorded.
+    friends.mesh.without_seat_stalls = true;
     for (int seat = 0; seat < MAX_SEATS; ++seat)
     {
       auto& player = *friends.players[seat];
       Config config = DropInConfig(seat, seat == 0 ? 300 : 240);
       config.per_peer_inputs = true;
       config.time_sync = true;
+      config.max_delay = GOLDEN_MAX_DELAY;
       player.session = std::make_unique<Session>(config, player.game, player.transport);
       player.session->SetValuesHeld(4);
       for (int sample = 0; sample < 3; ++sample)
@@ -5810,7 +5920,8 @@ std::array<u64, 2> SingleSeatGolden(int scenario)
       host.session->AddPeer(3, live, compare_from);
       for (auto& queue : friends.mesh.pending)
         std::erase_if(queue, [](const auto& pending) { return pending.packet.seat == 3; });
-      friends.players[3] = std::make_unique<MeshPlayer>(friends.mesh, 3, compare_from, true);
+      friends.players[3] = std::make_unique<MeshPlayer>(friends.mesh, 3, compare_from, true,
+                                                        GOLDEN_MAX_DELAY);
       friends.players[3]->game.m_state = At(host.game.m_history, compare_from);
       friends.mesh.pending[3].clear();
     }
@@ -5830,6 +5941,8 @@ std::array<u64, 2> SingleSeatGolden(int scenario)
       EXPECT_GE(player->session->GetStats().peer_rtt_median, 160);
     }
     EXPECT_GT(waits, 0);
+    EXPECT_GT(friends.players[3]->session->GetStats().counted_stalls, 0);
+    EXPECT_TRUE(friends.mesh.last_sent[3].stalls_by_seat);
   }
   std::array<u64, 2> hashes{};
   for (const auto& wire : friends.mesh.wire)
@@ -6024,7 +6137,7 @@ TEST(OrcaCoSeats, PartialLeaveIsNeutralThenHostScheduledForEveryMachine)
     host.session->UnplugSeat(removed);
     const int unplug = host.session->Plan()[removed].unplug_from;
     ASSERT_NE(unplug, NEVER);
-    EXPECT_EQ(unplug, scheduled_at + 7 + 2 * 6 + 4);
+    EXPECT_EQ(unplug, scheduled_at + Config{}.max_rollback + 2 * Config{}.max_delay + 4);
     friends.Play(2);
     host.session->UnplugSeat(removed);
     EXPECT_EQ(host.session->Plan()[removed].unplug_from, unplug);
@@ -6284,7 +6397,8 @@ TEST(OrcaCoSeats, RttAndHitchesComeFromEachMachineLead)
         EXPECT_EQ(player->session->GetStats().hitches, player->transport.seat + 1);
         EXPECT_GT(player->session->GetStats().checksums_matched, 5);
       }
-    EXPECT_EQ(friends.players[0]->session->Delay(), 6);
+    // ceil((40 + 420) / 2 - 4 ms) = 14 frames, + 2 slack - 7 rollback.
+    EXPECT_EQ(friends.players[0]->session->Delay(), 9);
     Packet stale = friends.mesh.last_sent[grouped];
     --stale.sequence;
     stale.rtt = 9999;
@@ -6407,7 +6521,7 @@ namespace
 {
 std::array<u64, 2> SingleSeatLeaveGolden(bool before_plug)
 {
-  FourFriends friends;
+  FourFriends friends(true, 3, GOLDEN_MAX_DELAY);
   friends.mesh.latency = {0, 1, 2, 3};
   if (before_plug)
     friends.disabled[3] = true;

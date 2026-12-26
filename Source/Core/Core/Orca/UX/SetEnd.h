@@ -93,6 +93,8 @@ struct Panel
   std::string detail;
   bool show_rating = false;
   RatingCount::View rating;
+  // The line "Register your account to protect your ladder rating!" under the new rating.
+  bool register_hint = false;
   float alpha = 1;
   float scale = 1;
   bool operator==(const Panel&) const = default;
@@ -112,9 +114,62 @@ struct View
   bool Empty() const { return !notice && !panel && !hint; }
 };
 
+// Whose word the result of a room's games is.
+enum class LeaveRoom
+{
+  Ranked,   // the server's verdict, with both ratings
+  Casual,   // the server's verdict
+  Friends,  // no server verdict: the game's own result, or the one who stayed after the wait
+};
+
+// The other player of a two-player room is gone.
+struct Leaving
+{
+  LeaveRoom room = LeaveRoom::Friends;
+  bool lost = false;      // the connection went, no leave message: they may come back
+  bool match = false;     // Ranked, Casual: a match runs or is over (Friends: the Model knows)
+  bool decided = false;   // the result is known to the room, or on its way there
+  double wait_ms = 0;     // what is left of the wait; 0: all of it
+  std::string self;       // this player's name
+  std::string opponent;   // empty: the one MatchBegan gave
+  bool in_chat = false;   // the launcher's chat has "[name] left." already (the room's "peer-left")
+};
+
+// The launcher's "leavechat": the messages after a leave go to its chat (Status::Ui "notice") and
+// the overlay draws only those no launcher took, and the result. Off at the start. Any thread.
+void SetLeaveInChat(bool on);
+bool LeaveInChat();
+// Tests: takes the chat's lines in the launcher's place; nullptr: the launcher again.
+using LeaveChatSink = bool (*)(const std::string& text);
+void SetLeaveChatSinkForTest(LeaveChatSink sink);
+
+// Whether this player's name is registered (has a password), as the launcher said it: at the
+// start by ORCA_ACCOUNT_REGISTERED (1 or 0), later by its "registered 1|0|-" line. Nothing said:
+// not known. Only the drawing of the register line under a new rating reads it (Core/Orca/
+// Account/RegisterHint.h); it is this program's own memory, not the game's: no part of a saved
+// or rolled-back state, of a replay, or of what the players' programs agree on. Any thread.
+void SetRegistered(std::optional<bool> registered);
+std::optional<bool> Registered();
+
 class Model
 {
 public:
+  // The messages after a leave: every time of them. (The server's: FORFEIT_GRACE and
+  // LEAVE_REPORT_WAIT in Tools/subspace-server/subspace-server.py.) Their texts: LeaveSaysAt.
+  static constexpr double LOST_WAIT_MS = 30000;
+  static constexpr double LEFT_WAIT_MS = 10000;
+  static constexpr double LEAVE_SHOW_MS = 5000;
+  static constexpr double LEFT_SOON_MS = 5000;
+  // A result this soon after the leave came with it: no word of waiting for it.
+  static constexpr double WITH_LEAVE_MS = 400;
+  // "[name] left." alone, before a result that is known already.
+  static constexpr double LEFT_ALONE_MS = 2500;
+  static constexpr double LEAVE_RESULT_MS = 8000;
+  // A friends' game decided on the last frames before the leave is confirmed a little after it.
+  static constexpr double LATE_RESULT_MS = 2000;
+  // How long the leave is the reason of what else the app would say of the player being gone.
+  static constexpr double COVERS_MS = 120000;
+
   static constexpr double LEAVE_FORFEIT_MS = 15000;
   static constexpr double STALL_FORFEIT_MS = 10000;
   static constexpr double STALL_NOTICE_MS = 1500;
@@ -132,7 +187,20 @@ public:
   void BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_before, double now,
                     bool rated = true);
   void SetVerdict(Outcome out, bool forfeit, int mine, int theirs, int before, int after,
-                  int rating_before, double now);
+                  int rating_before, double now, int their_before = -1, int their_after = -1);
+  // The other player is gone, by the room's word. Ignored when this leave is known already, unless
+  // a lost connection has become a leave: nobody can come back then.
+  void PeerLeft(const Leaving& leaving, double now);
+  // This player leaves the room (a live ranked set: SelfLeft): no more waiting for its result.
+  void SelfLeftRoom(double now);
+  // Another player, or the same one anew, is in the room.
+  void PeerArrived(double now);
+  // True while a leave that PeerLeft was told of says what happened: no other "left" text then.
+  bool CoversLeave(double now) const;
+  // A friends' room's own games.
+  void FriendsGameBegan(double now);
+  void FriendsGameOver(Outcome out, double now);
+  void FriendsNoGame();
   void CasualGame(Outcome out, int mine, int theirs, double now);
   void QueueRating(int rating, double now);
   void GameBegan(double now);
@@ -155,6 +223,37 @@ public:
   std::string Opponent() const;
 
 private:
+  struct Leave
+  {
+    Leaving is;
+    double at = 0;
+    double gone_at = 0;  // before `at` when a lost connection became a leave
+    double deadline = 0;
+    bool stopped = false;  // no verdict came
+  };
+  struct Verdict
+  {
+    LeaveRoom room = LeaveRoom::Ranked;
+    Outcome out = Outcome::Void;
+    double at = 0;
+    int before = -1, after = -1, their_before = -1, their_after = -1;
+  };
+  struct LeaveSays
+  {
+    std::optional<Notice> notice;
+    double from = 0, end = 0;
+    const char* why = "";
+    bool over = false;     // nothing more to say of this leave
+    bool waiting = false;  // for them, or for the result
+    bool result = false;   // the notice is the result: it takes the panel's place
+    bool left = false;     // the notice's title is "[name] left."
+  };
+  std::optional<double> LeaveResultAt() const;
+  std::optional<Outcome> LeaveOutcome() const;
+  std::string LeaveRatings() const;
+  LeaveSays LeaveSaysAt(double now) const;
+  void LogLeave(const LeaveSays& says, double now) const;
+
   void ResetLocked();
   void OpenPanel(bool ranked, Outcome out, int mine, int theirs, bool forfeit, int rating_before,
                  double now);
@@ -196,6 +295,15 @@ private:
   bool m_hint = false;
   bool m_hint_alone = false;
   float m_hint_progress = 0;
+
+  std::optional<Leave> m_leave;
+  std::optional<Verdict> m_verdict;  // of the last game or set, until the next one begins
+  bool m_unrated = false;
+  bool m_friends_game = false;
+  mutable std::string m_leave_said;
+  // LeaveInChat: the text of m_leave_said is in the launcher's chat, and the last title sent there.
+  mutable bool m_leave_in_chat = false;
+  mutable std::string m_leave_chat_title;
 };
 
 Model& Current();

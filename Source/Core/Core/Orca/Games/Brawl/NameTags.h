@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -68,6 +69,7 @@ private:
 class OwnControlsReader
 {
 public:
+  // The own controls came from outside the game: the table's older buttons don't replace them.
   void Rebase() { m_rebase = true; }
   std::optional<std::vector<u8>> Read(const GuestMemory& memory,
                                       const std::vector<Events::PortInfo>& ports,
@@ -79,7 +81,12 @@ private:
   ControlsPageEdits m_edits;
   OwnControlsWatch m_watch;
   std::vector<std::u16string> m_seen;
+  // This player's slots as a rebase found them, where they differ from the own controls: not a
+  // change of theirs until they change.
+  std::vector<std::pair<std::u16string, std::vector<u8>>> m_stale;
   u64 m_resyncs = 0;
+  int m_port = -1;
+  bool m_on_page = false;
   bool m_rebase = false;
 };
 
@@ -92,6 +99,25 @@ std::optional<std::vector<u8>> NameTagsFrame(GuestMemory& memory,
 void NameTagsFrameHook(const Core::CPUThreadGuard& guard,
                        const std::vector<Events::PortInfo>& write_ports,
                        const std::vector<Events::PortInfo>& ports, bool read_own);
+
+// Local menus (stage 3d): the name tag a player wears into a fight travels as content. A fight's
+// player entry holds only a slot number of that PC's own tag table, and the game reads the
+// player's controls from that slot.
+struct WornTag
+{
+  bool worn = false;
+  std::u16string name;
+  std::vector<u8> profile;  // rumble, then the 0x2D layout bytes (the synced bits only)
+};
+// The tag in this PC's table at `slot`; not worn when the slot is none or empty.
+WornTag ReadWornTag(const Core::CPUThreadGuard& guard, u32 slot);
+// A slot of this PC's table that holds the other player's tag for the fight: one that already
+// has the name and the controls, else the one listed for their port with the controls put right,
+// else an empty one filled in ("lent", given back by ReturnLentTags). -1 when there is none.
+// `note` says which, for the log.
+int LendTag(const Core::CPUThreadGuard& guard, int port, const WornTag& tag, std::string* note);
+// Empties the slots LendTag filled that still hold the lent tag. Returns how many.
+int ReturnLentTags(const Core::CPUThreadGuard& guard);
 
 void LoadOwnControls();
 bool SetOwnControlsFromApp(std::string_view hex);

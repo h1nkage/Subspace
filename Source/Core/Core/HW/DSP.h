@@ -102,6 +102,23 @@ public:
   void UpdateAudioDMA();
   void UpdateDSPSlice(int cycles);
 
+  // Orca, sound rollback. The audio DMA as it stands: the block it plays next, the buffer after
+  // this one, blocks per buffer and blocks left in this one.
+  struct AudioDMAState
+  {
+    bool enabled = false;
+    u32 current = 0, next = 0;
+    u32 blocks = 0, remaining = 0;
+  };
+  AudioDMAState GetAudioDMAState() const;
+  // Moves the place in the buffer being played (blocks left), keeping the buffer.
+  void SetAudioDMARemaining(u32 remaining);
+  // The 32-byte block at source as the speakers get it (the speaker copy when there is one).
+  const short* SpeakerBlock(u32 source);
+
+  // Orca: DSP_CONTROL as last set (diagnostic: an INT_DSP still pending at the main loop's top).
+  u16 ControlHex() const { return m_dsp_control.Hex; }
+
 private:
   void GenerateDSPInterrupt(u64 DSPIntType, s64 cyclesLate);
   static void GlobalGenerateDSPInterrupt(Core::System& system, u64 DSPIntType, s64 cyclesLate);

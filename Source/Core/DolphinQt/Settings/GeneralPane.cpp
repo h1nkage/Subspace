@@ -80,8 +80,6 @@ void GeneralPane::OnEmulationStateChanged(Core::State state)
 
   m_checkbox_dualcore->setEnabled(!running);
   m_checkbox_cheats->setEnabled(!running);
-  m_checkbox_load_games_into_memory->setEnabled(!running);
-  m_checkbox_override_region_settings->setEnabled(!running);
 #ifdef USE_DISCORD_PRESENCE
   m_checkbox_discord_presence->setEnabled(!running);
 #endif
@@ -135,23 +133,6 @@ void GeneralPane::CreateBasic()
 
   m_checkbox_cheats = new ConfigBool(tr("Enable Cheats"), Config::MAIN_ENABLE_CHEATS);
   basic_group_layout->addWidget(m_checkbox_cheats);
-
-  m_checkbox_load_games_into_memory =
-      new ConfigBool(tr("Load Whole Game Into Memory"), Config::MAIN_LOAD_GAME_INTO_MEMORY);
-  basic_group_layout->addWidget(m_checkbox_load_games_into_memory);
-  m_checkbox_load_games_into_memory->SetDescription(
-      tr("Loads the running game into memory in the background."
-         "<br><br>This may improve performance with slow or high-latency storage."
-         "<br>System memory requirements will be much higher with this setting enabled."
-         "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>"));
-
-  m_checkbox_override_region_settings =
-      new ConfigBool(tr("Allow Mismatched Region Settings"), Config::MAIN_OVERRIDE_REGION_SETTINGS);
-  basic_group_layout->addWidget(m_checkbox_override_region_settings);
-
-  m_checkbox_auto_disc_change =
-      new ConfigBool(tr("Change Discs Automatically"), Config::MAIN_AUTO_DISC_CHANGE);
-  basic_group_layout->addWidget(m_checkbox_auto_disc_change);
 
 #ifdef USE_DISCORD_PRESENCE
   m_checkbox_discord_presence = new ToolTipCheckBox(tr("Show Current Game on Discord"));
@@ -326,7 +307,7 @@ void GeneralPane::AddDescriptions()
 {
   static constexpr char TR_DUALCORE_DESCRIPTION[] =
       QT_TR_NOOP("Separates CPU and GPU emulation work to separate threads. Reduces single-thread "
-                 "burden by spreading Dolphin's heaviest load across two cores, which usually "
+                 "burden by spreading Subspace's heaviest load across two cores, which usually "
                  "improves performance. However, it can result in glitches and crashes."
                  "<br><br>This setting cannot be changed while emulation is active."
                  "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
@@ -334,19 +315,6 @@ void GeneralPane::AddDescriptions()
       "Enables the use of AR and Gecko cheat codes which can be used to modify games' behavior. "
       "These codes can be configured with the Cheats Manager in the Tools menu."
       "<br><br>This setting cannot be changed while emulation is active."
-      "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
-  static constexpr char TR_OVERRIDE_REGION_SETTINGS_DESCRIPTION[] =
-      QT_TR_NOOP("Lets you use languages and other region-related settings that the game may not "
-                 "be designed for. May cause various crashes and bugs."
-                 "<br><br>This setting cannot be changed while emulation is active."
-                 "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
-  static constexpr char TR_AUTO_DISC_CHANGE_DESCRIPTION[] = QT_TR_NOOP(
-      "Automatically changes the game disc when requested by games with two discs. This feature "
-      "requires the game to be launched in one of the following ways:"
-      "<br>- From the game list, with both discs being present in the game list."
-      "<br>- With File > Open or the command line interface, with the paths to both discs being "
-      "provided."
-      "<br>- By launching an M3U file with File > Open or the command line interface."
       "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
 #ifdef USE_DISCORD_PRESENCE
   static constexpr char TR_DISCORD_PRESENCE_DESCRIPTION[] =
@@ -365,10 +333,10 @@ void GeneralPane::AddDescriptions()
                  "<br><br>This setting cannot be changed while emulation is active.");
 #if defined(USE_ANALYTICS) && USE_ANALYTICS
   static constexpr char TR_ENABLE_ANALYTICS_DESCRIPTION[] = QT_TR_NOOP(
-      "If selected, Dolphin can collect data on its performance, feature usage, emulated games, "
+      "If selected, Subspace can collect data on its performance, feature usage, emulated games, "
       "and configuration, as well as data on your system's hardware and operating system."
       "<br><br>No private data is ever collected. This data helps us understand how people and "
-      "emulated games use Dolphin and prioritize our efforts. It also helps us identify rare "
+      "emulated games use Subspace and prioritize our efforts. It also helps us identify rare "
       "configurations that are causing bugs, performance and stability issues.");
   static constexpr char TR_GENERATE_NEW_IDENTITY_DESCRIPTION[] =
       QT_TR_NOOP("Generate a new anonymous ID for your usage statistics. This will cause any "
@@ -378,10 +346,6 @@ void GeneralPane::AddDescriptions()
   m_checkbox_dualcore->SetDescription(tr(TR_DUALCORE_DESCRIPTION));
 
   m_checkbox_cheats->SetDescription(tr(TR_CHEATS_DESCRIPTION));
-
-  m_checkbox_override_region_settings->SetDescription(tr(TR_OVERRIDE_REGION_SETTINGS_DESCRIPTION));
-
-  m_checkbox_auto_disc_change->SetDescription(tr(TR_AUTO_DISC_CHANGE_DESCRIPTION));
 
 #ifdef USE_DISCORD_PRESENCE
   m_checkbox_discord_presence->SetDescription(tr(TR_DISCORD_PRESENCE_DESCRIPTION));

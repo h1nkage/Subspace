@@ -12,7 +12,11 @@
 namespace Orca::Net
 {
 using RoomClock = std::chrono::steady_clock;
+// A room connection that is out, or a rejoin still loading: the longest wait.
 inline constexpr auto ROOM_HOLD = std::chrono::seconds(90);
+// A lost player (no inputs from them either): their seat is held as long as the messages count
+// (LOST_WAIT_MS in Orca/UX/SetEnd.h). A ranked set's 30 s are the server's (FORFEIT_GRACE).
+inline constexpr auto LOST_PLAYER_HOLD = std::chrono::seconds(30);
 inline constexpr auto ROOM_VERDICT_GRACE = std::chrono::seconds(10);
 inline constexpr auto PEER_SILENCE_LIMIT = std::chrono::seconds(10);
 inline constexpr auto DIRECT_INPUT_WINDOW = std::chrono::milliseconds(500);
@@ -79,6 +83,8 @@ inline const char* FinalRoomClose(unsigned code)
     return "locked";
   case 4004:
     return "match-over";
+  case 4005:  // Core/Orca/Local/Gateway.cpp: the host's game or launcher closed
+    return "room-over";
   default: return nullptr;
   }
 }

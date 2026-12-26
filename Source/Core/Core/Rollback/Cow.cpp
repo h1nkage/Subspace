@@ -4,6 +4,7 @@
 #include "Core/Rollback/Cow.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -29,6 +30,8 @@
 #include "Core/MemTools.h"
 #include "Core/Orca/Profile.h"
 #include "Core/Rollback/ChunkChecksum.h"
+#include "Core/Rollback/Diag.h"
+#include "Core/Rollback/GameplayRegion.h"
 #include "Core/Rollback/Mirror.h"
 #include "Core/Rollback/UndoLog.h"
 #include "Core/Rollback/WriteMarks.h"
@@ -56,11 +59,29 @@ void MarkRange(u32 physical_address, std::size_t size)
   u8* const marks = s_marks.load(std::memory_order_relaxed);
   if (!marks || size == 0)
     return;
-  const std::size_t first = (physical_address & ADDRESS_MASK) >> PAGE_SHIFT;
+  const u32 shift = Shift();
+  const std::size_t first = (physical_address & ADDRESS_MASK) >> shift;
   const u64 end = u64{physical_address & ADDRESS_MASK} + size - 1;
-  const std::size_t last =
-      std::min<std::size_t>(static_cast<std::size_t>(end >> PAGE_SHIFT), COUNT - 1);
+  const std::size_t last = std::min<std::size_t>(static_cast<std::size_t>(end >> shift),
+                                                 (std::size_t{ADDRESS_MASK + 1} >> shift) - 1);
   std::memset(marks + first, 1, last - first + 1);
+}
+
+// TEST ONLY: see WriteMarks.h. Not set: PAGE_SHIFT, no line.
+u32 Shift()
+{
+  static const u32 shift = [] {
+    const char* env = std::getenv("ORCA_TEST_MARK_SHIFT");
+    const int value = env ? std::atoi(env) : 0;
+    if (value < static_cast<int>(MIN_SHIFT) || value >= static_cast<int>(PAGE_SHIFT))
+      return PAGE_SHIFT;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Rollback: write mark unit {} bytes (shift {}), marks not trusted (TEST ONLY, "
+                   "ORCA_TEST_MARK_SHIFT)",
+                   1u << value, value);
+    return static_cast<u32>(value);
+  }();
+  return shift;
 }
 }
 
@@ -129,6 +150,12 @@ struct Tracker
   u32 term_mark_turn = 0;
   std::map<u64, u64> term_totals;
   std::map<u64, std::vector<std::pair<u32, u64>>> old_terms;
+  const Region::Mask* region = nullptr;
+  bool region_ever = false;
+  // Step 5 measurement (log only; nothing below is read by a save or a load).
+  std::vector<u8> s5_outside;  // per page: 1 = the newest sample save found no byte of the set in it
+  bool s5_pending = false;     // probed saves or loads since the last "S5 cowsave" line
+  Counters s5_printed;         // the counters as they stood at that line
 };
 
 Tracker& T()
@@ -181,6 +208,25 @@ u32 PhysicalOf(const Tracker& t, std::size_t page)
       t.area_first_page.begin() - 1);
   return t.areas[area].physical_address +
          static_cast<u32>((page - t.area_first_page[area]) * t.page_size);
+}
+
+// Diagnostic tally (sound rollback cost, SetTallyRanges): physical ranges whose pages are counted
+// apart when faulted or copied at a save. Written on the CPU thread between frames; a reader sees
+// the count after its ranges.
+constexpr std::size_t MOST_TALLY_RANGES = 64;
+std::array<std::pair<u32, u32>, MOST_TALLY_RANGES> s_tally_ranges{};
+std::atomic<std::size_t> s_tally_count{0};
+
+bool InTally(u32 physical, std::size_t size)
+{
+  const std::size_t n = s_tally_count.load(std::memory_order_acquire);
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    const auto& [address, length] = s_tally_ranges[i];
+    if (u64{physical} < u64{address} + length && u64{physical} + size > address)
+      return true;
+  }
+  return false;
 }
 
 bool BuildViews(const Tracker& t, const std::vector<View>& views, std::vector<ViewInfo>* out)
@@ -275,8 +321,8 @@ bool TakeMarks(const Tracker& t, std::size_t page)
   if (!marks)
     return true;
   const std::size_t first =
-      (PhysicalOf(t, page) & WriteMarks::ADDRESS_MASK) >> WriteMarks::PAGE_SHIFT;
-  const std::size_t count = std::max<std::size_t>(t.page_size >> WriteMarks::PAGE_SHIFT, 1);
+      (PhysicalOf(t, page) & WriteMarks::ADDRESS_MASK) >> WriteMarks::Shift();
+  const std::size_t count = std::max<std::size_t>(t.page_size >> WriteMarks::Shift(), 1);
   bool marked = false;
   for (std::size_t i = 0; i < count; ++i)
   {
@@ -361,7 +407,7 @@ void LogBusyPages(Tracker& t)
 
 bool MarksTrustedFor(Core::System& system)
 {
-  return WriteMarksEnabled() &&
+  return WriteMarksEnabled() && WriteMarks::Shift() == WriteMarks::PAGE_SHIFT &&
          !s_code_without_write_marks.load(std::memory_order_acquire) &&
          system.GetMemory().LogicalRamMirrorsPhysical();
 }
@@ -371,6 +417,16 @@ u64 NanosecondsSince(std::chrono::steady_clock::time_point start)
   return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now() - start)
                               .count());
+}
+
+// Step 5 measurement (log only): no clock read.
+u64 NanosecondsBetween(std::chrono::steady_clock::time_point from,
+                       std::chrono::steady_clock::time_point to)
+{
+  if (to <= from)
+    return 0;
+  return static_cast<u64>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count());
 }
 
 bool ParallelCompareOff()
@@ -421,6 +477,13 @@ public:
     return m_threads.size();
   }
 
+  // Step 5 measurement (log only): the helper threads a Run over `total` items hands work to.
+  std::size_t UsedFor(std::size_t total)
+  {
+    Start();
+    return total < MIN_PAGES_TO_SPLIT ? std::size_t{0} : m_threads.size();
+  }
+
 private:
   static constexpr std::size_t MAX_HELPERS = 3;
   static constexpr std::size_t MIN_PAGES_TO_SPLIT = 64;
@@ -463,8 +526,17 @@ private:
   const std::function<void(std::size_t, std::size_t)>* m_work = nullptr;
 };
 
-void SettleOpenPages(Tracker& t, bool measure)
+void SettleOpenPages(Tracker& t, bool measure, SaveProbe* probe = nullptr)
 {
+  // Step 5 measurement (log only): clock reads only for a timed probe; counts only for a probe.
+  const bool s5_timed = probe && probe->timed;
+  const auto s5_now = [s5_timed] {
+    return s5_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
+  const auto s5_start = s5_now();
+  const u64 s5_compared_before = t.counters.hot_pages_compared;
+  const u64 s5_skipped_before = t.counters.hot_pages_skipped;
+  const u64 s5_changed_before = t.counters.hot_pages_changed;
   t.term_pages.clear();
   const bool use_marks = measure && t.marks_trusted;
   const bool audit = use_marks && WriteMarkAudit();
@@ -503,7 +575,9 @@ void SettleOpenPages(Tracker& t, bool measure)
           std::memcmp(t.settle_pre_image[i], AliasOf(t, t.open_pages[i]), t.page_size) != 0;
     }
   };
+  const auto s5_walked = s5_now();
   CompareHelpers::Get().Run(t.settle_to_compare.size(), compare);
+  const auto s5_compared = s5_now();
 
   std::vector<u32> hot, cold;
   for (std::size_t i = 0; i < open; ++i)
@@ -552,14 +626,46 @@ void SettleOpenPages(Tracker& t, bool measure)
     t.fault_recorded[page] = 0;
     (t.heat[page] > 0 ? hot : cold).push_back(page);
   }
+  const auto s5_classified = s5_now();
   std::sort(cold.begin(), cold.end());
   Reprotect(t, cold);
+  if (probe)
+  {
+    // Step 5 measurement (log only). A walked page is recorded by a fault, or skipped by its
+    // write mark, or counted in hot_pages_compared: the faulted ones are the rest.
+    Counters& c = t.counters;
+    const u64 walked = open;
+    const u64 not_faulted = (c.hot_pages_compared - s5_compared_before) +
+                            (c.hot_pages_skipped - s5_skipped_before);
+    c.s5_save_pages_walked += walked;
+    c.s5_save_pages_faulted += walked > not_faulted ? walked - not_faulted : 0;
+    c.s5_save_pages_compared += t.settle_to_compare.size();
+    c.s5_save_pages_changed += c.hot_pages_changed - s5_changed_before;
+    c.s5_save_pages_cold += cold.size();
+    const std::size_t helpers = CompareHelpers::Get().UsedFor(t.settle_to_compare.size());
+    if (helpers != 0)
+    {
+      ++c.s5_save_helper_runs;
+      c.s5_save_helper_threads += helpers;
+    }
+    if (s5_timed)
+    {
+      const u64 walk_ns = NanosecondsBetween(s5_start, s5_walked);
+      const u64 memcmp_ns = NanosecondsBetween(s5_walked, s5_compared);
+      const u64 classify_ns = NanosecondsBetween(s5_compared, s5_classified);
+      c.s5_save_walk_ns += walk_ns;
+      c.s5_save_memcmp_ns += memcmp_ns;
+      c.s5_save_classify_ns += classify_ns;
+      probe->compare_ns += walk_ns + memcmp_ns + classify_ns;
+      probe->protect_ns += NanosecondsBetween(s5_classified, s5_now());
+    }
+  }
   t.open_pages = std::move(hot);
 }
 
 bool TermsUsable(const Tracker& t)
 {
-  return t.page_size % CHECKSUM_CHUNK == 0;
+  return t.page_size % CHECKSUM_CHUNK == 0 && !t.region_ever;
 }
 
 u64 PageTerm(const Tracker& t, std::size_t page, const u8* data)
@@ -736,7 +842,9 @@ void KeepHotPagesAfterLoad(Tracker& t)
   t.kept_pages.clear();
 }
 
-void CopyHotPages(Tracker& t, bool share_unchanged)
+// `s5_sample` (Step 5 measurement, log only): count the copied pages, and those of them the
+// sample walk of this save marked as outside the gameplay set.
+void CopyHotPages(Tracker& t, bool share_unchanged, bool s5_sample = false)
 {
   const bool share = share_unchanged && !PageSharingOff();
   for (const u32 page : t.open_pages)
@@ -748,8 +856,73 @@ void CopyHotPages(Tracker& t, bool share_unchanged)
       continue;
     }
     if (t.log->Record(page, AliasOf(t, page)))
+    {
       ++t.counters.pages_copied;
+      if (InTally(PhysicalOf(t, page), t.page_size))
+        ++t.counters.tally_pages_copied;
+      if (s5_sample)
+      {
+        ++t.counters.s5_sample_pages_copied;
+        if (t.s5_outside[page] != 0)
+          ++t.counters.s5_sample_pages_copied_outside;
+      }
+    }
   }
+}
+
+// Step 5 measurement (log only): the probed saves and loads since the line before, printed at
+// the first save without a probe (the fight is over) or when the tracker is reset. Called with
+// the tracker's lock held; the only text formatting of the S5 additions in this file.
+void LogStep5Counts(Tracker& t, const char* printed_at)
+{
+  const Counters& c = t.counters;
+  const Counters& b = t.s5_printed;
+  const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
+  NOTICE_LOG_FMT(
+      ROLLBACK,
+      "S5 cowsave v1: printed_at={} | the saves of the fight that ended before this line, inside "
+      "Cow::Snapshot; counts are sums over those saves; walk + memcmp + classify = save_compare of "
+      "\"S5 parts\"; sample_* are from every {}th save only | saves={} timed_saves={} "
+      "page_bytes={} pages_walked={} pages_faulted={} pages_compared={} pages_changed={} "
+      "pages_cold={} pages_copied={} pages_shared={} bytes_copied={} helper_threads={} "
+      "helper_runs={} helper_threads_sum={} walk_ms={:.3f} memcmp_ms={:.3f} classify_ms={:.3f} "
+      "count_ms={:.3f} sample_saves={} sample_pages_walked={} sample_pages_outside={} "
+      "sample_pages_copied={} sample_pages_copied_outside={}",
+      printed_at, S5_SAMPLE_EVERY, c.s5_saves - b.s5_saves, c.s5_save_timed - b.s5_save_timed,
+      t.page_size, c.s5_save_pages_walked - b.s5_save_pages_walked,
+      c.s5_save_pages_faulted - b.s5_save_pages_faulted,
+      c.s5_save_pages_compared - b.s5_save_pages_compared,
+      c.s5_save_pages_changed - b.s5_save_pages_changed,
+      c.s5_save_pages_cold - b.s5_save_pages_cold,
+      c.s5_save_pages_copied - b.s5_save_pages_copied,
+      c.s5_save_pages_shared - b.s5_save_pages_shared,
+      c.s5_save_bytes_copied - b.s5_save_bytes_copied, CompareHelpers::Get().Helpers(),
+      c.s5_save_helper_runs - b.s5_save_helper_runs,
+      c.s5_save_helper_threads - b.s5_save_helper_threads,
+      ms(c.s5_save_walk_ns - b.s5_save_walk_ns), ms(c.s5_save_memcmp_ns - b.s5_save_memcmp_ns),
+      ms(c.s5_save_classify_ns - b.s5_save_classify_ns),
+      ms(c.s5_save_count_ns - b.s5_save_count_ns), c.s5_sample_saves - b.s5_sample_saves,
+      c.s5_sample_pages_walked - b.s5_sample_pages_walked,
+      c.s5_sample_pages_outside - b.s5_sample_pages_outside,
+      c.s5_sample_pages_copied - b.s5_sample_pages_copied,
+      c.s5_sample_pages_copied_outside - b.s5_sample_pages_copied_outside);
+  NOTICE_LOG_FMT(
+      ROLLBACK,
+      "S5 cowload v1: printed_at={} | the loads of the same fight, inside Cow::Restore; walk + "
+      "settle = load_restore of \"S5 parts\" less the calls around it, hot_copy = load_hot_copy | "
+      "loads={} pages_walked={} granules_restored={} granule_bytes={} blocks_skipped={} "
+      "hot_pages={} hot_pages_copied={} bytes_copied={} walk_ms={:.3f} settle_ms={:.3f} "
+      "hot_copy_ms={:.3f}",
+      printed_at, c.s5_loads - b.s5_loads, c.s5_load_pages_walked - b.s5_load_pages_walked,
+      c.s5_load_granules - b.s5_load_granules, Region::Mask::GRANULE,
+      c.s5_load_blocks_skipped - b.s5_load_blocks_skipped,
+      c.s5_load_hot_pages - b.s5_load_hot_pages,
+      c.s5_load_hot_pages_copied - b.s5_load_hot_pages_copied,
+      c.s5_load_bytes_copied - b.s5_load_bytes_copied, ms(c.s5_load_walk_ns - b.s5_load_walk_ns),
+      ms(c.s5_load_settle_ns - b.s5_load_settle_ns),
+      ms(c.s5_load_hot_copy_ns - b.s5_load_hot_copy_ns));
+  t.s5_printed = c;
+  t.s5_pending = false;
 }
 
 bool OpenPage(Tracker& t, std::size_t v, std::size_t page)
@@ -760,6 +933,8 @@ bool OpenPage(Tracker& t, std::size_t v, std::size_t page)
   if (t.log->Record(page, AliasOf(t, page)))
   {
     ++t.counters.pages_recorded;
+    if (InTally(PhysicalOf(t, page), t.page_size))
+      ++t.counters.tally_pages_recorded;
     t.fault_recorded[page] = 1;
     t.heat[page] = std::max(t.heat[page], HEAT_AFTER_FAULT);
   }
@@ -780,6 +955,9 @@ void UnprotectAll(Tracker& t)
 
 void ResetLocked(Tracker& t)
 {
+  // Step 5 measurement (log only): a fight's counts not printed yet (no save came after it).
+  if (t.s5_pending)
+    LogStep5Counts(t, "reset");
   s_armed.store(false, std::memory_order_release);
   if (t.log)
     t.next_id = t.log->NextId();
@@ -792,6 +970,8 @@ void ResetLocked(Tracker& t)
   t.heat.clear();
   t.fault_recorded.clear();
   t.log.reset();
+  t.region = nullptr;
+  t.region_ever = false;
   ClearTerms(t);
 }
 }
@@ -874,6 +1054,7 @@ bool Arm(const void* owner, const std::vector<Area>& areas, const std::vector<Vi
   t.unchanged.assign(pages, 0);
   t.kept_on_load.assign(pages, nullptr);
   t.kept_pages.clear();
+  t.s5_outside.assign(pages, 0);
   t.busy_open.assign(BusyMapOn() ? pages : 0, 0);
   t.busy_written.assign(BusyMapOn() ? pages : 0, 0);
   t.busy_saves = 0;
@@ -952,7 +1133,7 @@ bool IsArmedFor(const void* owner)
   return t.owner && t.owner == owner;
 }
 
-u64 Snapshot()
+u64 Snapshot(SaveProbe* probe)
 {
   if (Mirror::IsArmed())
     return Mirror::Snapshot();
@@ -960,27 +1141,78 @@ u64 Snapshot()
   std::lock_guard lock(t.lock);
   if (!t.log)
     return 0;
+  // Step 5 measurement (log only). A save without a probe after probed ones: the fight is over.
+  if (!probe && t.s5_pending)
+    LogStep5Counts(t, "next_save");
+  const bool s5_timed = probe && probe->timed;
+  const auto s5_now = [s5_timed] {
+    return s5_timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  };
+  const auto s5_start = s5_now();
+  const u64 s5_copied_before = t.counters.pages_copied;
+  const u64 s5_shared_before = t.counters.pages_shared;
+  const bool s5_sample =
+      probe && probe->mask && t.counters.s5_saves % S5_SAMPLE_EVERY == 0 && !t.s5_outside.empty();
+  if (s5_sample)
+  {
+    // Which of the pages this save walks hold no byte of the gameplay set (read only).
+    const auto count_start = s5_now();
+    u64 outside = 0;
+    for (const u32 page : t.open_pages)
+    {
+      const bool out =
+          !probe->mask->AnyInSet(PhysicalOf(t, page), static_cast<u32>(t.page_size));
+      t.s5_outside[page] = out ? 1 : 0;
+      if (out)
+        ++outside;
+    }
+    ++t.counters.s5_sample_saves;
+    t.counters.s5_sample_pages_walked += t.open_pages.size();
+    t.counters.s5_sample_pages_outside += outside;
+    if (s5_timed)
+      t.counters.s5_save_count_ns += NanosecondsBetween(count_start, s5_now());
+  }
   t.log->Reserve(t.open_pages.size() + RESERVE_PAGES);
   const auto settle_start = std::chrono::steady_clock::now();
-  SettleOpenPages(t, true);
+  SettleOpenPages(t, true, probe);
   t.counters.save_settle_ns += NanosecondsSince(settle_start);
   const u64 previous = t.log->Newest();
   const u64 id = t.log->Open();
   if (TermsUsable(t))
   {
+    const auto s5_hash_start = s5_now();
     if (t.terms_ready)
       UpdateTerms(t, previous);
     else
       PrepareTerms(t);
     t.term_totals[id] = t.term_total;
+    if (s5_timed)
+      probe->hash_ns += NanosecondsBetween(s5_hash_start, s5_now());
   }
   const auto copy_start = std::chrono::steady_clock::now();
-  CopyHotPages(t, true);
-  t.counters.save_copy_ns += NanosecondsSince(copy_start);
+  CopyHotPages(t, true, s5_sample);
+  const u64 copy_ns = NanosecondsSince(copy_start);
+  t.counters.save_copy_ns += copy_ns;
   t.counters.hot_pages_at_save += t.open_pages.size();
   ++t.counters.saves;
   if (!t.busy_open.empty() && ++t.busy_saves == BUSY_MAP_SAVES)
     LogBusyPages(t);
+  if (probe)
+  {
+    Counters& c = t.counters;
+    const u64 copied = c.pages_copied - s5_copied_before;
+    ++c.s5_saves;
+    c.s5_save_pages_copied += copied;
+    c.s5_save_pages_shared += c.pages_shared - s5_shared_before;
+    c.s5_save_bytes_copied += copied * t.page_size;
+    t.s5_pending = true;
+    if (s5_timed)
+    {
+      ++c.s5_save_timed;
+      probe->copy_ns += copy_ns;
+      probe->total_ns += NanosecondsBetween(s5_start, s5_now());
+    }
+  }
   return id;
 }
 
@@ -993,7 +1225,8 @@ bool Has(u64 id)
   return t.log && t.log->Has(id);
 }
 
-bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>& changed)
+bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>& changed,
+             LoadProbe* probe)
 {
   if (Mirror::IsArmed())
     return Mirror::Restore(id, changed);
@@ -1002,9 +1235,15 @@ bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>
   if (!t.log || !t.log->Has(id))
     return false;
   const auto restore_start = std::chrono::steady_clock::now();
-  const bool keep = !LoadSharingOff();
+  const Region::Mask* const region = t.region;
+  const bool keep = !LoadSharingOff() && !region;
+  // Step 5 measurement (log only): plain counts; no clock read is added in this function.
+  const u64 s5_granules_before = t.counters.region_granules_restored;
+  const u64 s5_skipped_before = t.counters.region_blocks_skipped;
+  u64 s5_pages_walked = 0;
   t.kept_pages.clear();
   t.log->ForEachPreImage(id, [&](std::size_t page, const u8* pre_image) {
+    ++s5_pages_walked;
     if (keep && t.open_in[page] != 0)
     {
       t.log->Hold(pre_image);
@@ -1015,24 +1254,116 @@ bool Restore(u64 id, const std::function<void(u32 physical_address, u32 length)>
     const u32 physical = PhysicalOf(t, page);
     for (std::size_t offset = 0; offset < t.page_size; offset += RESTORE_BLOCK)
     {
+      const u32 block = physical + static_cast<u32>(offset);
+      if (region)
+      {
+        // Port guide G2.3: only the set's granules, and of a partly kept granule only its bytes.
+        if (!region->AnyInSet(block, static_cast<u32>(RESTORE_BLOCK)))
+        {
+          ++t.counters.region_blocks_skipped;
+          continue;
+        }
+        bool block_changed = false;
+        constexpr u32 G = Region::Mask::GRANULE;
+        for (u32 at = 0; at < RESTORE_BLOCK; at += G)
+        {
+          const u8 kind = region->Granule(block + at);
+          if (kind == 0)
+            continue;
+          u8* const dst = live + offset + at;
+          const u8* const src = pre_image + offset + at;
+          if (std::memcmp(dst, src, G) == 0)
+            continue;
+          if (kind == 1)
+          {
+            std::memcpy(dst, src, G);
+          }
+          else
+          {
+            const u64 kept = region->Keep(block + at);
+            for (u32 b = 0; b < G; ++b)
+            {
+              if ((kept >> b) & 1)
+                dst[b] = src[b];
+            }
+          }
+          ++t.counters.region_granules_restored;
+          block_changed = true;
+        }
+        if (block_changed)
+          changed(block, static_cast<u32>(RESTORE_BLOCK));
+        continue;
+      }
       if (std::memcmp(live + offset, pre_image + offset, RESTORE_BLOCK) == 0)
         continue;
       std::memcpy(live + offset, pre_image + offset, RESTORE_BLOCK);
-      changed(physical + static_cast<u32>(offset), static_cast<u32>(RESTORE_BLOCK));
+      changed(block, static_cast<u32>(RESTORE_BLOCK));
     }
   });
-  t.counters.load_restore_ns += NanosecondsSince(restore_start);
+  const u64 walk_ns = NanosecondsSince(restore_start);
+  t.counters.load_restore_ns += walk_ns;
   const auto settle_start = std::chrono::steady_clock::now();
   if (t.terms_ready)
     RewindTerms(t, id);
   t.log->RewindTo(id);
   SettleOpenPages(t, false);
-  t.counters.load_settle_ns += NanosecondsSince(settle_start);
+  const u64 settle_ns = NanosecondsSince(settle_start);
+  t.counters.load_settle_ns += settle_ns;
+  const u64 s5_hot_pages = t.open_pages.size();
+  const u64 s5_copied_before = t.counters.pages_copied;
   const auto copy_start = std::chrono::steady_clock::now();
   KeepHotPagesAfterLoad(t);
-  t.counters.load_copy_ns += NanosecondsSince(copy_start);
+  const u64 copy_ns = NanosecondsSince(copy_start);
+  t.counters.load_copy_ns += copy_ns;
   ++t.counters.loads;
+  if (probe)
+  {
+    // Step 5 measurement (log only).
+    Counters& c = t.counters;
+    const u64 copied = c.pages_copied - s5_copied_before;
+    probe->walk_ns += walk_ns;
+    probe->settle_ns += settle_ns;
+    probe->hot_copy_ns += copy_ns;
+    ++c.s5_loads;
+    c.s5_load_pages_walked += s5_pages_walked;
+    c.s5_load_granules += c.region_granules_restored - s5_granules_before;
+    c.s5_load_blocks_skipped += c.region_blocks_skipped - s5_skipped_before;
+    c.s5_load_hot_pages += s5_hot_pages;
+    c.s5_load_hot_pages_copied += copied;
+    c.s5_load_bytes_copied += copied * t.page_size;
+    c.s5_load_walk_ns += walk_ns;
+    c.s5_load_settle_ns += settle_ns;
+    c.s5_load_hot_copy_ns += copy_ns;
+    t.s5_pending = true;
+  }
   return true;
+}
+
+bool SetRegion(const Region::Mask* mask)
+{
+  if (mask && Mirror::IsArmed())
+    return false;
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  if (mask && !t.log)
+    return false;
+  t.region = mask;
+  // Terms describe whole snapshots; a masked load leaves them wrong for good, so they stay off
+  // until the tracker is disarmed. Kept-on-load pages are released by the next load's
+  // KeepHotPagesAfterLoad.
+  if (mask && !t.region_ever)
+  {
+    t.region_ever = true;
+    ClearTerms(t);
+  }
+  return true;
+}
+
+bool RegionActive()
+{
+  Tracker& t = T();
+  std::lock_guard lock(t.lock);
+  return t.region != nullptr;
 }
 
 void Drop(u64 id)
@@ -1099,6 +1430,8 @@ bool HandleFault(uintptr_t address)
 {
   if (!s_armed.load(std::memory_order_acquire))
     return false;
+  // Times the handler only; the OS's own cost of raising the exception is not included.
+  const Diag::CostTimer cost_timer(Diag::CostPart::CowFault);
   Tracker& t = T();
   std::lock_guard lock(t.lock);
   if (!t.log)
@@ -1206,6 +1539,15 @@ void StopTracking()
   std::lock_guard lock(t.lock);
   UnprotectAll(t);
   ResetLocked(t);
+}
+
+void SetTallyRanges(const std::vector<std::pair<u32, u32>>& ranges)
+{
+  s_tally_count.store(0, std::memory_order_release);
+  const std::size_t n = std::min(ranges.size(), MOST_TALLY_RANGES);
+  for (std::size_t i = 0; i < n; ++i)
+    s_tally_ranges[i] = ranges[i];
+  s_tally_count.store(n, std::memory_order_release);
 }
 
 Counters GetCounters()

@@ -68,6 +68,8 @@ protected:
     profile.game_id = "GALE01";
     Config::AddLayer(Orca::GenerateConfigLoader(profile));
     Config::Set(Config::LayerType::Netplay, Config::MAIN_CPU_CORE, PowerPC::CPUCore::Interpreter);
+    // No video thread runs in this fixture.
+    Config::Set(Config::LayerType::Netplay, Config::MAIN_CPU_THREAD, false);
     Core::DeclareAsCPUThread();
     m_cpu_thread = true;
     m_system.Initialize();
@@ -261,15 +263,17 @@ TEST_F(OrcaSnapshot, LabeledReplaySkipsHashesWithAndWithoutViewNames)
   const u64 origin_hash = Rollback::RamChecksum(origin, {});
   const Core::CPUThreadGuard guard(m_system);
   Orca::UX::GuardMemory memory(guard);
-  ASSERT_TRUE(memory.Valid(0x1000));
+  // With translation off only the game's own addresses count, not bare physical ones.
+  EXPECT_FALSE(memory.Valid(0x1000));
+  ASSERT_TRUE(memory.Valid(0x80001000));
   std::string shown;
   const Rollback::OnlineMatch::FrameHook hook = [&](int frame, bool, const auto& ports, bool) {
     shown = ports.empty() ? "" : ports.at(0).name;
     for (size_t i = 0; i <= shown.size(); ++i)
-      memory.Write8(0x1000 + static_cast<u32>(i),
+      memory.Write8(0x80001000 + static_cast<u32>(i),
                                    i < shown.size() ? static_cast<u8>(shown[i]) : 0);
-    memory.Write8(0x3000, shown.empty() ? 0 : static_cast<u8>(shown.back()));
-    memory.Write32(0x2000, static_cast<u32>(frame));
+    memory.Write8(0x80003000, shown.empty() ? 0 : static_cast<u8>(shown.back()));
+    memory.Write32(0x80002000, static_cast<u32>(frame));
   };
   Orca::Net::ReplayArchive replay;
   replay.first_frame = 0;

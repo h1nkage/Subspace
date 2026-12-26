@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,11 +15,13 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
-#include <QFile>
 #include <QFormLayout>
+#include <QJsonObject>
 #include <QLabel>
+#include <QDateTime>  // [accounts W3]
 #include <QLineEdit>
 #include <QModelIndex>
+#include <QPointer>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QPushButton>
@@ -38,16 +41,30 @@
 #include "Core/Orca/Session/Online.h"
 #include "Common/FileUtil.h"
 #include "Common/HttpRequest.h"
+#include "Common/Logging/Log.h"
 #include "Common/Random.h"
 #include "Common/Version.h"
 #include "Common/WebSocket.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/NetplaySettings.h"
+#include "Core/Orca/Account/RegisterHint.h"
 #include "Core/Orca/SafeJson.h"
 #include "Core/Orca/UX/Probe.h"
+#include "DolphinQt/Chat/ChatModel.h"
+#include "DolphinQt/Chat/ChatPanel.h"
+#include "DolphinQt/Chat/ChatSettings.h"
+#include "DolphinQt/Chat/EngineLines.h"
+#include "DolphinQt/Chat/GameChatWindow.h"
+#include "DolphinQt/Chat/SaveReplay.h"
+#include "DolphinQt/Account/AccountHooks.h"     // [accounts W3]
+#include "DolphinQt/Account/AccountSettings.h"  // [accounts W3]
 #include "DolphinQt/GameList/GameListModel.h"
+#include "DolphinQt/HomeLook.h"
 #include "DolphinQt/NetPlay/OrcaEngine.h"
+#include "DolphinQt/NetPlay/WatchSettings.h"
 #include "DolphinQt/QtUtils/QueueOnObject.h"
+#include "DolphinQt/ReplayLaunch.h"
+#include "DolphinQt/Settings.h"
 #include "InputCommon/GCAdapter.h"
 #include "UICommon/GameFile.h"
 
@@ -57,6 +74,10 @@ using namespace std::chrono_literals;
 
 constexpr u16 DEFAULT_PORT = 8765;
 constexpr int PINGS = 10;
+// After the end of a ranked set the game window closes; an upload that is still on its way gets
+// more time.
+constexpr int SET_OVER_MS = 2000;
+constexpr int SET_OVER_MOST_MS = 10000;
 
 int Ms(Clock::duration duration)
 {
@@ -86,6 +107,33 @@ std::optional<picojson::object> Parse(const std::string& text)
   if (!Orca::Json::ParseJson(text, &value) || !value.is<picojson::object>())
     return std::nullopt;
   return value.get<picojson::object>();
+}
+
+// Whether `name` has a password at this match server, in the server's own word: asked the way a
+// guest enters under a name (POST /v1/account/enter without a password). For a name without a
+// password the server answers "registered": false; for one that has a password it refuses with
+// the code "password". Either way it starts no session and changes nothing, here or there.
+// Nothing when the server gave neither answer.
+std::optional<bool> NameHasPassword(Common::HttpRequest* http, const std::string& site,
+                                    const std::string& name)
+{
+  const picojson::object request{{"name", picojson::value(name)}};
+  const Common::HttpRequest::Response response =
+      http->Post(site + "/v1/account/enter", picojson::value(request).serialize(),
+                 {{"Content-Type", "application/json"}},
+                 Common::HttpRequest::AllowedReturnCodes::All);
+  if (!response)
+    return std::nullopt;
+  const std::optional<picojson::object> reply =
+      Parse(std::string(response->begin(), response->end()));
+  if (!reply)
+    return std::nullopt;
+  if (Text(*reply, "code") == "password")
+    return true;
+  const auto it = reply->find("registered");
+  if (it != reply->end() && it->second.is<bool>() && !it->second.get<bool>())
+    return false;
+  return std::nullopt;
 }
 
 struct ServerAddress
@@ -240,6 +288,8 @@ public:
   std::optional<int> ServerMs() const { return m_server_ms; }
 
   bool reported = false;
+  // Set once the dialog was asked (MatchDialog::MayTakeMatch), true when it said yes.
+  std::shared_ptr<std::atomic<bool>> may_report;
 
 private:
   void Send(const picojson::object& message, sf::IpAddress to, u16 port)
@@ -280,6 +330,40 @@ bool SendJson(Common::WebSocket& socket, const picojson::object& message)
 {
   return socket.SendText(picojson::value(message).serialize(), 2s);
 }
+
+// The overrides as the game's stdin commands. They say what the game's environment says at its
+// start (ORCA_INPUT_DELAY, ORCA_AUTO_DELAY_REDUCTION, ORCA_ROLLBACK_FRAMES, ORCA_ROLLBACK_CHOSEN).
+int SavedBuffer()
+{
+  return std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_BUFFER), 1, 12);
+}
+
+int SavedAutoReduction()
+{
+  return 2 + std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_AUTO_MODE), 0, 2);
+}
+
+int SavedRollback()
+{
+  return Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES) ?
+             std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_ROLLBACK), 1, 10) :
+             7;
+}
+
+QString BufferCommand()
+{
+  return Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES) ?
+             QStringLiteral("delay %1").arg(SavedBuffer()) :
+             QStringLiteral("autodelay 1 %1").arg(SavedAutoReduction());
+}
+
+QString RollbackCommand()
+{
+  return QStringLiteral("rollback %1%2")
+      .arg(SavedRollback())
+      .arg(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES) ? QStringLiteral(" chosen") :
+                                                                   QString());
+}
 }
 
 std::string MatchServerSite(const std::string& server)
@@ -291,7 +375,50 @@ MatchDialog::MatchDialog(const GameListModel& game_list_model, QWidget* parent)
     : QDialog(parent), m_game_list_model(game_list_model)
 {
   setWindowTitle(tr("With Anyone"));
+  // One of Subspace's own windows: a message box it opens has the check mark in front of "OK".
+  HomeLook::MarkOwnWindow(this);
+  m_chat = new ChatModel(ChatModel::Mode::Anyone, this);
+  m_chat->SetSender([this](quint32 counter, const QString& text) {
+    if (!m_process || m_process->state() != QProcess::Running)
+      return false;
+    m_process->write("chat " + QByteArray::number(counter) + ' ' + text.toUtf8().toBase64() + '\n');
+    return true;
+  });
+  connect(m_chat, &ChatModel::TypingChanged, this, [this](bool typing) {
+    if (m_process && m_process->state() == QProcess::Running)
+      m_process->write(typing ? "chat-typing 1\n" : "chat-typing 0\n");
+  });
+  // State lines of the chat's windows go into the engine's log.
+  connect(m_chat, &ChatModel::Note, this, [this](const QString& text) {
+    if (m_lines)
+      m_lines->Note(text);
+  });
+  // The chat's Options menu saves its ticks; a running game is told the one it uses.
+  connect(&Settings::Instance(), &Settings::ConfigChanged, this, [this] { SendLeaveChat(false); });
+  m_games = new PlayedGames(m_chat, this);
   CreateLayout();
+  // The register line goes when the player registers, and a running game is told. A rating that
+  // was shown for another name (or asked by key before the server was known) is asked anew.
+  connect(AccountHooks::Instance(), &AccountHooks::Changed, this, [this] {
+    // What the server said of the name before (no password) may be old after a Register or a
+    // sign-out: it is forgotten and asked anew, and no line is shown until the answer is in.
+    if (!AccountHooks::Instance()->SignedIn())
+    {
+      m_name_registered.reset();
+      m_registered_name.clear();
+    }
+    UpdateRegisterHint();
+    SendRegistered(false);
+    // Also asked anew after a sign-out at 1100 or more: whether the name has a password is then
+    // the server's to say (a registered name never shows the line).
+    if (isVisible() && Ranked() && AccountHooks::Instance()->Available() &&
+        (m_rating_name != AccountHooks::Instance()->PlayName() || RegisteredWordMissing()))
+    {
+      FetchRecord();
+    }
+  });
+  connect(m_games, &PlayedGames::CurrentChanged, this,
+          [this] { m_save->SetReplay(m_games->Current(), m_games->CurrentNumber()); });
   SetBusy(false, false);
 }
 
@@ -305,8 +432,13 @@ MatchDialog::~MatchDialog()
     m_process->disconnect(this);
     m_process->terminate();
     if (!m_process->waitForFinished(3000))
+    {
       m_process->kill();
-    GCAdapter::Init();
+      m_process->waitForFinished(1000);
+    }
+    ReadLastOutput(m_process);
+    if (!m_fake_engine)
+      GCAdapter::Init();
   }
 }
 
@@ -319,10 +451,27 @@ void MatchDialog::CreateLayout()
   m_tabs->setCurrentIndex(0);
   m_rating = new QLabel;
   m_rating->setWordWrap(true);
-  const std::string match_name = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_NAME);
-  m_name = new QLineEdit(QString::fromStdString(
-      match_name.empty() ? Config::Get(Config::NETPLAY_NICKNAME) : match_name));
-  m_name->setMaxLength(24);
+  // The owner's line for a guest at 1100 or more, on a line of its own under the rating: a link
+  // (mouse, or Tab and Enter) to the Register step. Its text is set in UpdateRegisterHint.
+  m_register_hint = new QLabel;
+  m_register_hint->setObjectName(QStringLiteral("match_register_hint"));
+  m_register_hint->setTextFormat(Qt::RichText);
+  m_register_hint->setWordWrap(true);
+  m_register_hint->setTextInteractionFlags(Qt::LinksAccessibleByMouse |
+                                           Qt::LinksAccessibleByKeyboard);
+  m_register_hint->setFocusPolicy(Qt::StrongFocus);
+  m_register_hint->setAccessibleName(tr(Orca::Account::REGISTER_HINT_TEXT));
+  m_register_hint->hide();
+  connect(m_register_hint, &QLabel::linkActivated, this, [this](const QString&) {
+    // The line is not shown for a name that is known to have a password. Should it be clicked
+    // for one all the same, the sign-in step opens (Register would only be refused).
+    const bool to_register = !NameRegistered().value_or(false);
+    NOTICE_LOG_FMT(COMMON, "Match: the register line was clicked: the {} step opens",
+                   to_register ? "Register" : "sign-in");
+    AccountHooks::Instance()->ShowSignIn(this, to_register);
+  });
+  // [accounts W3] No name box here (owner's rule, review F6): the name is the one of the home
+  // screen's name button (AccountHooks::PlayName). MatchDialog.h's m_name is not used any more.
   m_server = new QLineEdit(QString::fromStdString(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_SERVER)));
   m_max_ping = new QSpinBox;
   m_max_ping->setRange(20, 500);
@@ -346,8 +495,8 @@ void MatchDialog::CreateLayout()
   m_overrides_check = new QCheckBox(tr("Override automatic settings"));
   m_overrides_check->setChecked(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES));
   m_overrides_check->setToolTip(
-      tr("Off: Rollback Frames starts at 7, and your buffer is calculated from your ping when the "
-         "game starts.\nOn: The numbers below are used."));
+      tr("Off: Rollback Frames is 7, and your buffer is set from your ping.\nOn: The numbers "
+         "below are used.\nChanges also apply during a match, about a second after you set them."));
   m_auto_mode_label = new QLabel(tr("Auto Buffer Frames:"));
   m_auto_mode_box = new QComboBox;
   m_auto_mode_box->addItem(tr("High"));
@@ -393,23 +542,28 @@ void MatchDialog::CreateLayout()
     Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES, on);
     Config::Save();
     UpdateOverrideWidgets();
+    SendBuffer();
+    SendRollback();
   });
-  connect(m_auto_mode_box, &QComboBox::currentIndexChanged, this, [](int index) {
+  connect(m_auto_mode_box, &QComboBox::currentIndexChanged, this, [this](int index) {
     Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_AUTO_MODE, std::clamp(index, 0, 2));
     Config::Save();
+    SendBuffer();
   });
-  connect(m_rollback_box, &QSpinBox::valueChanged, this, [](int value) {
+  connect(m_rollback_box, &QSpinBox::valueChanged, this, [this](int value) {
     if (Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES))
     {
       Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_ROLLBACK, value);
       Config::Save();
+      SendOverridesSoon();
     }
   });
-  connect(m_buffer, &QSpinBox::valueChanged, this, [](int value) {
+  connect(m_buffer, &QSpinBox::valueChanged, this, [this](int value) {
     if (Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES) && value >= 1)
     {
       Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_BUFFER, value);
       Config::Save();
+      SendOverridesSoon();
     }
   });
   UpdateOverrideWidgets();
@@ -417,8 +571,12 @@ void MatchDialog::CreateLayout()
   m_status->setWordWrap(true);
   m_status->setMinimumWidth(320);
 
+  // [accounts W3] The one "Disallow Spectators" box, the same setting as With Friends'. Checked
+  // means the opposite of the box it replaces (the member keeps its name); it saves itself.
+  m_allow_watch = AccountHooks::Instance()->NewDisallowBox(false);
+
   auto* form = new QFormLayout;
-  form->addRow(tr("Name:"), m_name);
+
   form->addRow(tr("Server:"), m_server);
   form->addRow(tr("Players:"), m_players);
   form->addRow(tr("Max Ping:"), m_max_ping);
@@ -442,11 +600,24 @@ void MatchDialog::CreateLayout()
   auto* layout = new QVBoxLayout;
   layout->addWidget(m_tabs);
   layout->addWidget(m_rating);
+  layout->addWidget(m_register_hint);
   layout->addLayout(form);
+  layout->addWidget(m_allow_watch);
   layout->addWidget(m_status);
+  m_chat_panel = new ChatPanel(m_chat);
+  layout->addWidget(m_chat_panel, 1);
+  // The room a folded chat leaves.
+  layout->addStretch(0);
+  m_save = new SaveReplayButton;
+  layout->addWidget(m_save);
   layout->addWidget(buttons);
   setLayout(layout);
   TabChanged();
+}
+
+bool MatchDialog::Busy() const
+{
+  return m_worker.joinable() || m_process;
 }
 
 bool MatchDialog::Ranked() const
@@ -457,6 +628,7 @@ bool MatchDialog::Ranked() const
 void MatchDialog::TabChanged()
 {
   m_rating->setVisible(Ranked());
+  m_allow_watch->setVisible(!Ranked());
   {
     const QSignalBlocker blocker(m_players);
     m_players->setCurrentIndex(
@@ -469,6 +641,7 @@ void MatchDialog::TabChanged()
     FetchRecord();
   if (m_rating->text().isEmpty())
     ShowRating(1000, 0, 0);
+  UpdateRegisterHint();
   if (!m_worker.joinable() && !m_process)
   {
     m_status->setText(Ranked() ? tr("Press Find Match to look for a ranked opponent.") :
@@ -476,8 +649,84 @@ void MatchDialog::TabChanged()
   }
 }
 
-void MatchDialog::ShowRating(int rating, int wins, int losses)
+void MatchDialog::UpdateRegisterHint()
 {
+  const AccountHooks* const hooks = AccountHooks::Instance();
+  // Known: the server has accounts (so Register works and "signed in" means something), and
+  // the rating shown is that server's for the name played under now.
+  const bool rating_known = hooks->Available() && m_rating_known && !m_rating_name.isEmpty() &&
+                            m_rating_name == hooks->PlayName();
+  // Registered: signed in, or (signed out) playing under a name that has a password. A player
+  // who is not signed in is "known" only once the server said whether the name has one: a
+  // signed-out owner of a registered name must not be told to register it (check of 2026-12-25).
+  const std::optional<bool> name_registered = NameRegistered();
+  const bool registered = hooks->SignedIn() || name_registered.value_or(false);
+  const bool known = rating_known && (hooks->SignedIn() || name_registered.has_value());
+  const bool show =
+      Ranked() && Orca::Account::ShowRegisterHint(m_rating_known.value_or(0), registered, known);
+  if (show)
+  {
+    // A link colour that reads on this window's own background, dark or light.
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    m_register_hint->setText(
+        QStringLiteral("<a href=\"register\" style=\"color:%1;\">%2</a>")
+            .arg(dark ? QStringLiteral("#7cc0ff") : QStringLiteral("#0b57d0"),
+                 tr(Orca::Account::REGISTER_HINT_TEXT).toHtmlEscaped()));
+  }
+  if (show == !m_register_hint->isHidden())
+    return;
+  m_register_hint->setVisible(show);
+  NOTICE_LOG_FMT(COMMON,
+                 "Match: the register line is {} (rating {}, {}, signed in {}, the name has a "
+                 "password {}, accounts {})",
+                 show ? "shown" : "hidden",
+                 m_rating_known ? std::to_string(*m_rating_known) : std::string("not known"),
+                 Ranked() ? "Ranked tab" : "Casual tab", hooks->SignedIn() ? "yes" : "no",
+                 !name_registered ? "not known" : *name_registered ? "yes" : "no",
+                 hooks->Available() ? "yes" : "no");
+}
+
+std::optional<bool> MatchDialog::NameRegistered() const
+{
+  return m_registered_name == AccountHooks::Instance()->PlayName() ? m_name_registered :
+                                                                     std::nullopt;
+}
+
+bool MatchDialog::RegisteredWordMissing() const
+{
+  const AccountHooks* const hooks = AccountHooks::Instance();
+  return hooks->Available() && !hooks->SignedIn() && m_rating_known &&
+         *m_rating_known >= Orca::Account::REGISTER_HINT_RATING &&
+         m_rating_name == hooks->PlayName() && !NameRegistered().has_value();
+}
+
+QString MatchDialog::RegisteredWord() const
+{
+  const AccountHooks* const hooks = AccountHooks::Instance();
+  // A name that is known to have a password counts as registered for the game's panel too.
+  return !hooks->Available()                                      ? QStringLiteral("-") :
+         hooks->SignedIn() || NameRegistered().value_or(false)   ? QStringLiteral("1") :
+                                                                    QStringLiteral("0");
+}
+
+// The game's end-of-set panel draws the same line (Core/Orca/UX/SetEnd.h): it is told whether
+// this player is registered at its start (ORCA_ACCOUNT_REGISTERED) and here when that changes.
+void MatchDialog::SendRegistered(bool force)
+{
+  if (!m_process || m_process->state() != QProcess::Running)
+    return;
+  const QString word = RegisteredWord();
+  if (!force && word == m_registered_sent)
+    return;
+  m_registered_sent = word;
+  NOTICE_LOG_FMT(COMMON, "Match: registered {} sent to the game", word.toStdString());
+  m_process->write(QStringLiteral("registered %1\n").arg(word).toUtf8());
+}
+
+void MatchDialog::ShowRating(int rating, int wins, int losses, const QString& of_name)
+{
+  m_rating_known = of_name.isEmpty() ? std::nullopt : std::optional<int>(rating);
+  m_rating_name = of_name;
   if (m_await_delta && m_rating_before)
   {
     m_rating_delta = rating - *m_rating_before;
@@ -494,6 +743,7 @@ void MatchDialog::ShowRating(int rating, int wins, int losses)
                 .arg(std::abs(*m_rating_delta));
   }
   m_rating->setText(text);
+  UpdateRegisterHint();
 }
 
 void MatchDialog::showEvent(QShowEvent* event)
@@ -505,8 +755,13 @@ void MatchDialog::showEvent(QShowEvent* event)
 
 void MatchDialog::FetchRecord()
 {
-  const std::string key = Config::Get(Config::NETPLAY_SUBSPACE_RANKED_KEY);
-  if (!ValidKey(key))
+  // [accounts W3] A server with accounts is asked by name (public, as the ladder is); one
+  // without is asked by the ranked key, as before. `key` holds whichever is sent.
+  const std::string site = MatchServerSite(m_server->text().trimmed().toStdString());
+  const bool by_name = !AccountHooks::SendKey(site);
+  const std::string key = by_name ? AccountHooks::Instance()->PlayName().toStdString() :
+                                    Config::Get(Config::NETPLAY_SUBSPACE_RANKED_KEY);
+  if (by_name ? key.empty() : !ValidKey(key))
   {
     ShowRating(1000, 0, 0);
     return;
@@ -516,10 +771,12 @@ void MatchDialog::FetchRecord()
   if (m_record_worker.joinable())
     m_record_worker.join();
   m_record_busy = true;
-  const std::string site = MatchServerSite(m_server->text().trimmed().toStdString());
-  m_record_worker = std::thread([this, site, key] {
+  // For a player who is not signed in and has 1100 or more, the server is also asked whether the
+  // name has a password (the register line is not for a registered name).
+  const bool ask_registered = by_name && !AccountHooks::Instance()->SignedIn();
+  m_record_worker = std::thread([this, site, key, by_name, ask_registered] {
     Common::HttpRequest http(std::chrono::seconds(8));
-    const picojson::object request{{"key", picojson::value(key)}};
+    const picojson::object request{{by_name ? "name" : "key", picojson::value(key)}};
     const Common::HttpRequest::Response response =
         http.Post(site + "/v1/profile", picojson::value(request).serialize(),
                   {{"Content-Type", "application/json"}});
@@ -533,7 +790,26 @@ void MatchDialog::FetchRecord()
         {
           const int wins = Number(*record, "wins").value_or(0);
           const int losses = Number(*record, "losses").value_or(0);
-          QueueOnObject(this, [this, r = *rating, wins, losses] { ShowRating(r, wins, losses); });
+          // Asked by name: the server's word for that name. Asked by key: not for a name.
+          const QString of_name = by_name ? QString::fromStdString(key) : QString();
+          std::optional<bool> registered;
+          if (ask_registered && *rating >= Orca::Account::REGISTER_HINT_RATING)
+            registered = NameHasPassword(&http, site, key);
+          QueueOnObject(this, [this, r = *rating, wins, losses, of_name, registered] {
+            if (!of_name.isEmpty())
+            {
+              if (registered && (m_registered_name != of_name || m_name_registered != registered))
+              {
+                NOTICE_LOG_FMT(COMMON, "Match: the server says the name played under has {} password",
+                               *registered ? "a" : "no");
+              }
+              // An answer that did not come keeps what was known of the same name.
+              if (registered || m_registered_name != of_name)
+                m_name_registered = registered;
+              m_registered_name = of_name;
+            }
+            ShowRating(r, wins, losses, of_name);
+          });
         }
       }
     }
@@ -565,12 +841,15 @@ void MatchDialog::SetBusy(bool searching, bool playing)
   m_find->setEnabled(idle);
   m_cancel->setEnabled(searching);
   m_tabs->setEnabled(idle);
-  m_name->setEnabled(idle);
+
   m_server->setEnabled(idle);
   m_max_ping->setEnabled(idle);
   m_players->setEnabled(idle && !Ranked());
-  m_overrides_button->setEnabled(idle);
-  if (!idle)
+  // The overrides stay open to a running match: their changes reach the game (SendBuffer,
+  // SendRollback). Only a search locks them.
+  m_overrides_button->setEnabled(!searching);
+  m_allow_watch->setEnabled(idle);
+  if (searching)
     m_overrides_dialog->hide();
   if (idle && m_status->text().isEmpty())
   {
@@ -613,14 +892,41 @@ void MatchDialog::SetStatus(const QString& text)
 
 void MatchDialog::StartSearch()
 {
-  const std::string name = m_name->text().trimmed().toStdString();
-  const std::string server = m_server->text().trimmed().toStdString();
-  if (name.empty() || server.empty())
+  // A match makes the user folder anew that another game may be using: said before the search, asked
+  // again before a match is made (MayTakeMatch) and when it starts (Launch).
+  if (const QString refusal = OrcaEngine::Refusal(FolderUse::Kind::Match); !refusal.isEmpty())
   {
-    SetStatus(tr("Enter a name and a server first."));
+    NOTICE_LOG_FMT(COMMON, "Match: search not started: another game runs");
+    SetStatus(refusal);
     return;
   }
-  Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_NAME, name);
+  if (!Chat::TestSwitch("ORCA_TEST_FAKE_ENGINE").isEmpty())
+  {
+    m_search_name = AccountHooks::Instance()->PlayName();
+    MatchFound match;
+    match.server = MatchServerSite(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_SERVER));
+    match.room = "test";
+    match.opponent = "Test";
+    match.ranked = Ranked();
+    Launch(match);
+    return;
+  }
+  const std::string server = m_server->text().trimmed().toStdString();
+  if (server.empty())
+  {
+    SetStatus(tr("Enter a server first."));
+    return;
+  }
+  // [accounts W3] Signed out while this window was open: the name is asked for first.
+  if (!AccountHooks::HasName())
+  {
+    AccountHooks::Instance()->AskName(this, [this] {
+      if (isVisible() && !Busy())
+        StartSearch();
+    });
+    return;
+  }
+  m_search_name = AccountHooks::Instance()->PlayName();
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_SERVER, server);
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MAX_PING, m_max_ping->value());
   Config::SetBaseOrCurrent(Config::NETPLAY_SUBSPACE_MATCH_MODE, Ranked() ? 1 : 0);
@@ -632,13 +938,52 @@ void MatchDialog::StartSearch()
     m_rating_delta.reset();
     m_await_delta = false;
   }
-  const std::string key = ranked ? RankedKey() : std::string();
   StopWorker();
   m_stop = false;
   SetBusy(true, false);
   SetStatus(tr("Connecting to the match server..."));
-  m_worker = std::thread(&MatchDialog::Search, this, server, name, Common::GetScmDescStr(),
-                         m_max_ping->value(), ranked, key, players);
+  const std::string site = MatchServerSite(server);
+  const int max_ping = m_max_ping->value();
+  const auto begin = [this, server, site, ranked, players, max_ping] {
+    // [accounts W3] The name is the home screen's (never empty). The ranked key goes only to a
+    // server that is not known to have accounts.
+    // Read again: the wait below may have loaded a kept sign-in. After a sign-out in that wait
+    // there is no name, and the one of the search's start stays.
+    if (AccountHooks::HasName())
+      m_search_name = AccountHooks::Instance()->PlayName();
+    const std::string name = m_search_name.toStdString();
+    const std::string key = ranked && AccountHooks::SendKey(site) ? RankedKey() : std::string();
+    m_worker = std::thread(&MatchDialog::Search, this, server, name, Common::GetScmDescStr(),
+                           max_ping, ranked, key, players);
+  };
+  // [accounts W3] Until the server has said whether it has accounts, a kept sign-in is not
+  // loaded, and a search would go out under a registered name without it (review C6). So the
+  // search waits for that answer, 5 seconds at most; then it goes out as before accounts.
+  if (AccountHooks::ServerKnown(site))
+  {
+    begin();
+    return;
+  }
+  AccountHooks::Instance()->CheckSoon();
+  auto* const wait = new QTimer(this);
+  wait->setInterval(200);
+  connect(wait, &QTimer::timeout, this, [this, wait, site, begin, tries = 0]() mutable {
+    const bool canceled = m_stop || !isVisible();
+    if (!canceled && !AccountHooks::ServerKnown(site) && ++tries < 25)
+      return;
+    wait->stop();
+    wait->deleteLater();
+    if (canceled)
+    {
+      SearchEnded(tr("Search canceled."));
+      return;
+    }
+    NOTICE_LOG_FMT(COMMON, "Match: search begins after {} ms of waiting for the server's word on "
+                           "accounts ({})",
+                   tries * 200, AccountHooks::ServerKnown(site) ? "it came" : "none came");
+    begin();
+  });
+  wait->start();
 }
 
 void MatchDialog::CancelSearch()
@@ -665,8 +1010,23 @@ void MatchDialog::SearchEnded(const QString& text)
 {
   if (m_worker.joinable())
     m_worker.join();
-  SetStatus(text);
+  SetStatus(m_search_refusal.isEmpty() ? text : m_search_refusal);
+  m_search_refusal.clear();
   SetBusy(false, m_process != nullptr);
+}
+
+bool MatchDialog::MayTakeMatch()
+{
+  const QString refusal = OrcaEngine::Refusal(FolderUse::Kind::Match);
+  if (refusal.isEmpty())
+    return true;
+  if (!m_stop && m_worker.joinable())
+  {
+    NOTICE_LOG_FMT(COMMON, "Match: search canceled before a match was made: another game runs");
+    m_search_refusal = refusal;
+    m_stop = true;
+  }
+  return false;
 }
 
 void MatchDialog::Search(std::string server, std::string name, std::string version, int max_ping,
@@ -694,8 +1054,12 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
                          {"max_ping", picojson::value(static_cast<double>(max_ping))},
                          {"mode", picojson::value(ranked ? "ranked" : "casual")},
                          {"players", picojson::value(static_cast<double>(players))}};
-  if (ranked)
+  // [accounts W3] The key as before, where it is still sent; signed in, the token in this first
+  // message (never in the address). TokenFor gives one only for the server it was made for.
+  if (ranked && !key.empty())
     queue["key"] = picojson::value(key);
+  if (const std::string token = AccountHooks::TokenFor(MatchServerSite(server)); !token.empty())
+    queue["token"] = picojson::value(token);
   if (!SendJson(socket, queue))
   {
     ended(tr("Lost the match server."));
@@ -713,7 +1077,17 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
     if (probe)
     {
       probe->Pump();
-      if (!probe->reported && probe->Ready())
+      if (!probe->may_report && probe->Ready())
+      {
+        // The last moment to leave without the other player waiting in a room: once this result is
+        // sent, the server makes the match, and from then on only a game could leave it.
+        probe->may_report = std::make_shared<std::atomic<bool>>(false);
+        QueueOnObject(this, [this, may_report = probe->may_report] {
+          if (MayTakeMatch())
+            *may_report = true;
+        });
+      }
+      if (!probe->reported && probe->may_report && *probe->may_report)
       {
         probe->reported = true;
         picojson::object result{{"t", picojson::value("probe-result")},
@@ -740,7 +1114,14 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
       {
         const int wins = Number(*message, "wins").value_or(0);
         const int losses = Number(*message, "losses").value_or(0);
-        QueueOnObject(this, [this, r = *rating, wins, losses] { ShowRating(r, wins, losses); });
+        // A ranked search without the key went out under the name: the rating is that name's.
+        const QString of_name = ranked && key.empty() ? QString::fromStdString(name) : QString();
+        QueueOnObject(this, [this, r = *rating, wins, losses, of_name] {
+          ShowRating(r, wins, losses, of_name);
+          // At 1100 or more and not signed in: whether the name has a password is asked too.
+          if (RegisteredWordMissing())
+            FetchRecord();
+        });
       }
     }
     else if (kind == "searching")
@@ -804,6 +1185,43 @@ void MatchDialog::Search(std::string server, std::string name, std::string versi
     else if (kind == "error")
     {
       socket.Close();
+      // [accounts W3] begin (review C3, C6)
+      const std::string site = MatchServerSite(server);
+      const std::string code = Text(*message, "code");
+      static std::atomic<qint64> s_key_retry_ms{0};
+      const qint64 now = QDateTime::currentMSecsSinceEpoch();
+      if (ranked && key.empty() && code.empty() && Text(*message, "error") == "Bad queue request." &&
+          now - s_key_retry_ms.load() > 60000)
+      {
+        // A ranked search without the ranked key, refused: this server has no accounts after all
+        // (it was put back to the server of before). The key is sent from now on; once more.
+        s_key_retry_ms = now;
+        NOTICE_LOG_FMT(COMMON, "Match: ranked search refused without the key; trying again with it");
+        AccountHooks::ServerDoubted(site);
+        QueueOnObject(this, [this] {
+          SearchEnded(QString());
+          if (isVisible())
+            StartSearch();
+        });
+        return;
+      }
+      if (code == "guarded")
+      {
+        // The name has a password and this search came without its sign-in.
+        ended(AccountHooks::ServerKnown(site) ?
+                  // The owner's words (2026-12-25).
+                  tr("The name you chose is registered. If this is your account, log in using "
+                     "your password. If this is someone else's account, choose another name.") :
+                  tr("Could not sign in yet. Try again."));
+        return;
+      }
+      if (code == "signin")
+      {
+        ended(tr("Your sign-in ended. Click your name at the bottom left of the home screen to "
+                 "sign in again."));
+        return;
+      }
+      // [accounts W3] end
       ended(tr("The match server refused the search: %1")
                 .arg(QString::fromStdString(Text(*message, "error"))));
       return;
@@ -823,6 +1241,9 @@ void MatchDialog::Launch(const MatchFound& match)
 {
   if (m_worker.joinable())
     m_worker.join();
+  QString program;
+  QStringList arguments;
+  m_fake_engine = EngineLines::FakeEngine(&program, &arguments);
   std::shared_ptr<const UICommon::GameFile> game;
   for (int i = 0; i < m_game_list_model.rowCount(QModelIndex()); ++i)
   {
@@ -834,17 +1255,29 @@ void MatchDialog::Launch(const MatchFound& match)
     }
   }
   const QString opponent = QString::fromStdString(match.opponent);
-  if (!game)
+  if (!game && !m_fake_engine)
   {
     SearchEnded(tr("Matched with %1, but Brawl (NTSC-U Rev 1 or 2) isn't in your game list.")
                     .arg(opponent));
     return;
   }
-  const QString engine = OrcaEngine::Find();
+  std::optional<OrcaEngine::GameStart> start;
+  if (!m_fake_engine)
+  {
+    start.emplace(FolderUse::Kind::Match);
+    if (!start->Refusal().isEmpty())
+    {
+      NOTICE_LOG_FMT(COMMON, "Match: found, not started: another game runs");
+      SearchEnded(start->Refusal());
+      return;
+    }
+  }
+  const QString engine = m_fake_engine ? program : OrcaEngine::Find();
   QString folder_error;
-  const QString user = engine.isEmpty() ? QString() :
-                                          OrcaEngine::PrepareUserFolder(game->GetGameID(), &folder_error);
-  if (engine.isEmpty() || user.isEmpty())
+  const QString user = engine.isEmpty() || m_fake_engine ?
+                           QString() :
+                           start->PrepareUserFolder(game->GetGameID(), &folder_error);
+  if (!m_fake_engine && (engine.isEmpty() || user.isEmpty()))
   {
     SearchEnded(engine.isEmpty() ? tr("Start failed: the match engine (SubspaceNoGUI) is missing.") :
                                    tr("Game can't start; %1.").arg(folder_error));
@@ -878,28 +1311,41 @@ void MatchDialog::Launch(const MatchFound& match)
   env.insert(QStringLiteral("ORCA_JOIN"), match.host ? QStringLiteral("0") : QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_TEST_DEV_GAME"), QStringLiteral("subspace"));
   env.insert(QStringLiteral("ORCA_TEST_PLAYER"), QString::fromStdString(match.player));
-  env.insert(QStringLiteral("ORCA_NAME"), m_name->text().trimmed().left(32));
+  // The name the search was made with, also after a sign-out meanwhile.
+  env.insert(QStringLiteral("ORCA_NAME"), m_search_name.left(32));
   env.insert(QStringLiteral("ORCA_HOST_PORT"), QStringLiteral("0"));
   const bool overrides = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES);
   env.insert(QStringLiteral("ORCA_INPUT_DELAY"),
-             overrides ?
-                 QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_BUFFER), 1, 12)) :
-                 QStringLiteral("auto"));
-  env.insert(QStringLiteral("ORCA_AUTO_DELAY_REDUCTION"),
-             QString::number(
-                 2 + std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_AUTO_MODE), 0, 2)));
-  env.insert(QStringLiteral("ORCA_ROLLBACK_FRAMES"),
-             QString::number(overrides ?
-                                 std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_MATCH_ROLLBACK), 1, 10) :
-                                 7));
+             overrides ? QString::number(SavedBuffer()) : QStringLiteral("auto"));
+  env.insert(QStringLiteral("ORCA_AUTO_DELAY_REDUCTION"), QString::number(SavedAutoReduction()));
+  env.insert(QStringLiteral("ORCA_ROLLBACK_FRAMES"), QString::number(SavedRollback()));
   env.insert(QStringLiteral("ORCA_ROLLBACK_CHOSEN"),
              overrides ? QStringLiteral("1") : QStringLiteral("0"));
+  // The game starts with these values: only a later change is sent to it.
+  m_buffer_sent = BufferCommand();
+  m_rollback_sent = RollbackCommand();
+  m_leavechat_sent = -1;
+  // Whether this player is registered, for the line under the new rating of the game's
+  // end-of-set panel (drawing only). Not known: the variable is not set, and no line is drawn.
+  m_registered_sent = RegisteredWord();
+  env.remove(QStringLiteral("ORCA_ACCOUNT_REGISTERED"));
+  if (m_registered_sent != QStringLiteral("-"))
+    env.insert(QStringLiteral("ORCA_ACCOUNT_REGISTERED"), m_registered_sent);
+  NOTICE_LOG_FMT(COMMON, "Match: overrides at the game's start: '{}', '{}' (not sent)",
+                 m_buffer_sent.toStdString(), m_rollback_sent.toStdString());
   env.remove(QStringLiteral("ORCA_AUTO_DELAY_MIN"));
   env.remove(QStringLiteral("ORCA_START_PING"));
   if (match.ping > 0)
     env.insert(QStringLiteral("ORCA_START_PING"), QString::number(match.ping));
   env.insert(QStringLiteral("ORCA_REPLAY_KIND"),
              match.ranked ? QStringLiteral("ranked") : QStringLiteral("casual"));
+  env.insert(QStringLiteral("ORCA_WATCH_ALLOW"),
+             // [accounts W3] "0" when "Disallow Spectators" is checked. What the engine then
+             // says to the server ("unlisted", or "off" to an old one) is W2's (RelayRoom.cpp).
+             match.ranked || !AccountSettings::DisallowSpectators() ? QStringLiteral("1") :
+                                                                      QStringLiteral("0"));
+  // [accounts W3] Friends see "in a match"; an invitation to this player is refused meanwhile.
+  AccountHooks::Instance()->SetPlaying(true, match.room);
   env.insert(QStringLiteral("ORCA_SUBSPACE_COMMANDS"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_SUBSPACE_HUD_NAMES"),
              QString::number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HUD_NAMES), 0, 4)));
@@ -912,10 +1358,13 @@ void MatchDialog::Launch(const MatchFound& match)
   env.insert(QStringLiteral("SUBSPACE_JP_VOICES_FILE"),
              QString::fromStdString(File::GetUserPath(D_USER_IDX) + "jp-voices.brsar"));
 
-  m_log = std::make_unique<QFile>(OrcaEngine::NextLogPath());
-  if (!m_log->open(QIODevice::WriteOnly | QIODevice::Append))
-    m_log.reset();
-  m_output.clear();
+  m_lines = std::make_unique<EngineLines>(
+      OrcaEngine::NextLogPath(), [this](const QString& line) { EngineLine(line); },
+      [this](const QString& name, const QJsonObject& message) { EngineMessage(name, message); });
+  m_lines->SetVariables(&env);
+  m_games->Start();
+  m_chat->SetOwnName(m_search_name);
+  m_chat->SetGameRunning(true);
   m_error.clear();
   m_opponent = opponent;
 
@@ -926,41 +1375,7 @@ void MatchDialog::Launch(const MatchFound& match)
   connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
     if (process != m_process)
       return;
-    const QByteArray chunk = process->readAllStandardOutput();
-    if (m_log)
-    {
-      m_log->write(chunk);
-      m_log->flush();
-    }
-    m_output += chunk;
-    qsizetype end;
-    while ((end = m_output.indexOf('\n')) >= 0)
-    {
-      const QString line = QString::fromUtf8(m_output.left(end)).trimmed();
-      m_output.remove(0, end + 1);
-      if (line == QStringLiteral("orca state set-over") && m_playing_ranked && !m_closing_set)
-      {
-        m_closing_set = true;
-        QTimer::singleShot(2000, this, [this, process] {
-          if (process != m_process)
-            return;
-          process->terminate();
-          QTimer::singleShot(4000, this, [this, process] {
-            if (process == m_process && process->state() != QProcess::NotRunning)
-              process->kill();
-          });
-        });
-      }
-      if (Orca::Online::SaveTrainingLine(line.toStdString()))
-        continue;
-      if (line.startsWith(QStringLiteral("orca error ")))
-      {
-        const qsizetype sentence = line.indexOf(QLatin1Char(' '), 11);
-        m_error = sentence > 0 ? line.mid(sentence + 1) : line.mid(11);
-      }
-    }
-    if (m_output.size() > 64 * 1024)
-      m_output.clear();
+    m_lines->Feed(process->readAllStandardOutput());
   });
   connect(process, &QProcess::finished, this, [this, process](int code, QProcess::ExitStatus) {
     if (process == m_process)
@@ -972,7 +1387,8 @@ void MatchDialog::Launch(const MatchFound& match)
   });
   connect(process, &QProcess::started, this, &MatchDialog::SendSettings);
 
-  GCAdapter::Shutdown();
+  if (!m_fake_engine)
+    GCAdapter::Shutdown();
   m_playing_ranked = match.ranked;
   m_closing_set = false;
   if (match.ranked)
@@ -1000,8 +1416,15 @@ void MatchDialog::Launch(const MatchFound& match)
   {
     SetStatus(tr("Playing against %1. Close the game window to finish.").arg(opponent));
   }
-  process->start(engine, {QStringLiteral("-u"), user, QStringLiteral("-e"),
-                          QString::fromStdString(game->GetFilePath())});
+  if (!m_fake_engine)
+  {
+    arguments = {QStringLiteral("-u"), user, QStringLiteral("-e"),
+                 QString::fromStdString(game->GetFilePath())};
+  }
+  process->start(engine, arguments);
+  if (start)
+    start->Started(process->processId());
+  ChatScript::Start(this, {m_chat_panel, m_chat, [this] { m_save->Press(); }});
 }
 
 void MatchDialog::SendSettings()
@@ -1033,14 +1456,184 @@ void MatchDialog::SendSettings()
        number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_HURTBOX_OPACITY), 0, 100)));
   send("ecbopacity",
        number(std::clamp(Config::Get(Config::NETPLAY_SUBSPACE_ECB_OPACITY), 0, 100)));
+  SendLeaveChat(true);
+  // Only if the player registered while the game was starting.
+  SendRegistered(false);
+  // Nothing to send unless an override was changed while the game was starting.
+  SendBuffer();
+  SendRollback();
+}
+
+void MatchDialog::SendOverridesSoon()
+{
+  // A spin box reports every step and every typed digit: the running game is told once, after the
+  // value has rested, so it does not switch buffer three times on the way from 5 to 2.
+  const int turn = ++m_override_turn;
+  QTimer::singleShot(700, this, [this, turn] {
+    if (turn != m_override_turn)
+      return;
+    SendBuffer();
+    SendRollback();
+  });
+}
+
+void MatchDialog::SendBuffer()
+{
+  const QString command = BufferCommand();
+  if (!m_process || m_process->state() != QProcess::Running || command == m_buffer_sent)
+    return;
+  m_buffer_sent = command;
+  NOTICE_LOG_FMT(COMMON, "Match: overrides: '{}' sent to the running game",
+                 command.toStdString());
+  m_process->write((command + QStringLiteral("\n")).toUtf8());
+}
+
+void MatchDialog::SendRollback()
+{
+  const QString command = RollbackCommand();
+  if (!m_process || m_process->state() != QProcess::Running || command == m_rollback_sent)
+    return;
+  m_rollback_sent = command;
+  NOTICE_LOG_FMT(COMMON, "Match: overrides: '{}' sent to the running game",
+                 command.toStdString());
+  m_process->write((command + QStringLiteral("\n")).toUtf8());
+}
+
+void MatchDialog::SendLeaveChat(bool force)
+{
+  if (!m_process || m_process->state() != QProcess::Running)
+    return;
+  const int on = Config::Get(ChatSettings::NOTICES_IN_CHAT) ? 1 : 0;
+  if (!force && on == m_leavechat_sent)
+    return;
+  m_leavechat_sent = on;
+  NOTICE_LOG_FMT(COMMON, "Match: leave messages in the chat: {} sent to the game", on);
+  m_process->write(QStringLiteral("leavechat %1\n").arg(on).toUtf8());
+}
+
+void MatchDialog::EngineLine(const QString& line)
+{
+  if (line == QStringLiteral("orca state set-over") && m_playing_ranked && !m_closing_set)
+  {
+    m_closing_set = true;
+    m_set_over.start();
+    QTimer::singleShot(SET_OVER_MS, this, &MatchDialog::CloseSet);
+  }
+  if (Orca::Online::SaveTrainingLine(line.toStdString()))
+    return;
+  if (line.startsWith(QStringLiteral("orca error ")))
+  {
+    const qsizetype sentence = line.indexOf(QLatin1Char(' '), 11);
+    m_error = sentence > 0 ? line.mid(sentence + 1) : line.mid(11);
+  }
+}
+
+// The set is over: the game window closes once the last game's replay has reached the server.
+void MatchDialog::CloseSet()
+{
+  if (!m_process || !m_closing_set)
+    return;
+  if (m_games->UploadPending() && m_set_over.elapsed() < SET_OVER_MOST_MS)
+  {
+    QTimer::singleShot(250, this, &MatchDialog::CloseSet);
+    return;
+  }
+  NOTICE_LOG_FMT(COMMON, "Match: the set is over: closing the game after {} ms, upload {}",
+                 m_set_over.elapsed(), m_games->UploadPending() ? "without an answer" : "answered");
+  m_process->terminate();
+  QTimer::singleShot(4000, this, [this, process = QPointer<QProcess>(m_process)] {
+    if (process && process == m_process && process->state() != QProcess::NotRunning)
+      process->kill();
+  });
+}
+
+void MatchDialog::EngineMessage(const QString& name, const QJsonObject& message)
+{
+  const auto text = [&message](const QString& key) { return message.value(key).toString(); };
+  if (name == QStringLiteral("window"))
+  {
+    if (!m_process)
+      return;
+    if (!m_game_chat)
+      m_game_chat = std::make_unique<GameChatWindow>(m_chat);
+    m_game_chat->SetGame(static_cast<quint64>(message.value(QStringLiteral("hwnd")).toInteger()),
+                         message.value(QStringLiteral("pid")).toInteger(), m_process->processId());
+  }
+  else if (name == QStringLiteral("chat"))
+  {
+    const int slot = message.value(QStringLiteral("slot")).toInt(-1);
+    const QString player = text(QStringLiteral("name"));
+    m_chat->AddPlayer(QString::number(slot),
+                      player.trimmed().isEmpty() ? tr("Player %1").arg(slot + 1) : player,
+                      text(QStringLiteral("m")));
+  }
+  else if (name == QStringLiteral("chat-state"))
+  {
+    m_chat->SetOpen(message.value(QStringLiteral("open")).toBool(), text(QStringLiteral("why")));
+  }
+  else if (name == QStringLiteral("chat-sent"))
+  {
+    m_chat->Sent(static_cast<quint32>(message.value(QStringLiteral("c")).toInteger()),
+                 message.value(QStringLiteral("ok")).toBool(), text(QStringLiteral("why")));
+  }
+  else if (name == QStringLiteral("peer-left"))
+  {
+    // A player left by their own choice. The engine sends it once per leave.
+    const int slot = message.value(QStringLiteral("slot")).toInt(-1);
+    const QString player = text(QStringLiteral("name"));
+    NOTICE_LOG_FMT(COMMON, "Match: seat {} left: a line for the chat", slot + 1);
+    m_chat->AddLocal(ChatKind::System,
+                     tr("%1 left.").arg(player.trimmed().isEmpty() ? tr("Player %1").arg(slot + 1) :
+                                                                     Chat::CleanName(player)));
+  }
+  else if (name == QStringLiteral("notice"))
+  {
+    // A leave message of the game, sent while "player left messages in the chat only" is on.
+    const QString line = Chat::CleanText(text(QStringLiteral("text")), 1000);
+    NOTICE_LOG_FMT(COMMON, "Match: leave message from the game, {} characters: {}", line.size(),
+                   line.isEmpty() ? "empty, not shown" : "added to the chat");
+    if (!line.isEmpty())
+      m_chat->AddLocal(ChatKind::System, line);
+  }
+  else if (name == QStringLiteral("chat-key"))
+  {
+    if (m_game_chat)
+      m_game_chat->ChatKey(message.value(QStringLiteral("granted")).toBool());
+  }
+  else if (name == QStringLiteral("replay"))
+  {
+    m_games->Message(message);
+  }
+  else if (name == QStringLiteral("save-key"))
+  {
+    m_games->SaveKey(message);
+  }
+}
+
+// What the ended engine still said, and what that means for its games.
+void MatchDialog::ReadLastOutput(QProcess* process)
+{
+  if (!m_lines)
+    return;
+  m_lines->Drain(process);
+  // Before the reset: the chat window's last state lines go into the engine's log (ChatModel::Note).
+  if (m_game_chat)
+    m_game_chat->GameGone("the game ended");
+  m_lines.reset();
+  m_games->EngineEnded();
+  m_chat->SetGameRunning(false);
+  m_chat->SetOpen(false, QStringLiteral("the game ended"));
 }
 
 void MatchDialog::EngineFinished(int code)
 {
   QProcess* const process = m_process;
+  if (process)
+    ReadLastOutput(process);
   m_process = nullptr;
-  m_log.reset();
-  GCAdapter::Init();
+  AccountHooks::Instance()->SetPlaying(false);  // [accounts W3]
+  if (!m_fake_engine)
+    GCAdapter::Init();
   if (process)
     process->deleteLater();
   if (!m_error.isEmpty())

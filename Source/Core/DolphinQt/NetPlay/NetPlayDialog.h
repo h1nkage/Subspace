@@ -5,7 +5,9 @@
 
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
+#include <utility>
 
 #include <QDialog>
 #include <QElapsedTimer>
@@ -18,23 +20,27 @@
 #include "VideoCommon/OnScreenDisplay.h"
 
 class BootSessionData;
+class ChatModel;
+class ChatPanel;
 class ChunkedProgressDialog;
+class EngineLines;
+class GameChatWindow;
 class GameDigestDialog;
 class PadMappingDialog;
+class PlayedGames;
 class QCheckBox;
 class QComboBox;
 class QGridLayout;
 class QGroupBox;
 class QLabel;
-class QLineEdit;
-class QFile;
+class QJsonObject;
 class QProcess;
 class QPushButton;
 class QSpinBox;
 class QSplitter;
 class QTableWidget;
-class QTextEdit;
 class QTimer;
+class SaveReplayButton;
 
 class NetPlayDialog : public QDialog, public NetPlay::NetPlayUI
 {
@@ -130,7 +136,6 @@ private:
   void CreatePlayersLayout();
   void CreateMainLayout();
   void ConnectWidgets();
-  void OnChat();
   void OnStart();
   void DisplayMessage(const QString& msg, const std::string& color,
                       int duration = OSD::Duration::NORMAL);
@@ -149,17 +154,26 @@ private:
   QString TournamentNotice() const;
 
   void SendMessage(const std::string& message);
+  void ShowReceived(const QString& message);
+  void RememberPlayers();
 
   // Rollback NetPlay: games with a YG Dolphin profile run in the YG engine, one per player.
   static bool IsRollbackGame(const UICommon::GameFile& game);
   void StartOrcaEngine(const NetPlay::OrcaLaunch& launch);
   void StopOrcaEngine();
+  void CloseHostsRoom();
+  void OrcaLine(const QString& line);
+  void OrcaMessage(const QString& name, const QJsonObject& message);
+  void ReadLastOutput(QProcess* process);
 
   // Chat
-  QGroupBox* m_chat_box;
-  QTextEdit* m_chat_edit;
-  QLineEdit* m_chat_type_edit;
-  QPushButton* m_chat_send_button;
+  ChatModel* m_chat;
+  ChatPanel* m_chat_panel;
+  std::unique_ptr<GameChatWindow> m_game_chat;
+  PlayedGames* m_games;
+  SaveReplayButton* m_save_button;
+  // Id and name of everybody seen in this lobby, also those who left: their last lines come late.
+  std::set<std::pair<int, QString>> m_seen_players;
 
   // Players
   QGroupBox* m_players_box;
@@ -256,11 +270,14 @@ private:
   int m_orca_hitbox_opacity_sent = -1;
   int m_orca_hurtbox_opacity_sent = -1;
   int m_orca_ecb_opacity_sent = -1;
-  // The engine's output: copied to Logs/orca-engine.log, and scanned for its error line so the
-  // lobby can say why a game closed.
-  std::unique_ptr<QFile> m_orca_log;
+  int m_orca_leavechat_sent = -1;
+  // The engine's output: copied to Logs/orca-engine.log, and scanned for its messages and its
+  // error line so the lobby can say why a game closed.
+  std::unique_ptr<EngineLines> m_orca_lines;
   QString m_orca_log_name;
-  QByteArray m_orca_output;
+  // This launch's own address for its game, and the match server its replays really go to.
+  QString m_orca_site, m_orca_replay_site;
+  bool m_orca_site_said = false;
   QString m_orca_error;
   // The game went on after m_orca_error (a later state line): it wasn't what closed the game.
   bool m_orca_error_passed = false;

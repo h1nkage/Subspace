@@ -10,12 +10,12 @@
 #include <QComboBox>
 #include <QDir>
 #include <QDirIterator>
-#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHeaderView>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -29,7 +29,6 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTableWidget>
-#include <QTextBrowser>
 #include <QTimer>
 #include <QUrl>
 
@@ -67,6 +66,14 @@
 #include "Core/SyncIdentifier.h"
 #include "Core/System.h"
 
+#include "DolphinQt/Chat/ChatModel.h"
+#include "DolphinQt/Chat/ChatPanel.h"
+#include "DolphinQt/Chat/ChatSettings.h"
+#include "DolphinQt/Chat/EngineLines.h"
+#include "DolphinQt/Chat/GameChatWindow.h"
+#include "DolphinQt/Chat/SaveReplay.h"
+#include "DolphinQt/Account/AccountHooks.h"     // [accounts W3]
+#include "DolphinQt/Account/AccountSettings.h"  // [accounts W3]
 #include "DolphinQt/NetPlay/ChunkedProgressDialog.h"
 #include "InputCommon/GCAdapter.h"
 #include "DolphinQt/NetPlay/ClickBlurLabel.h"
@@ -153,7 +160,7 @@ void NetPlayDialog::CreateMainLayout()
   m_main_layout = new QGridLayout;
   m_game_button = new QPushButton;
   m_start_button = new QPushButton(tr("Start"));
-  m_watch_button = new QPushButton(tr("Watch"));
+  m_watch_button = new QPushButton(tr("Spectate"));
   m_join_wait_timer = new QTimer(this);
   m_join_wait_timer->setInterval(50);
   m_rollback_box = new QSpinBox;
@@ -329,7 +336,7 @@ void NetPlayDialog::CreateMainLayout()
   m_main_layout->addWidget(m_game_button, 0, 0, 1, -1);
   m_main_layout->addWidget(m_splitter, 1, 0, 1, -1);
 
-  m_splitter->addWidget(m_chat_box);
+  m_splitter->addWidget(m_chat_panel);
   m_splitter->addWidget(m_players_box);
 
   auto* options_widget = new QGridLayout;
@@ -337,8 +344,9 @@ void NetPlayDialog::CreateMainLayout()
   options_widget->addWidget(m_start_button, 0, 0, Qt::AlignVCenter);
   options_widget->addWidget(m_watch_button, 0, 0, Qt::AlignVCenter);
   options_widget->addWidget(m_overrides_button, 0, 1, Qt::AlignVCenter);
-  options_widget->addWidget(m_quit_button, 0, 2, Qt::AlignVCenter | Qt::AlignRight);
-  options_widget->setColumnStretch(2, 1000);
+  options_widget->addWidget(m_save_button, 0, 2, Qt::AlignVCenter);
+  options_widget->addWidget(m_quit_button, 0, 3, Qt::AlignVCenter | Qt::AlignRight);
+  options_widget->setColumnStretch(3, 1000);
 
   m_main_layout->addLayout(options_widget, 2, 0, 1, -1, Qt::AlignRight);
   m_main_layout->setRowStretch(1, 1000);
@@ -348,25 +356,28 @@ void NetPlayDialog::CreateMainLayout()
 
 void NetPlayDialog::CreateChatLayout()
 {
-  m_chat_box = new QGroupBox(tr("Chat"));
-  m_chat_edit = new QTextBrowser;
-  m_chat_type_edit = new QLineEdit;
-  m_chat_send_button = new QPushButton(tr("Send"));
-
-  // This button will get re-enabled when something gets entered into the chat box
-  m_chat_send_button->setEnabled(false);
-  m_chat_send_button->setDefault(false);
-  m_chat_send_button->setAutoDefault(false);
-
-  m_chat_edit->setReadOnly(true);
-
-  auto* layout = new QGridLayout;
-
-  layout->addWidget(m_chat_edit, 0, 0, 1, -1);
-  layout->addWidget(m_chat_type_edit, 1, 0);
-  layout->addWidget(m_chat_send_button, 1, 1);
-
-  m_chat_box->setLayout(layout);
+  m_chat = new ChatModel(ChatModel::Mode::Friends, this);
+  m_chat->SetSender([](quint32, const QString& text) {
+    const auto client = Settings::Instance().GetNetPlayClient();
+    if (!client)
+      return false;
+    client->SendChatMessage(text.toStdString());
+    return true;
+  });
+  connect(m_chat, &ChatModel::TypingChanged, this, [this](bool typing) {
+    if (m_orca_process && m_orca_process->state() == QProcess::Running)
+      m_orca_process->write(typing ? "chat-typing 1\n" : "chat-typing 0\n");
+  });
+  // State lines of the chat's windows go into the engine's log.
+  connect(m_chat, &ChatModel::Note, this, [this](const QString& text) {
+    if (m_orca_lines)
+      m_orca_lines->Note(text);
+  });
+  m_chat_panel = new ChatPanel(m_chat);
+  m_games = new PlayedGames(m_chat, this);
+  m_save_button = new SaveReplayButton;
+  connect(m_games, &PlayedGames::CurrentChanged, this,
+          [this] { m_save_button->SetReplay(m_games->Current(), m_games->CurrentNumber()); });
 }
 
 void NetPlayDialog::CreatePlayersLayout()
@@ -397,6 +408,16 @@ void NetPlayDialog::CreatePlayersLayout()
   layout->addWidget(m_players_list, 1, 0, 1, -1);
   layout->addWidget(m_kick_button, 2, 0, 1, -1);
   layout->addWidget(m_assign_ports_button, 3, 0, 1, -1);
+  // [accounts W3] The friends who are online, in a window of their own: a double click adds that
+  // friend to this room (to a room that has 4 players, as a spectator).
+  if constexpr (AccountSettings::ROOM_HAS_INVITE_BUTTON)
+  {
+    auto* const invite_button = new QPushButton(tr("Invite friends..."));
+    layout->addWidget(invite_button, 4, 0, 1, -1);
+    connect(invite_button, &QPushButton::clicked, this,
+            [this] { AccountHooks::Instance()->ShowInviteWindow(this); });
+  }
+  // [accounts W3] end
 
   m_players_box->setLayout(layout);
 }
@@ -422,18 +443,15 @@ void NetPlayDialog::ConnectWidgets()
     Settings::Instance().GetNetPlayServer()->KickPlayer(id);
   });
   connect(m_assign_ports_button, &QPushButton::clicked, [this] {
+    const auto before = Settings::Instance().GetNetPlayServer()->GetPadMapping();
     m_pad_mapping->exec();
 
-    Settings::Instance().GetNetPlayServer()->SetPadMapping(m_pad_mapping->GetGCPadArray());
+    // Only a change is written: a player may have joined or left while the window was open.
+    if (m_pad_mapping->GetGCPadArray() != before)
+      Settings::Instance().GetNetPlayServer()->SetPadMapping(m_pad_mapping->GetGCPadArray());
     Settings::Instance().GetNetPlayServer()->SetGBAConfig(m_pad_mapping->GetGBAArray(), true);
     Settings::Instance().GetNetPlayServer()->SetWiimoteMapping(m_pad_mapping->GetWiimoteArray());
   });
-
-  // Chat
-  connect(m_chat_send_button, &QPushButton::clicked, this, &NetPlayDialog::OnChat);
-  connect(m_chat_type_edit, &QLineEdit::returnPressed, this, &NetPlayDialog::OnChat);
-  connect(m_chat_type_edit, &QLineEdit::textChanged, this,
-          [this] { m_chat_send_button->setEnabled(!m_chat_type_edit->text().isEmpty()); });
 
   // Other
   connect(m_buffer_size_box, &QSpinBox::valueChanged, [this](int value) {
@@ -548,22 +566,8 @@ void NetPlayDialog::SendMessage(const std::string& msg)
 {
   Settings::Instance().GetNetPlayClient()->SendChatMessage(msg);
 
-  DisplayMessage(
-      QStringLiteral("%1: %2").arg(QString::fromStdString(m_nickname), QString::fromStdString(msg)),
-      "");
-}
-
-void NetPlayDialog::OnChat()
-{
-  QueueOnObject(this, [this] {
-    const auto msg = m_chat_type_edit->text().toStdString();
-
-    if (msg.empty())
-      return;
-
-    m_chat_type_edit->clear();
-
-    SendMessage(msg);
+  QueueOnObject(this, [this, msg] {
+    m_chat->AddOwn(QString::fromStdString(m_nickname), QString::fromStdString(msg));
   });
 }
 
@@ -587,8 +591,8 @@ static QString WatchNames()
   if (!client)
     return {};
   std::map<NetPlay::PlayerId, std::string> names;
-  for (const NetPlay::Player* player : client->GetPlayers())
-    names[player->pid] = player->name;
+  for (const NetPlay::Player& player : client->GetPlayersCopy())
+    names[player.pid] = player.name;
   const NetPlay::PadMappingArray& pads = client->GetPadMapping();
   int host_port = -1;
   for (size_t port = 0; port < pads.size() && host_port < 0; ++port)
@@ -686,6 +690,14 @@ void NetPlayDialog::OnStart()
   // engine, in a room this lobby carries. Players connect exactly as for ordinary NetPlay.
   if (const auto game = FindGameFile(m_current_game_identifier); game && IsRollbackGame(*game))
   {
+    // Before anyone's game starts: the host's own could not (StartOrcaEngine asks again).
+    if (const QString refusal =
+            m_orca_process ? QString() : OrcaEngine::Refusal(FolderUse::Kind::Match);
+        !refusal.isEmpty())
+    {
+      DisplayMessage(refusal, "red");
+      return;
+    }
     std::string error;
     if (!Settings::Instance().GetNetPlayServer()->StartOrcaRoom(&error))
     {
@@ -740,8 +752,13 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
   m_own_buffer_box->setMinimum(1);
 
   m_room_box->clear();
-  m_chat_edit->clear();
-  m_chat_type_edit->clear();
+  m_chat->Clear("a new lobby");
+  m_seen_players.clear();
+  m_chat->SetOwnName(QString::fromStdString(m_nickname));
+  m_chat->SetOpen(true, QStringLiteral("a lobby"));
+  m_chat_panel->Input()->clear();
+  m_save_button->SetReplay(nullptr, 0);
+  m_save_button->show();
 
   const bool is_hosting = Settings::Instance().GetNetPlayServer() != nullptr;
 
@@ -847,8 +864,12 @@ void NetPlayDialog::UpdateGUI()
   if (!client)
     return;
 
+  RememberPlayers();
+
   // Update Player List
-  const auto players = client->GetPlayers();
+  // Copies: the network thread erases a player who leaves while this runs (a crash once seen at
+  // the last column's text, 2026-12-25).
+  const std::vector<NetPlay::Player> players = client->GetPlayersCopy();
 
   if (static_cast<int>(players.size()) != m_player_count && m_player_count != 0)
     QApplication::alert(this);
@@ -858,7 +879,7 @@ void NetPlayDialog::UpdateGUI()
 
   m_player_count = static_cast<int>(players.size());
   const bool has_port = LocalPlayerHasPort();
-  m_watch_button->setText(has_port ? tr("Watch") : tr("Join"));
+  m_watch_button->setText(has_port ? tr("Spectate") : tr("Join"));
   m_overrides_button->setEnabled(has_port);
   if (!has_port)
     m_overrides_dialog->hide();
@@ -896,7 +917,7 @@ void NetPlayDialog::UpdateGUI()
 
   for (int i = 0; i < m_player_count; i++)
   {
-    const auto* p = players[i];
+    const NetPlay::Player* const p = &players[i];
 
     auto* name_item = new QTableWidgetItem(QString::fromStdString(p->name));
     name_item->setToolTip(name_item->text());
@@ -1038,10 +1059,29 @@ void NetPlayDialog::Update()
 
 void NetPlayDialog::DisplayMessage(const QString& msg, const std::string& color, int duration)
 {
-  QueueOnObject(m_chat_edit, [this, color, msg] {
-    m_chat_edit->append(QStringLiteral("<font color='%1'>%2</font>")
-                            .arg(QString::fromStdString(color), msg.toHtmlEscaped()));
+  QueueOnObject(this, [this, color, msg] {
+    m_chat->AddLocal(ChatKind::System, msg, {}, 0, QString::fromStdString(color));
   });
+}
+
+// A line that came from the other PCs. The client joins the name, the id and the text of a player's
+// message ("name[2]: text"); its own notices have no such start.
+void NetPlayDialog::ShowReceived(const QString& msg)
+{
+  RememberPlayers();
+  if (const std::optional<Chat::Received> line = Chat::SplitReceived(msg, m_seen_players))
+    m_chat->AddPlayer(line->peer, line->name, line->text);
+  else
+    m_chat->AddLocal(ChatKind::System, msg);
+}
+
+void NetPlayDialog::RememberPlayers()
+{
+  const auto client = Settings::Instance().GetNetPlayClient();
+  if (!client)
+    return;
+  for (const NetPlay::Player& player : client->GetPlayersCopy())
+    m_seen_players.emplace(player.pid, QString::fromStdString(player.name));
 }
 
 static const std::string TRAINING_SHARE_MARK = "#subspace-training# ";
@@ -1074,8 +1114,12 @@ void NetPlayDialog::AppendChat(const std::string& msg)
     }
     return;
   }
-  DisplayMessage(QString::fromStdString(msg), "");
-  QApplication::alert(this);
+  QueueOnObject(this, [this, text = QString::fromStdString(msg)] {
+    ShowReceived(text);
+    // Never while somebody plays: it can take the focus from the game.
+    if (!m_orca_process && Core::IsUninitialized(Core::System::GetInstance()))
+      QApplication::alert(this);
+  });
 }
 
 void NetPlayDialog::OnMsgChangeGame(const NetPlay::SyncIdentifier& sync_identifier,
@@ -1405,6 +1449,14 @@ void NetPlayDialog::SendOrcaShowPing(bool force)
        &m_orca_corner_ping_sent);
   send("stallraise", Config::Get(Config::NETPLAY_SUBSPACE_STALL_RAISE) ? 1 : 0,
        &m_orca_stall_raise_sent);
+  // The chat's option: the game's "player left" messages as chat lines.
+  {
+    const int leavechat = Config::Get(ChatSettings::NOTICES_IN_CHAT) ? 1 : 0;
+    if (force || leavechat != m_orca_leavechat_sent)
+      NOTICE_LOG_FMT(NETPLAY, "With Friends: leave messages in the chat: {} sent to the game",
+                     leavechat);
+    send("leavechat", leavechat, &m_orca_leavechat_sent);
+  }
   const auto room_client = Settings::Instance().GetNetPlayClient();
   const auto share = [&](const char* shape, const Config::Info<bool>& setting, int* sent) {
     const int value = Config::Get(setting) ? 1 : 0;
@@ -1858,17 +1910,24 @@ void NetPlayDialog::LaunchOrca(const NetPlay::OrcaLaunch& launch)
 
 void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
 {
+  // A host's game that can't start leaves its room open with nobody in it: each return below closes
+  // it, or the next Start would find that room ("All ports already assigned.").
+  const bool hosting = !launch.joining && !launch.watching;
   NetPlay::SyncIdentifierComparison found;
   const auto game = FindGameFile(m_current_game_identifier, &found);
   if (!game && found == NetPlay::SyncIdentifierComparison::DifferentRevision &&
       m_current_game_identifier.game_id == "RSBE01")
   {
     // Rev 1 and Rev 2 meet (FindGameFile), so one side of this is Rev 0.
+    if (hosting)
+      CloseHostsRoom();
     DisplayMessage(tr("Rev 0 not supported."), "red");
     return;
   }
   if (!game)
   {
+    if (hosting)
+      CloseHostsRoom();
     DisplayMessage(tr("You don't have the selected game, so your game can't start."),
                    "red");
     return;
@@ -1876,19 +1935,38 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   const QString engine = OrcaEngine::Find();
   if (engine.isEmpty())
   {
+    if (hosting)
+      CloseHostsRoom();
     DisplayMessage(tr("Start failed: the match engine (SubspaceNoGUI) is missing."), "red");
     return;
   }
 
+  // This room's own last game makes way for the new one. No other game does.
+  StopOrcaEngine();
+  OrcaEngine::GameStart start(launch.watching ? FolderUse::Kind::Watch : FolderUse::Kind::Match);
+  if (!start.Refusal().isEmpty())
+  {
+    // The host's game never came, so nobody is in the room it was to run and nobody else's game was
+    // started: without this, the next Start would find that room ("All ports already assigned.").
+    if (const auto server = Settings::Instance().GetNetPlayServer();
+        server && !launch.joining && !launch.watching)
+    {
+      NOTICE_LOG_FMT(NETPLAY, "With Friends: the host's start is refused: its room is closed");
+      server->StopOrcaRoom();
+    }
+    DisplayMessage(start.Refusal(), "red");
+    return;
+  }
   QString folder_error;
-  const QString rollback_user = OrcaEngine::PrepareUserFolder(game->GetGameID(), &folder_error);
+  const QString rollback_user = start.PrepareUserFolder(game->GetGameID(), &folder_error);
   if (rollback_user.isEmpty())
   {
+    if (hosting)
+      CloseHostsRoom();
     DisplayMessage(tr("Game can't start; %1.").arg(folder_error), "red");
     return;
   }
 
-  StopOrcaEngine();
   m_orca_process = new QProcess(this);
   RefreshWatchButton(m_watch_button, true);
 
@@ -1973,15 +2051,22 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   env.insert(QStringLiteral("ORCA_ROLLBACK_CHOSEN"),
              m_rollback_chosen ? QStringLiteral("1") : QStringLiteral("0"));
   env.insert(QStringLiteral("ORCA_REPLAY_KIND"), QStringLiteral("friends"));
-  m_orca_process->setProcessEnvironment(env);
 
   // The engine's output goes to Logs/orca-engine.log, and its "orca error <code> <sentence>" line,
   // if any, becomes the lobby's message when the game closes.
   m_orca_log_name = launch.watching ? OrcaEngine::PLAYBACK_LOG : OrcaEngine::GAME_LOG;
-  m_orca_log = std::make_unique<QFile>(OrcaEngine::NextLogPath(m_orca_log_name));
-  if (!m_orca_log->open(QIODevice::WriteOnly | QIODevice::Append))
-    m_orca_log.reset();
-  m_orca_output.clear();
+  m_orca_site = QString::fromStdString(launch.site);
+  m_orca_replay_site.clear();
+  m_orca_site_said = false;
+  m_orca_lines = std::make_unique<EngineLines>(
+      OrcaEngine::NextLogPath(m_orca_log_name), [this](const QString& line) { OrcaLine(line); },
+      [this](const QString& name, const QJsonObject& message) { OrcaMessage(name, message); });
+  m_orca_lines->SetVariables(&env);
+  m_orca_process->setProcessEnvironment(env);
+  m_games->Start();
+  // A game that is only watched is not uploaded from here.
+  m_save_button->setVisible(!launch.watching);
+  m_chat->SetGameRunning(true);
   m_orca_error.clear();
   m_orca_error_passed = false;
   m_orca_process->setProcessChannelMode(QProcess::MergedChannels);
@@ -1995,80 +2080,14 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
     if (process != m_orca_process)
       return;
-    const QByteArray chunk = process->readAllStandardOutput();
-    if (m_orca_log)
-    {
-      m_orca_log->write(chunk);
-      m_orca_log->flush();
-    }
-    m_orca_output += chunk;
-    qsizetype end;
-    while ((end = m_orca_output.indexOf('\n')) >= 0)
-    {
-      const QString line = QString::fromUtf8(m_orca_output.left(end)).trimmed();
-      m_orca_output.remove(0, end + 1);
-      if (line.startsWith(QStringLiteral("orca training-owner ")))
-      {
-        m_orca_training_owner = line.endsWith(QLatin1Char('1'));
-        ShareTrainingShapes();
-        continue;
-      }
-      if (line.startsWith(QStringLiteral("orca training-pad ")))
-      {
-        const QStringList words = line.split(QLatin1Char(' '));
-        const int value = words.size() == 4 ? words[3].toInt() : -1;
-        int* const sent = words.size() != 4                       ? nullptr :
-                          words[2] == QStringLiteral("hitboxes")  ? &m_orca_hitboxes_sent :
-                          words[2] == QStringLiteral("hurtboxes") ? &m_orca_hurtboxes_sent :
-                          words[2] == QStringLiteral("ecb")       ? &m_orca_ecb_sent :
-                          words[2] == QStringLiteral("angles")    ? &m_orca_angles_sent :
-                                                                    nullptr;
-        if (sent && (value == 0 || value == 1))
-        {
-          *sent = value;
-          Orca::Online::SaveTrainingLine(
-              QStringLiteral("orca training %1 %2").arg(words[2]).arg(value).toStdString());
-        }
-        continue;
-      }
-      if (Orca::Online::SaveTrainingLine(line.toStdString()))
-      {
-        const QString shared = line.mid(QStringLiteral("orca training ").size());
-        const auto client = Settings::Instance().GetNetPlayClient();
-        if (client && m_orca_training_owner)
-          client->SendChatMessage(TRAINING_SHARE_MARK + shared.toStdString());
-        continue;
-      }
-      // "orca error <code> <sentence>"
-      if (line.startsWith(QStringLiteral("orca error ")))
-      {
-        const qsizetype sentence = line.indexOf(QLatin1Char(' '), 11);
-        m_orca_error = sentence > 0 ? line.mid(sentence + 1) : line.mid(11);
-        m_orca_error_passed = false;
-      }
-      else if (line == QStringLiteral("orca hour-limit"))
-      {
-        if (IsHosting())
-        {
-          DisplayMessage(tr("Your game has been open for over an hour. Spectators and new players "
-                            "can no longer join until you close the game window and restart."),
-                         "red");
-        }
-      }
-      // A non-fatal error (an assert the game survives) is followed by more of the game's states.
-      else if (!m_orca_error.isEmpty() && line.startsWith(QStringLiteral("orca state ")) &&
-               line != QStringLiteral("orca state ended"))
-      {
-        m_orca_error_passed = true;
-      }
-    }
-    // A line that never ends is not kept forever.
-    if (m_orca_output.size() > 64 * 1024)
-      m_orca_output.clear();
+    m_orca_lines->Feed(process->readAllStandardOutput());
   });
-  connect(process, &QProcess::finished, this, [this, process](int code, QProcess::ExitStatus) {
+  connect(process, &QProcess::finished, this, [this, process, hosting](int code, QProcess::ExitStatus) {
     if (process != m_orca_process)
       return;
+    if (hosting)
+      CloseHostsRoom();
+    ReadLastOutput(process);
     // These read on their own, with no "Your game closed" prefix.
     if (m_orca_error == QStringLiteral("Rev 0 not supported.") ||
         m_orca_error == QStringLiteral("Host closed game window.") ||
@@ -2089,15 +2108,20 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
       DisplayMessage(tr("Game window closed."), "");
     m_orca_process->deleteLater();
     m_orca_process = nullptr;
+    AccountHooks::Instance()->SetPlaying(false);  // [accounts W3]
     RefreshWatchButton(m_watch_button, false);
-    m_orca_log.reset();
     GCAdapter::Init();  // the game gave the adapter back
     m_assign_ports_button->setEnabled(true);
   });
-  connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+  connect(process, &QProcess::errorOccurred, this,
+          [this, process, hosting](QProcess::ProcessError error) {
     if (process != m_orca_process || error != QProcess::FailedToStart)
       return;
+    if (hosting)
+      CloseHostsRoom();
+    ReadLastOutput(process);
     DisplayMessage(tr("Start failed: the match engine (SubspaceNoGUI) did not start."), "red");
+    AccountHooks::Instance()->SetPlaying(false);  // [accounts W3]
     RefreshWatchButton(m_watch_button, false);
   });
 
@@ -2119,7 +2143,11 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
     SendOrcaMusic(false);
     SendOrcaVoices(false);
   });
+  // [accounts W3] Friends see "in a match". Said before the start (review F2): a start that
+  // fails at once says "ended" from within start(), and that must be the last word.
+  AccountHooks::Instance()->SetPlaying(true);
   m_orca_process->start(engine, arguments);
+  start.Started(process->processId());
   if (launch.watching)
   {
     DisplayMessage(tr("Starting to watch. Your game replays the match so far first, with no "
@@ -2135,12 +2163,164 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   }
 }
 
+void NetPlayDialog::OrcaLine(const QString& line)
+{
+  if (line.startsWith(QStringLiteral("orca training-owner ")))
+  {
+    m_orca_training_owner = line.endsWith(QLatin1Char('1'));
+    ShareTrainingShapes();
+    return;
+  }
+  if (line.startsWith(QStringLiteral("orca training-pad ")))
+  {
+    const QStringList words = line.split(QLatin1Char(' '));
+    const int value = words.size() == 4 ? words[3].toInt() : -1;
+    int* const sent = words.size() != 4                       ? nullptr :
+                      words[2] == QStringLiteral("hitboxes")  ? &m_orca_hitboxes_sent :
+                      words[2] == QStringLiteral("hurtboxes") ? &m_orca_hurtboxes_sent :
+                      words[2] == QStringLiteral("ecb")       ? &m_orca_ecb_sent :
+                      words[2] == QStringLiteral("angles")    ? &m_orca_angles_sent :
+                                                                nullptr;
+    if (sent && (value == 0 || value == 1))
+    {
+      *sent = value;
+      Orca::Online::SaveTrainingLine(
+          QStringLiteral("orca training %1 %2").arg(words[2]).arg(value).toStdString());
+    }
+    return;
+  }
+  if (Orca::Online::SaveTrainingLine(line.toStdString()))
+  {
+    const QString shared = line.mid(QStringLiteral("orca training ").size());
+    const auto client = Settings::Instance().GetNetPlayClient();
+    if (client && m_orca_training_owner)
+      client->SendChatMessage(TRAINING_SHARE_MARK + shared.toStdString());
+    return;
+  }
+  // "orca error <code> <sentence>"
+  if (line.startsWith(QStringLiteral("orca error ")))
+  {
+    const qsizetype sentence = line.indexOf(QLatin1Char(' '), 11);
+    m_orca_error = sentence > 0 ? line.mid(sentence + 1) : line.mid(11);
+    m_orca_error_passed = false;
+  }
+  else if (line == QStringLiteral("orca hour-limit"))
+  {
+    if (IsHosting())
+    {
+      DisplayMessage(tr("Your game has been open for over an hour. Spectators and new players "
+                        "can no longer join until you close the game window and restart."),
+                     "red");
+    }
+  }
+  // A non-fatal error (an assert the game survives) is followed by more of the game's states.
+  else if (!m_orca_error.isEmpty() && line.startsWith(QStringLiteral("orca state ")) &&
+           line != QStringLiteral("orca state ended"))
+  {
+    m_orca_error_passed = true;
+  }
+}
+
+void NetPlayDialog::OrcaMessage(const QString& name, const QJsonObject& message)
+{
+  // The chat of this window has its own way; the engine's room chat is not used here.
+  if (name == QStringLiteral("window"))
+  {
+    if (!m_orca_process)
+      return;
+    if (!m_game_chat)
+      m_game_chat = std::make_unique<GameChatWindow>(m_chat);
+    m_game_chat->SetGame(static_cast<quint64>(message.value(QStringLiteral("hwnd")).toInteger()),
+                         message.value(QStringLiteral("pid")).toInteger(),
+                         m_orca_process->processId());
+  }
+  else if (name == QStringLiteral("chat-key"))
+  {
+    if (m_game_chat)
+      m_game_chat->ChatKey(message.value(QStringLiteral("granted")).toBool());
+  }
+  else if (name == QStringLiteral("replay"))
+  {
+    // The game knows only this launcher's own address; its replays are passed on to the match server.
+    if (const auto client = Settings::Instance().GetNetPlayClient())
+    {
+      if (const std::string site = client->OrcaReplaySite(); !site.empty())
+        m_orca_replay_site = QString::fromStdString(site);
+    }
+    QJsonObject shown = message;
+    const QString site_key = QStringLiteral("site");
+    if (!m_orca_site.isEmpty() && message.value(site_key).toString() == m_orca_site)
+    {
+      const bool known = !m_orca_replay_site.isEmpty();
+      if (known)
+        shown[site_key] = m_orca_replay_site;
+      if (!std::exchange(m_orca_site_said, true))
+      {
+        NOTICE_LOG_FMT(NETPLAY, "With Friends: this launch's replays {}",
+                       known ? "are at the match server" :
+                               "stay on this PC: no upload ticket from the host");
+      }
+    }
+    m_games->Message(shown);
+  }
+  else if (name == QStringLiteral("save-key"))
+  {
+    m_games->SaveKey(message);
+  }
+  else if (name == QStringLiteral("notice"))
+  {
+    // A leave message of the game, sent while "player left messages in the chat only" is on.
+    const QString line = Chat::CleanText(message.value(QStringLiteral("text")).toString(), 1000);
+    // This lobby says "... has left" itself: the game's bare "... left." would be a second line.
+    RememberPlayers();
+    bool said = false;
+    for (const auto& seen : m_seen_players)
+    {
+      said = said || line == QStringLiteral("%1 left.").arg(seen.second) ||
+             line == QStringLiteral("%1 left.").arg(Chat::CleanName(seen.second));
+    }
+    NOTICE_LOG_FMT(NETPLAY, "With Friends: leave message from the game, {} characters: {}",
+                   line.size(),
+                   line.isEmpty() ? "empty, not shown" :
+                   said           ? "not shown, the lobby says who left" :
+                                    "added to the chat");
+    if (!line.isEmpty() && !said)
+      m_chat->AddLocal(ChatKind::System, line);
+  }
+}
+
+// What the ended engine still said, and what that means for its games.
+void NetPlayDialog::ReadLastOutput(QProcess* process)
+{
+  if (!m_orca_lines)
+    return;
+  m_orca_lines->Drain(process);
+  // Before the reset: the chat window's last state lines go into the engine's log (ChatModel::Note).
+  if (m_game_chat)
+    m_game_chat->GameGone("the game ended");
+  m_orca_lines.reset();
+  m_games->EngineEnded();
+  m_chat->SetGameRunning(false);
+}
+
+// The host's game is gone, so its room is over. A game closed while it still loads never joined the
+// room and can't end it itself: every later Start would then say "All ports already assigned."
+void NetPlayDialog::CloseHostsRoom()
+{
+  const auto server = Settings::Instance().GetNetPlayServer();
+  if (!server || !server->OrcaRoomRunning())
+    return;
+  NOTICE_LOG_FMT(NETPLAY, "With Friends: the host's game ended before its room did: room closed");
+  server->StopOrcaRoom();
+}
+
 void NetPlayDialog::StopOrcaEngine()
 {
   if (!m_orca_process)
     return;
   QProcess* process = m_orca_process;
   m_orca_process = nullptr;
+  AccountHooks::Instance()->SetPlaying(false);  // [accounts W3]
   process->disconnect(this);
   if (process->state() != QProcess::NotRunning)
   {
@@ -2151,9 +2331,9 @@ void NetPlayDialog::StopOrcaEngine()
       process->waitForFinished(1000);
     }
   }
+  ReadLastOutput(process);
   process->deleteLater();
   RefreshWatchButton(m_watch_button, false);
-  m_orca_log.reset();
   GCAdapter::Init();
   m_assign_ports_button->setEnabled(true);
 }

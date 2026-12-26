@@ -246,6 +246,11 @@ bool Init(Core::System& system, std::unique_ptr<BootParameters> boot, const Wind
 
   INFO_LOG_FMT(BOOT, "Starting core = {} mode", system.IsWii() ? "Wii" : "GameCube");
   INFO_LOG_FMT(BOOT, "CPU Thread separate = {}", system.IsDualCoreMode() ? "Yes" : "No");
+  // The JIT emits other code without some of these (SSE4.1, AVX, FMA, BMI...): a fallback that
+  // computed differently desynced a player's games. Logged under ROLLBACK,
+  // which players' logs carry.
+  NOTICE_LOG_FMT(ROLLBACK, "Host CPU: {}", cpu_info.Summarize());
+  Rollback::Diag::LogIdentity();
 
   // Manually reactivate the video backend in case a GameINI overrides the video backend setting.
   VideoBackendBase::PopulateBackendInfo(wsi);

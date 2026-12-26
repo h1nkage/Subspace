@@ -271,7 +271,8 @@ TEST(OrcaGenericModule, PackKeyDistinguishesGenericFromAnInactiveBuiltin)
   SetModule(&generic);
   EXPECT_NE(Online::CompatibilityKey(), inactive_key);
   EXPECT_TRUE(Online::CompatibilityKeyParts().ends_with(
-      Online::UxKeyPart(Events::UXCompatVersion(), 1)));
+      Online::UxKeyPart(Events::UXCompatVersion(), 1) +
+      "|hostport=0|boundary=refresh|padsample=0|pads=anchor|stagedisc=real"));
 }
 
 TEST(OrcaGenericModule, NoBrawlWarmupOrSceneReadsEvenOnBrawlsDisc)

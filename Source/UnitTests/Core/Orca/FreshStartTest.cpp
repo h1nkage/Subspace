@@ -4,8 +4,11 @@
 #include <chrono>
 #include <map>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
+#include <imgui.h>
 
 #include "Core/Orca/Engine/GuestMemory.h"
 #include "Core/Orca/Mod.h"
@@ -14,6 +17,7 @@
 #include "Core/Orca/UX/Overlay.h"
 #include "Core/Rollback/OnlineMatch.h"
 #include "Core/System.h"
+#include "VideoCommon/OnScreenDisplay.h"
 
 using namespace Rollback::OnlineMatch;
 
@@ -26,6 +30,48 @@ FreshInputs SoloHost(int history_frames = 10 * 60 * 60)
   in.origin_ready = true;
   in.history_frames = history_frames;
   return in;
+}
+
+// The words of Dolphin's on-screen messages, the first queued first. Read from what they draw:
+// ImGui's log copies the text of every window. Reading them clears them.
+std::vector<std::string> TakeOnScreenMessages()
+{
+  ImGuiContext* const before = ImGui::GetCurrentContext();
+  ImGuiContext* const context = ImGui::CreateContext();
+  ImGui::SetCurrentContext(context);
+  ImGuiIO& io = ImGui::GetIO();
+  io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+  io.IniFilename = nullptr;
+  io.DisplaySize = ImVec2(1280, 720);
+  io.DeltaTime = 1.0f / 60;
+  io.Fonts->AddFontDefault();
+  std::string log;
+  ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+  platform.Platform_ClipboardUserData = &log;
+  platform.Platform_SetClipboardTextFn = [](ImGuiContext*, const char* text) {
+    *static_cast<std::string*>(ImGui::GetPlatformIO().Platform_ClipboardUserData) = text;
+  };
+  ImGui::NewFrame();
+  ImGui::LogToClipboard();
+  OSD::DrawMessages();
+  ImGui::LogFinish();
+  OSD::ClearMessages();
+  // Drawing none puts MessagesBottom back to 0 for the tests that follow.
+  OSD::DrawMessages();
+  ImGui::Render();
+  ImGui::DestroyContext(context);
+  ImGui::SetCurrentContext(before);
+
+  std::vector<std::string> lines(1);
+  for (const char c : log)
+  {
+    if (c == '\n')
+      lines.emplace_back();
+    else if (c != '\r')
+      lines.back() += c;
+  }
+  std::erase(lines, "");
+  return lines;
 }
 }
 
@@ -442,22 +488,17 @@ TEST(OrcaOriginNand, GameCubeNeedsNoIosAndWiiKeepsItsSessionRootRequirement)
 
 TEST(OrcaResetStart, TheHostExplainsTheRestartToItsPlayer)
 {
-  const auto now = [] {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now().time_since_epoch()).count();
-  };
+  using Lines = std::vector<std::string>;
+  OSD::ClearMessages();
   Orca::UX::ShowRestartForJoin("Ada");
-  auto view = Orca::UX::Overlay().View(now(), Orca::UX::Stats::Off);
-  ASSERT_FALSE(view.toasts.empty());
-  EXPECT_EQ(view.toasts.back().text, "Restarting the game in 3 seconds so Ada can join. Unsaved progress will be lost.");
+  EXPECT_EQ(TakeOnScreenMessages(),
+            Lines{"Restarting the game in 3 seconds so Ada can join. Unsaved progress will be lost."});
   Orca::UX::ShowRestartForJoin("");
-  view = Orca::UX::Overlay().View(now(), Orca::UX::Stats::Off);
-  ASSERT_FALSE(view.toasts.empty());
-  EXPECT_EQ(view.toasts.back().text, "Restarting the game in 3 seconds so your friend can join. Unsaved progress will be lost.");
+  EXPECT_EQ(TakeOnScreenMessages(),
+            Lines{"Restarting the game in 3 seconds so your friend can join. Unsaved progress will be "
+                  "lost."});
   Orca::UX::ShowRestartForMatch();
-  view = Orca::UX::Overlay().View(now(), Orca::UX::Stats::Off);
-  ASSERT_FALSE(view.toasts.empty());
-  EXPECT_EQ(view.toasts.back().text, "Restarting the game for this match");
+  EXPECT_EQ(TakeOnScreenMessages(), Lines{"Restarting the game for this match"});
 }
 
 TEST(OrcaResetStart, WarnsBeforeSchedulingAFriendsReset)

@@ -90,6 +90,11 @@ public:
   static void InvalidateICacheLineFromJIT(JitInterface& jit_interface, u32 address);
   static void InvalidateICacheLinesFromJIT(JitInterface& jit_interface, u32 address, u32 count);
 
+  // Orca: after RAM was overwritten wholesale (rollback / snapshot load). Erases only blocks in
+  // the range whose code bytes changed since they were compiled; see
+  // JitBaseBlockCache::InvalidateRestoredCode. Returns {kept, erased} block counts.
+  std::pair<u32, u32> InvalidateRestoredCode(u32 address, u32 size);
+
   enum class ExceptionType
   {
     FIFOWrite,

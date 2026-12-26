@@ -158,7 +158,7 @@ void JuiceLog(juice_log_level_t level, const char* message)
   if (now - second >= 1s)
   {
     if (dropped > 0)
-      WARN_LOG_FMT(NETPLAY, "Orca direct link (ICE): {} more lines in that second", dropped);
+      NOTICE_LOG_FMT(NETPLAY, "Orca direct link (ICE): {} more lines in that second", dropped);
     second = now;
     lines = dropped = 0;
   }
@@ -171,7 +171,7 @@ void JuiceLog(juice_log_level_t level, const char* message)
   if (level >= JUICE_LOG_LEVEL_ERROR)
     ERROR_LOG_FMT(NETPLAY, "Orca direct link (ICE): {}", text);
   else if (level == JUICE_LOG_LEVEL_WARN)
-    WARN_LOG_FMT(NETPLAY, "Orca direct link (ICE): {}", text);
+    NOTICE_LOG_FMT(NETPLAY, "Orca direct link (ICE): {}", text);
   else
     DEBUG_LOG_FMT(NETPLAY, "Orca direct link (ICE): {}", text);
 }
@@ -894,6 +894,10 @@ struct DirectLink::Impl
     Clock::time_point next_rebuild{};
     int backoff_s = FIRST_BACKOFF_S;
     int builds = 0;
+    // Two-PC check: a line every REPORT_EVERY while the link is up.
+    Clock::time_point report_at{};
+    u64 report_sent = 0;
+    u64 report_received = 0;
     std::string reason;
     std::string pending_build;
     Clock::time_point refusal_answered_at{};
@@ -1159,7 +1163,7 @@ struct DirectLink::Impl
     {
       if (link.flood_drops++ == 0)
       {
-        WARN_LOG_FMT(NETPLAY,
+        NOTICE_LOG_FMT(NETPLAY,
                      "Orca direct link: seat {} sends over {} packets a second; the rest of them "
                      "come through the relay only (link {})",
                      link.slot + 1, FLOOD_RATE, link.generation);
@@ -1335,7 +1339,7 @@ struct DirectLink::Impl
       }
       else if (event.state == JUICE_STATE_FAILED)
       {
-        INFO_LOG_FMT(NETPLAY, "Orca direct link: seat {} found no path (link {})", peer->slot + 1,
+        NOTICE_LOG_FMT(NETPLAY, "Orca direct link: seat {} found no path (link {})", peer->slot + 1,
                      peer->generation);
       }
       break;
@@ -1375,7 +1379,7 @@ struct DirectLink::Impl
       return;
     peer.pair = pair;
     peer.turn = TypeOf(local) == "relay" || TypeOf(remote) == "relay";
-    INFO_LOG_FMT(NETPLAY, "Orca direct link: seat {} selected {} (link {})", peer.slot + 1, pair,
+    NOTICE_LOG_FMT(NETPLAY, "Orca direct link: seat {} selected {} (link {})", peer.slot + 1, pair,
                  peer.generation);
   }
 
@@ -1403,7 +1407,7 @@ struct DirectLink::Impl
           if (now - peer.refusal_answered_at >= REFUSAL_ANSWER_GAP)
           {
             peer.refusal_answered_at = now;
-            INFO_LOG_FMT(NETPLAY,
+            NOTICE_LOG_FMT(NETPLAY,
                          "Orca direct link: seat {} offered link {}, older than link {}: asking "
                          "for a newer one",
                          peer.slot + 1, *generation, peer.generation);
@@ -1467,7 +1471,7 @@ struct DirectLink::Impl
       {
         if (*generation == 0xFFFF)
           return;
-        INFO_LOG_FMT(NETPLAY, "Orca direct link: seat {} is at link {}, past this side's {}",
+        NOTICE_LOG_FMT(NETPLAY, "Orca direct link: seat {} is at link {}, past this side's {}",
                      peer.slot + 1, *generation, peer.generation);
         DestroyLink(peer);
         peer.generation = static_cast<u16>(*generation);
@@ -1523,7 +1527,7 @@ struct DirectLink::Impl
                                                  &peer.their_srflx, options.net);
     if (juice_set_remote_description(peer.link->agent, remote.c_str()) != JUICE_ERR_SUCCESS)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca direct link: seat {} sent a description libjuice refused",
+      NOTICE_LOG_FMT(NETPLAY, "Orca direct link: seat {} sent a description libjuice refused",
                    peer.slot + 1);
       return;
     }
@@ -1583,7 +1587,7 @@ struct DirectLink::Impl
     const auto address = Resolve(host);
     if (!address)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca direct link: couldn't resolve {}", host);
+      NOTICE_LOG_FMT(NETPLAY, "Orca direct link: couldn't resolve {}", host);
       return std::nullopt;
     }
     resolved[host] = {*address, now};
@@ -1615,7 +1619,7 @@ struct DirectLink::Impl
       else
       {
         fresh_ice_retry_at = Clock::now() + fresh_ice_backoff;
-        WARN_LOG_FMT(NETPLAY,
+        NOTICE_LOG_FMT(NETPLAY,
                      "Orca direct link: no fresh ICE servers; the next try in {} s, links keep "
                      "the ticket's until then",
                      fresh_ice_backoff.count());
@@ -1664,7 +1668,7 @@ struct DirectLink::Impl
     link->agent = juice_create(&config);
     if (!link->agent)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca direct link: couldn't create a link to seat {}", peer.slot + 1);
+      NOTICE_LOG_FMT(NETPLAY, "Orca direct link: couldn't create a link to seat {}", peer.slot + 1);
       return;
     }
     peer.link = link;
@@ -1683,7 +1687,7 @@ struct DirectLink::Impl
     }
     if (juice_gather_candidates(link->agent) != JUICE_ERR_SUCCESS)
     {
-      WARN_LOG_FMT(NETPLAY, "Orca direct link: couldn't open a socket for seat {}", peer.slot + 1);
+      NOTICE_LOG_FMT(NETPLAY, "Orca direct link: couldn't open a socket for seat {}", peer.slot + 1);
       DestroyLink(peer);
       return;
     }
@@ -1738,7 +1742,7 @@ struct DirectLink::Impl
       Build(peer, reason, nullptr);
       return;
     }
-    INFO_LOG_FMT(NETPLAY, "Orca direct link: seat {}: asking for a new link ({})", peer.slot + 1,
+    NOTICE_LOG_FMT(NETPLAY, "Orca direct link: seat {}: asking for a new link ({})", peer.slot + 1,
                  reason);
     peer.reason = reason;
     picojson::object d;
@@ -1928,6 +1932,44 @@ struct DirectLink::Impl
         s.replays = peer.link->replays;
         s.floods = peer.link->flood_drops.load();
         s.max_send_us = peer.link->max_send_us;
+        // No line before the first round trip is measured (run 085702: a line at link-up read
+        // "least -0.0 median -1" over 0 samples).
+        if (up && now >= peer.report_at && !peer.link->rtt_us.empty())
+        {
+          // A rebuilt link counts from 0 again.
+          if (s.sent < peer.report_sent)
+            peer.report_sent = 0;
+          if (s.received < peer.report_received)
+            peer.report_received = 0;
+          constexpr auto REPORT_EVERY = std::chrono::seconds(30);
+          const auto& samples = peer.link->rtt_us;
+          int least = -1, most = -1;
+          double jitter = 0;
+          if (!samples.empty())
+          {
+            least = *std::min_element(samples.begin(), samples.end());
+            most = *std::max_element(samples.begin(), samples.end());
+            for (std::size_t i = 1; i < samples.size(); ++i)
+              jitter += std::abs(samples[i] - samples[i - 1]);
+            if (samples.size() > 1)
+              jitter /= static_cast<double>(samples.size() - 1);
+          }
+          // Packets lost on the way = the other PC's "sent" less this PC's "received" over the
+          // same 30 s (the summary script pairs the two logs).
+          NOTICE_LOG_FMT(NETPLAY,
+                         "Orca direct link: seat {} report: {} {}, link {}, round trip least "
+                         "{:.1f} median {} most {:.1f} ms over {} samples, jitter {:.2f} ms; "
+                         "sent {} (+{}), received {} (+{}), dropped: {} failed the key check, {} "
+                         "repeats or too old, {} flood; slowest send {} us; {} rebuilds",
+                         peer.slot + 1, peer.turn ? "TURN" : "direct",
+                         peer.pair.empty() ? "?" : peer.pair, peer.generation, least / 1000.0,
+                         s.rtt_ms, most / 1000.0, samples.size(), jitter / 1000.0, s.sent,
+                         s.sent - peer.report_sent, s.received, s.received - peer.report_received,
+                         s.auth_drops, s.replays, s.floods, s.max_send_us, peer.builds);
+          peer.report_at = now + REPORT_EVERY;
+          peer.report_sent = s.sent;
+          peer.report_received = s.received;
+        }
       }
       out[id] = std::move(s);
     }
@@ -2029,7 +2071,7 @@ void DirectLink::Test(const std::string& command)
   {
     m_impl->block_in = command == "off" || command == "in";
     m_impl->block_out = command == "off" || command == "out";
-    WARN_LOG_FMT(NETPLAY, "Orca direct link: TEST {}", command == "on" ? "datagrams flow" :
+    NOTICE_LOG_FMT(NETPLAY, "Orca direct link: TEST {}", command == "on" ? "datagrams flow" :
                                                            command == "off" ?
                                                                               "dropping every datagram" :
                                                            command == "in" ?

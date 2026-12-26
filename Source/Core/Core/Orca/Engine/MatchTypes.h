@@ -42,6 +42,14 @@ enum class SceneKind : u8
   Results,
 };
 
+// For the replay's row only, by port; -1: not known. Never reported: not in DetailJson.
+struct PlayerStats
+{
+  std::array<int, 4> percent{-1, -1, -1, -1};
+  std::array<int, 4> edge_grabs{-1, -1, -1, -1};
+  bool operator==(const PlayerStats&) const = default;
+};
+
 struct GameResult
 {
   enum class Kind
@@ -54,6 +62,10 @@ struct GameResult
   int winner_port = -1;
   std::string why;
   int frame = -1;
+  // The frame the game ended at on this PC, for the replay code only, when that is not `frame`
+  // (a ranked set record's result reports its fight's START as `frame`). -1: `frame` is the end.
+  // Never reported: not in DetailJson.
+  int end_frame = -1;
   int stage = -1;
   std::array<int, 4> characters{-1, -1, -1, -1};
   std::array<int, 4> stocks{-1, -1, -1, -1};
@@ -68,6 +80,12 @@ struct GameResult
   std::array<int, 2> ledge{-1, -1};
   int set_done = 0;
   int set_winner = -1;
+  // Decided at "GAME!" / "TIME!" (the game set frame) and not on the results screen.
+  // decided_frame: that frame on this PC (a sudden death's own game set when that decided it), for
+  // the replay code; `frame` keeps the meaning it has for the report. Never in DetailJson.
+  bool early = false;
+  int decided_frame = -1;
+  PlayerStats stats;
   bool operator==(const GameResult&) const = default;
 
   std::string DetailJson() const;

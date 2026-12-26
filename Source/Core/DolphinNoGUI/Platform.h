@@ -30,6 +30,14 @@ public:
 
   virtual WindowSystemInfo GetWindowSystemInfo() const = 0;
 
+  // The window is made before the settings are read (MainNoGUI.cpp), so it starts with the default
+  // size and never fullscreen. Call once after UICommon::Init, on the window's thread, to give a
+  // standalone window the saved position, size and fullscreen. Nothing for an embedded view.
+  virtual void ApplySavedWindow() {}
+  // Logs what ApplySavedWindow did. Call once the NETPLAY log is on (MainNoGUI.cpp turns it on
+  // after ApplySavedWindow; with a new user folder the line was lost).
+  virtual void LogSavedWindow() {}
+
   // Requests a window title from any thread; the main loop applies it.
   void ShowTitle(const std::string& title);
 

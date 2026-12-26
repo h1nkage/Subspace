@@ -3,6 +3,7 @@
 
 #include "DolphinQt/Settings/InterfacePane.h"
 
+#include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFileInfo>
@@ -105,6 +106,7 @@ void InterfacePane::CreateLayout()
   m_main_layout = new QVBoxLayout;
   // Create layout here
   CreateUI();
+  CreateTint();
   CreateInGame();
   AddDescriptions();
 
@@ -127,17 +129,6 @@ void InterfacePane::CreateUI()
 
   m_combobox_language = MakeLanguageComboBox();
   combobox_layout->addRow(tr("&Language:"), m_combobox_language);
-
-  // List available themes
-  auto theme_paths = Common::DoFileSearch(
-      {{File::GetUserPath(D_THEMES_IDX), File::GetSysDirectory() + THEMES_DIR}});
-  std::vector<std::string> theme_names;
-  theme_names.reserve(theme_paths.size());
-  std::ranges::transform(theme_paths, std::back_inserter(theme_names), PathToFileName);
-
-  // Theme Combobox
-  m_combobox_theme = new ConfigStringChoice(theme_names, Config::MAIN_THEME_NAME);
-  combobox_layout->addRow(tr("&Theme:"), m_combobox_theme);
 
   // User Style Combobox
   m_combobox_userstyle = new ToolTipComboBox;
@@ -187,6 +178,22 @@ void InterfacePane::CreateUI()
   groupbox_layout->addWidget(m_checkbox_focused_hotkeys);
   groupbox_layout->addWidget(m_checkbox_disable_screensaver);
   groupbox_layout->addWidget(m_checkbox_time_tracking);
+}
+
+void InterfacePane::CreateTint()
+{
+  auto* groupbox = new QGroupBox(tr("Tint"));
+  auto* groupbox_layout = new QVBoxLayout;
+  groupbox->setLayout(groupbox_layout);
+  m_main_layout->addWidget(groupbox);
+
+  m_radio_tint_aperture = new ConfigRadioInt(tr("Aperture"), Config::MAIN_TINT,
+                                             static_cast<int>(Config::Tint::Aperture));
+  m_radio_tint_cove =
+      new ConfigRadioInt(tr("Cove"), Config::MAIN_TINT, static_cast<int>(Config::Tint::Cove));
+
+  groupbox_layout->addWidget(m_radio_tint_aperture);
+  groupbox_layout->addWidget(m_radio_tint_cove);
 }
 
 void InterfacePane::CreateInGame()
@@ -250,14 +257,22 @@ void InterfacePane::ConnectLayout()
           &Settings::MetadataRefreshRequested);
   connect(m_checkbox_show_debugging_ui, &QCheckBox::toggled, &Settings::Instance(),
           &Settings::SetDebugModeEnabled);
-  connect(m_combobox_theme, &QComboBox::currentIndexChanged, &Settings::Instance(),
-          &Settings::ThemeChanged);
   connect(m_combobox_userstyle, &QComboBox::currentIndexChanged, this,
           &InterfacePane::OnUserStyleChanged);
   connect(m_combobox_language, &QComboBox::currentIndexChanged, this,
           &InterfacePane::OnLanguageChanged);
   connect(m_checkbox_top_window, &QCheckBox::toggled, &Settings::Instance(),
           &Settings::KeepWindowOnTopChanged);
+  // The tint shows at once in every open window; the game's own widget is not Qt's to paint.
+  const auto repaint = [] {
+    for (QWidget* const widget : QApplication::allWidgets())
+    {
+      if (!widget->testAttribute(Qt::WA_PaintOnScreen))
+        widget->update();
+    }
+  };
+  connect(m_radio_tint_aperture, &ConfigRadioInt::OnSelected, this, repaint);
+  connect(m_radio_tint_cove, &ConfigRadioInt::OnSelected, this, repaint);
   connect(m_radio_cursor_visible_movement, &ConfigRadioInt::OnSelected, &Settings::Instance(),
           &Settings::CursorVisibilityChanged);
   connect(m_radio_cursor_visible_never, &ConfigRadioInt::OnSelected, &Settings::Instance(),
@@ -274,7 +289,7 @@ void InterfacePane::UpdateShowDebuggingCheckbox()
       ->setChecked(Settings::Instance().IsDebugModeEnabled());
 
   static constexpr char TR_SHOW_DEBUGGING_UI_DESCRIPTION[] = QT_TR_NOOP(
-      "Shows Dolphin's debugging user interface. This lets you view and modify a game's code and "
+      "Shows Subspace's debugging user interface. This lets you view and modify a game's code and "
       "memory contents, set debugging breakpoints, examine network requests, and more."
       "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
   static constexpr char TR_DISABLED_IN_HARDCORE_DESCRIPTION[] =
@@ -323,7 +338,7 @@ void InterfacePane::OnLanguageChanged()
 {
   ModalMessageBox::information(
       this, tr("Restart Required"),
-      tr("You must restart Dolphin in order for the change to take effect."));
+      tr("You must restart Subspace in order for the change to take effect."));
 }
 
 void InterfacePane::OnEmulationStateChanged(Core::State state)
@@ -335,17 +350,14 @@ void InterfacePane::OnEmulationStateChanged(Core::State state)
 void InterfacePane::AddDescriptions()
 {
   static constexpr char TR_TITLE_DATABASE_DESCRIPTION[] = QT_TR_NOOP(
-      "Uses Dolphin's database of properly formatted names in the game list's Title column."
+      "Uses Subspace's database of properly formatted names in the game list's Title column."
       "<br><br><dolphin_emphasis>If unsure, leave this checked.</dolphin_emphasis>");
-  static constexpr char TR_THEME_DESCRIPTION[] =
-      QT_TR_NOOP("Changes the appearance and color of Dolphin's buttons."
-                 "<br><br><dolphin_emphasis>If unsure, select Clean.</dolphin_emphasis>");
   static constexpr char TR_TOP_WINDOW_DESCRIPTION[] =
       QT_TR_NOOP("Forces the render window to stay on top of other windows and applications."
                  "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
   static constexpr char TR_LANGUAGE_DESCRIPTION[] = QT_TR_NOOP(
-      "Sets the language displayed by Dolphin's user interface."
-      "<br><br>Changes to this setting only take effect once Dolphin is restarted."
+      "Sets the language displayed by Subspace's user interface."
+      "<br><br>Changes to this setting only take effect once Subspace is restarted."
       "<br><br><dolphin_emphasis>If unsure, select &lt;System Language&gt;.</dolphin_emphasis>");
   static constexpr char TR_FOCUSED_HOTKEYS_DESCRIPTION[] =
       QT_TR_NOOP("Requires the render window to be focused for hotkeys to take effect."
@@ -368,8 +380,8 @@ void InterfacePane::AddDescriptions()
       QT_TR_NOOP("Prompts you to confirm that you want to end emulation when you press Stop."
                  "<br><br><dolphin_emphasis>If unsure, leave this checked.</dolphin_emphasis>");
   static constexpr char TR_USE_PANIC_HANDLERS_DESCRIPTION[] =
-      QT_TR_NOOP("In the event of an error, Dolphin will halt to inform you of the error and "
-                 "present choices on how to proceed. With this option disabled, Dolphin will "
+      QT_TR_NOOP("In the event of an error, Subspace will halt to inform you of the error and "
+                 "present choices on how to proceed. With this option disabled, Subspace will "
                  "\"ignore\" all errors. Emulation will not be halted and you will not be notified."
                  "<br><br><dolphin_emphasis>If unsure, leave this checked.</dolphin_emphasis>");
   static constexpr char TR_SHOW_ACTIVE_TITLE_DESCRIPTION[] =
@@ -392,15 +404,15 @@ void InterfacePane::AddDescriptions()
   static constexpr char TR_CURSOR_VISIBLE_ALWAYS_DESCRIPTION[] = QT_TR_NOOP(
       "Shows the mouse cursor at all times."
       "<br><br><dolphin_emphasis>If unsure, select &quot;On Movement&quot;.</dolphin_emphasis>");
+  static constexpr char TR_TINT_APERTURE_DESCRIPTION[] = QT_TR_NOOP("No tint.");
+  static constexpr char TR_TINT_COVE_DESCRIPTION[] =
+      QT_TR_NOOP("A warm tint on the home screen and the windows that look like it.");
   static constexpr char TR_USER_STYLE_DESCRIPTION[] =
-      QT_TR_NOOP("Sets the style of Dolphin's user interface. Any custom styles that you have "
+      QT_TR_NOOP("Sets the style of Subspace's user interface. Any custom styles that you have "
                  "added will be presented here, allowing you to switch to them."
-                 "<br><br><dolphin_emphasis>If unsure, select (System).</dolphin_emphasis>");
+                 "<br><br><dolphin_emphasis>If unsure, select (Fusion Dark).</dolphin_emphasis>");
 
   m_checkbox_use_builtin_title_database->SetDescription(tr(TR_TITLE_DATABASE_DESCRIPTION));
-
-  m_combobox_theme->SetTitle(tr("Theme"));
-  m_combobox_theme->SetDescription(tr(TR_THEME_DESCRIPTION));
 
   m_checkbox_top_window->SetDescription(tr(TR_TOP_WINDOW_DESCRIPTION));
 
@@ -430,6 +442,10 @@ void InterfacePane::AddDescriptions()
   m_radio_cursor_visible_never->SetDescription(tr(TR_CURSOR_VISIBLE_NEVER_DESCRIPTION));
 
   m_radio_cursor_visible_always->SetDescription(tr(TR_CURSOR_VISIBLE_ALWAYS_DESCRIPTION));
+
+  m_radio_tint_aperture->SetDescription(tr(TR_TINT_APERTURE_DESCRIPTION));
+
+  m_radio_tint_cove->SetDescription(tr(TR_TINT_COVE_DESCRIPTION));
 
   m_combobox_userstyle->SetTitle(tr("Style"));
   m_combobox_userstyle->SetDescription(tr(TR_USER_STYLE_DESCRIPTION));

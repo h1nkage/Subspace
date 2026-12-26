@@ -276,6 +276,11 @@ void LoadIndexedXF(CPArray array, u32 index, u16 address, u8 size)
         g_main_cp_state.array_bases[array] + g_main_cp_state.array_strides[array] * index,
         buf_size));
   }
+  // A guest array pointer outside RAM (a game bug, or render state left over from a rollback
+  // re-run) reads as zeroes instead of crashing the emulator. size is a u8, so at most 255 words.
+  static const u32 s_zeroes[0x100] = {};
+  if (!newData)
+    newData = const_cast<u32*>(s_zeroes);
 
   auto& xf_state_manager = system.GetXFStateManager();
   bool changed = false;
@@ -304,6 +309,10 @@ void PreprocessIndexedXF(CPArray array, u32 index, u16 address, u8 size)
   const u8* new_data = memory.GetPointerForRangeReadOnly(
       g_preprocess_cp_state.array_bases[array] + g_preprocess_cp_state.array_strides[array] * index,
       buf_size);
+  // Same guard as LoadIndexedXF: an out-of-RAM pointer pushes zeroes (at most 255 words).
+  static const u8 s_zeroes[0x400] = {};
+  if (!new_data)
+    new_data = s_zeroes;
 
   system.GetFifo().PushFifoAuxBuffer(new_data, buf_size);
 }

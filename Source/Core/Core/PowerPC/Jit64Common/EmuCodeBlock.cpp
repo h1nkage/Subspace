@@ -190,14 +190,14 @@ void EmuCodeBlock::EmitWriteMark(X64Reg reg_addr, s32 offset, int access_size,
     TEST(32, R(scratch), Imm32(static_cast<u32>(size - 1)));
     FixupBranch unaligned = J_CC(CC_NZ, use_far_code ? Jump::Near : Jump::Short);
     AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
-    SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+    SHR(32, R(scratch), Imm8(static_cast<u8>(Rollback::WriteMarks::Shift())));
     MOV(8, mark, Imm8(1));
     if (use_far_code)
     {
       SwitchToFarCode();
       SetJumpTarget(unaligned);
       AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
-      SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+      SHR(32, R(scratch), Imm8(static_cast<u8>(Rollback::WriteMarks::Shift())));
       MOV(16, mark, Imm16(0x0101));
       FixupBranch back = J(Jump::Near);
       SwitchToNearCode();
@@ -208,7 +208,7 @@ void EmuCodeBlock::EmitWriteMark(X64Reg reg_addr, s32 offset, int access_size,
       FixupBranch done = J(Jump::Short);
       SetJumpTarget(unaligned);
       AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
-      SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+      SHR(32, R(scratch), Imm8(static_cast<u8>(Rollback::WriteMarks::Shift())));
       MOV(16, mark, Imm16(0x0101));
       SetJumpTarget(done);
     }
@@ -216,7 +216,7 @@ void EmuCodeBlock::EmitWriteMark(X64Reg reg_addr, s32 offset, int access_size,
   else
   {
     AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
-    SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+    SHR(32, R(scratch), Imm8(static_cast<u8>(Rollback::WriteMarks::Shift())));
     MOV(8, mark, Imm8(1));
   }
 
@@ -230,9 +230,9 @@ void EmuCodeBlock::EmitWriteMark(u32 address, int access_size)
     return;
 
   const u32 first =
-      (address & Rollback::WriteMarks::ADDRESS_MASK) >> Rollback::WriteMarks::PAGE_SHIFT;
+      (address & Rollback::WriteMarks::ADDRESS_MASK) >> Rollback::WriteMarks::Shift();
   const u32 last = ((address + (access_size >> 3) - 1) & Rollback::WriteMarks::ADDRESS_MASK) >>
-                   Rollback::WriteMarks::PAGE_SHIFT;
+                   Rollback::WriteMarks::Shift();
   MOV(8, MDisp(RPPCSTATE, PPCSTATE_OFF(write_marks) + static_cast<s32>(first)), Imm8(1));
   if (last != first)
     MOV(8, MDisp(RPPCSTATE, PPCSTATE_OFF(write_marks) + static_cast<s32>(last)), Imm8(1));
@@ -279,7 +279,7 @@ void EmuCodeBlock::EmitWriteMarkSpan(X64Reg reg_addr, s32 span_low, s32 span_hig
     else
       MOV(32, R(scratch), R(reg_addr));
     AND(32, R(scratch), Imm32(Rollback::WriteMarks::ADDRESS_MASK));
-    SHR(32, R(scratch), Imm8(Rollback::WriteMarks::PAGE_SHIFT));
+    SHR(32, R(scratch), Imm8(static_cast<u8>(Rollback::WriteMarks::Shift())));
     MOV(8, mark, Imm8(1));
     if (span_high == span_low)
       break;

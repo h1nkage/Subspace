@@ -4,12 +4,14 @@
 #include "Core/Rollback/OnlineMatch.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <map>
 #include <memory>
@@ -24,6 +26,7 @@
 
 #include <fmt/format.h>
 #include <picojson.h>
+#include <xxh3.h>
 
 #ifdef __APPLE__
 #include <sys/clonefile.h>
@@ -32,11 +35,14 @@
 #include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
 #include "Common/HookableEvent.h"
+#include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
 #include "Common/Timer.h"
 #include "AudioCommon/AudioCommon.h"
+#include "VideoCommon/Present.h"
+#include "VideoCommon/Statistics.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -46,7 +52,11 @@
 #include "Core/IOS/FS/HostBackend/FS.h"
 #include "Core/IOS/IOS.h"
 #include "Core/Orca/Engine/GuestMemory.h"
+#include "Core/Orca/Games/Brawl/BrawlStages.h"
+#include "Core/Orca/Games/Brawl/NameTags.h"
+#include "Core/Orca/Games/Brawl/RankedSet.h"
 #include "Core/Orca/Games/Brawl/ReplayCapture.h"
+#include "Core/Orca/Games/Brawl/ResultsSave.h"
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Perf.h"
 #include "Core/Orca/Profile.h"
@@ -66,10 +76,15 @@
 #include "Core/Orca/UX/SetEnd.h"
 #include "Core/Orca/UX/UX.h"
 #include "Core/PowerPC/JitInterface.h"
+#include "Core/Rollback/Diag.h"
+#include "Core/Rollback/GameplayRegion.h"
 #include "Core/Rollback/Harness.h"
+#include "Core/Rollback/MatchSync.h"
 #include "Core/Rollback/ReplayStream.h"
 #include "Core/Rollback/Rollback.h"
 #include "Core/Rollback/SessionPort.h"
+#include "Core/Rollback/SoundDiag.h"
+#include "Core/Rollback/TakeOver.h"
 #include "Core/System.h"
 #include "Core/WiiRoot.h"
 #include "VideoCommon/OnScreenDisplay.h"
@@ -140,12 +155,61 @@ struct Arrival
   int lead = -1;
 };
 
+// The ports of players who left after game set (TakeOver.h): the state at the newest frames, kept by
+// frame so a re-run frame starts from the frame before it.
+struct TakeOverTrack
+{
+  static constexpr std::size_t KEPT = 64;  // more than any rollback goes back
+  std::map<int, TakeOver::State> states;
+  u32 taken = 0;        // the seats played on for someone in the newest frame served
+  int last_taken = -1;  // the newest frame with any
+  // Local menus: the player is back in the room and their pads of the results screen arrive.
+  bool peer_on_results = false;
+  u32 said_taken = 0;
+  int said_source = -1;
+  bool said_results = false;
+
+  TakeOver::State At(int frame) const
+  {
+    const auto it = states.find(frame);
+    return it == states.end() ? TakeOver::State{} : it->second;
+  }
+  Pads Serve(int frame, const Pads& raw);
+};
+
+// What a session's pads go through on their way to the game: every frame it runs or re-runs.
+class ServedPort final : public Orca::Net::Game
+{
+public:
+  ServedPort(RingPort& port, TakeOverTrack& track) : m_port(port), m_track(track) {}
+  bool Save(int frame) override { return m_port.Save(frame); }
+  bool Load(int frame) override { return m_port.Load(frame); }
+  void SetPads(int frame, const Pads& pads) override
+  {
+    m_port.SetPads(frame, m_track.Serve(frame, pads));
+  }
+  void SetResimulating(bool resimulating) override { m_port.SetResimulating(resimulating); }
+  void SetFinalResimFrame(bool final_frame) override { m_port.SetFinalResimFrame(final_frame); }
+  std::optional<u64> SnapshotChecksum(int frame) override { return m_port.SnapshotChecksum(frame); }
+  void ResetPacing() override { m_port.ResetPacing(); }
+  void SetSpeedScale(double scale) override { m_port.SetSpeedScale(scale); }
+  double SaveMs() const override { return m_port.SaveMs(); }
+  double NowMs() const override { return m_port.NowMs(); }
+  const RingPort* Port() const { return &m_port; }
+
+private:
+  RingPort& m_port;
+  TakeOverTrack& m_track;
+};
+
 struct Match
 {
   bool started = false;
   bool finished = false;
   bool stale = false;
   std::unique_ptr<RingPort> port;
+  TakeOverTrack take_over;
+  std::unique_ptr<ServedPort> served;  // the session's game: before it, so it outlives it
   std::unique_ptr<Orca::Net::Session> session;
   std::unique_ptr<Orca::Net::KeyframeStore> store;
   bool joining = false;
@@ -164,6 +228,9 @@ struct Match
   double keyframe_capture_ms = 0;
   bool keyframe_wanted = false;
   int recovery_keyframe_from = -1;
+  // Nobody joins from an earlier frame: the session's log lacks the ports played on for players who
+  // left after game set (TakeOver.h). -1: none.
+  int joinable_from = -1;
   int header_waited = 0;
   std::map<int, Arrival> waiting;
   std::map<int, Arrival> menu_waiting;
@@ -261,6 +328,9 @@ struct Match
   std::unique_ptr<QueueImage> queue_image;
   std::unique_ptr<QueueImage> before_join;
   bool want_queue_image = false;
+  // This player left the room (Leave): their own game comes back at once (HoldsQueueImage).
+  bool leave_chosen = false;
+  bool queue_image_held = false;
   bool ranked_fought = false;
 
   std::optional<u8> fresh_pending;
@@ -301,9 +371,239 @@ struct Match
   u16 set_over_buttons = 0xFFFF;
   std::unique_ptr<ReplayStream::Writer> replay_out;
   std::unique_ptr<ReplayStream::Player> replay_play;
+
+  // Local menus (Orca::LocalMenus(); roadmap step 3, the "Local menus" section below).
+  struct LocalMenus
+  {
+    enum class Phase
+    {
+      Menus,      // no fight: each PC in its own menus, the other's port fed from its pad stream
+      Entered,    // the fight scene is loading; the barrier stands at its first simulated frame
+      Countdown,  // past the barrier: fixed input until the session's first frame
+      Running,    // the fight's session
+      Refused,    // this fight is not played together (the reason was logged and shown)
+    };
+    Phase phase = Phase::Menus;
+    int peer_seat = -1;
+    std::string peer_name;
+    u32 fight = 0;       // the fight's number with this peer: the sync messages' match number
+    u32 seed = 0;        // the fight's seed (the host's)
+    // The number both PCs put in the ranked set block for the fight's start, in place of each
+    // PC's own frame count: the host's frame at the fight's entry, sent with its setup.
+    u32 fight_id = 0;
+    // The same number, kept after the fight scene is left (the result is read on the results
+    // screen); zero from a fight's entry until its number is known.
+    u32 report_id = 0;
+  // The fight's last session frame, the same number on both PCs. A result read off the results
+  // screen is reported with it: the screen itself comes up at each PC's own frame, a frame apart
+  // in 4 of 13 fights (runs 150440 and 151256: "f" 7891 here, 7890 there).
+  int report_end = 0;
+    // The first frame of this fight's session (-1 from a fight's entry until its session starts):
+    // the frame a partial replay's recording must have reached to be this fight's.
+    int session_first = -1;
+    std::string why;     // Refused: the reason
+    // The other player's pads outside fights, in the order they were read on their PC.
+    struct RemotePad
+    {
+      u32 serial = 0;     // their count of scene entries
+      std::string scene;  // their scene when the pad was read
+      u32 index = 0;      // the frame of that scene it was read in, counted from the scene's first
+      Pad pad{};
+    };
+    std::deque<RemotePad> remote;
+    Pad remote_last{};
+    // This PC's scene, tracked on every frame outside fights, with or without the other player
+    // (kept when they arrive or leave): its name, the count of entries, the frame within it.
+    std::string scene;
+    u32 scene_serial = 0;
+    u32 scene_frame = 0;
+    // Their pads play at the scene frame they were read in, never earlier (run 053705: played
+    // early, their presses fell in this PC's scene fade-in and were lost). `align` is taken off
+    // their frame numbers for the entry `align_serial` when they were in the scene long before.
+    u32 align_serial = 0xffffffff;
+    s64 align = 0;
+    u64 pads_early = 0;
+    std::vector<Pad> outbox;
+    u32 outbox_index = 0;  // the scene frame of the outbox's first pad
+    std::vector<Orca::Net::SyncMessage> inbox;  // every message that is not a pad
+    u64 pads_sent = 0, pads_received = 0, pads_used = 0, pads_starved = 0, pads_idle_skipped = 0,
+        pads_scene_dropped = 0, pads_ahead = 0, pad_messages = 0, pad_send_failed = 0;
+    u64 menu_frames = 0;
+    u32 fights_played = 0, fights_refused = 0;
+    // Stage 3d slice 2: the other PC's last scene change (from their "scene" message), cleared
+    // when this PC changes scene itself; whether they have left their stage select for the
+    // fight, and with which stage.
+    std::string peer_from, peer_to;
+    bool peer_fight_bound = false;
+    u16 peer_stage = 0;
+    u8 peer_variant = 0;
+    Clock::time_point peer_bound_at{};
+    // Frames in a row with none of their pads left for this PC's scene.
+    u32 no_pads_frames = 0;
+    u32 follow_hold = 0;
+    u32 follows = 0, follows_failed = 0;
+    // Following out of the stage select: A is pressed for them (LmSoloPads) until the game
+    // takes a stage, which is then made theirs.
+    bool follow_press = false;
+    u32 follow_press_frames = 0;
+    bool follow_stage_written = false;
+    // Stage 3d slice 3 (lock-in): this PC's own panel as last read on the character select (sent
+    // with the "scene" message that leaves it), and the other player's own from theirs.
+    MatchSync::CssPanel own_panel, peer_panel;
+    u32 panel_writes = 0;
+    // Stage 3d-5. When anything of theirs was last heard (they send pads on every menu frame),
+    // and whether their silence has been said.
+    Clock::time_point last_heard{};
+    // Nothing of theirs counts as silence before their first message: their game sends none
+    // until it is in its own menus (runs 132538/134349: 5-8 s after every arrival).
+    bool heard_any = false;
+    // The idle limit was reached: this game leaves the room at the loop's next command step (a
+    // leave request goes through the app, and a game without the app never takes it).
+    bool idle_leave = false;
+    bool silent = false;
+    Clock::time_point silent_since{}, silent_shown{};
+    u32 silences = 0;
+    // This player's last input in the menus with the other player in the room (the idle limit).
+    Clock::time_point own_active{};
+    bool idle_warned = false;
+    // This player's saved tags and controls as last sent to the other PC, and theirs waiting for
+    // this PC to be back in its menus.
+    bool controls_sent_once = false;
+    std::vector<u8> controls_sent;
+    std::optional<std::vector<u8>> peer_controls_pending;
+    u32 controls_sends = 0, controls_taken = 0;
+  };
+  LocalMenus lm;
+  // The last loop top saw the fight scene (current or queued). Outside `lm`: a player arriving
+  // in the middle of this PC's own fight must not look like a fight's start.
+  bool lm_fight_scene = false;
+  // The start a game decided at game set was reported with: what comes later of it goes by the same
+  // number (outside `lm`: the other player may have left since). -1: none.
+  int decided_start = -1;
+  // The last loop top was in the fight scene itself.
+  bool lm_in_match = false;
+  // Stage 3d: this PC's own rules, held while the host's stand in their place for a fight; put
+  // back when the fight scene ends (outside `lm`: the other player may leave in the fight).
+  std::vector<u8> lm_own_rule;
 };
 
 int s_desyncs = 0;
+
+// Desync blocks (ORCA_DESYNC_BLOCKS=<file>; test runs): where the session checks a frame by a
+// whole-memory checksum (before the first fight, outside one), keep a hash of every 64 KiB block of
+// MEM1 and MEM2 at the last few checked frames (60 apart, as the session checks them; a re-run
+// records over its frame). On a desync both PCs write them with the game's heaps and the sound
+// memory as named ranges, so comparing the two files names the memory that differed
+// (summarize-phase0.ps1). About 88 MB hashed once a second, only in those menus.
+constexpr std::size_t DESYNC_BLOCK = 64 * 1024;
+constexpr std::size_t DESYNC_FRAMES_KEPT = 10;
+constexpr int DESYNC_EVERY = 60;
+struct BlockFrame
+{
+  int frame = 0;
+  std::vector<u64> mem1, mem2;
+};
+std::deque<BlockFrame> s_block_frames;
+bool s_desync_reported = false;
+// FightEndBlocks wrote this match's set blocks (cleared by the match-end stats line).
+bool s_fight_end_blocks = false;
+
+const std::string& DesyncBlocksPath()
+{
+  static const std::string path = Orca::GetEnv("ORCA_DESYNC_BLOCKS");
+  return path;
+}
+
+std::vector<u64> BlockHashes(const u8* data, std::size_t size)
+{
+  std::vector<u64> hashes;
+  if (!data)
+    return hashes;
+  hashes.reserve(size / DESYNC_BLOCK + 1);
+  for (std::size_t at = 0; at < size; at += DESYNC_BLOCK)
+    hashes.push_back(XXH3_64bits(data + at, std::min(DESYNC_BLOCK, size - at)));
+  return hashes;
+}
+
+void RecordDesyncBlocks(Core::System& system, int frame)
+{
+  if (DesyncBlocksPath().empty() || frame % DESYNC_EVERY != 0 || RegionMatchPlayed() ||
+      SoundDiag::Active())
+  {
+    return;
+  }
+  while (!s_block_frames.empty() && s_block_frames.back().frame >= frame)
+    s_block_frames.pop_back();
+  auto& memory = system.GetMemory();
+  BlockFrame record;
+  record.frame = frame;
+  record.mem1 = BlockHashes(memory.GetRAM(), memory.GetRamSize());
+  record.mem2 = BlockHashes(memory.GetEXRAM(), memory.GetEXRAM() ? memory.GetExRamSize() : 0);
+  s_block_frames.push_back(std::move(record));
+  while (s_block_frames.size() > DESYNC_FRAMES_KEPT)
+    s_block_frames.pop_front();
+}
+
+// A desync (or a failed drop-in check): the sound side to the log, and the blocks to the file.
+// Also at a match's end with no desync reported (why "match end, ..."): the two PCs' set blocks
+// can then be compared even when the checksum's fields never differed.
+// guest = false: emulation may have stopped (run 085702: reading the game's memory then crashed
+// every copy), so nothing here reads it; the file has no heap map and no sound ranges.
+void ReportDesync(Core::System& system, const std::string& why, bool guest = true)
+{
+  if (std::exchange(s_desync_reported, true))
+    return;
+  std::string path = DesyncBlocksPath();
+  if (!guest && path.empty())
+    return;
+  // ORCA_DESYNC_BLOCKS=auto (a game started from the desktop app, where nothing names a file):
+  // a new file in this copy's Logs folder for every report, so a second fight of one session
+  // doesn't write over the first. The log line below gives the name.
+  if (path == "auto")
+  {
+    static const long long started = static_cast<long long>(std::time(nullptr));
+    static int count = 0;
+    path = fmt::format("{}set-blocks-{}-{}.txt", File::GetUserPath(D_LOGS_IDX), started, ++count);
+  }
+  const std::vector<SoundDiag::NamedRange> ranges =
+      guest ? SoundDiag::DesyncReport(system.GetMemory()) : std::vector<SoundDiag::NamedRange>{};
+  if (path.empty())
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Desync report ({}): no memory blocks (ORCA_DESYNC_BLOCKS not set)",
+                   why);
+    return;
+  }
+  File::IOFile file(path, "w");
+  if (!file)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Desync report ({}): couldn't write {}", why, path);
+    return;
+  }
+  std::string text = fmt::format("why {}\nblock {}\nheaps {}\n", why, DESYNC_BLOCK,
+                                 guest ? Harness::HeapMap(system) : std::string());
+  for (const SoundDiag::NamedRange& r : ranges)
+    text += fmt::format("range {:08x} {:x} {}\n", r.address, r.size, r.name);
+  for (const BlockFrame& f : s_block_frames)
+  {
+    for (const auto& [name, hashes] : {std::pair{"mem1", &f.mem1}, std::pair{"mem2", &f.mem2}})
+    {
+      text += fmt::format("frame {} {}", f.frame, name);
+      for (const u64 h : *hashes)
+        text += fmt::format(" {:016x}", h);
+      text += '\n';
+    }
+  }
+  // In a fight: the rollback set's blocks (Rollback::SetBlocksText), same line format.
+  text += Rollback::SetBlocksText();
+  file.WriteString(text);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Desync report ({}): memory blocks of the last {} checked frames ({}-{}) and "
+                 "rollback set blocks of {} in-fight frames written to {}",
+                 why, s_block_frames.size(),
+                 s_block_frames.empty() ? -1 : s_block_frames.front().frame,
+                 s_block_frames.empty() ? -1 : s_block_frames.back().frame,
+                 Rollback::SetBlockFrames(), path);
+}
 
 void ReplayFrameHook(Core::System& system, Match& match, int frame, bool resimulating,
                      const std::vector<Orca::Events::PortInfo>& ports, bool read_own,
@@ -312,7 +612,20 @@ void ReplayFrameHook(Core::System& system, Match& match, int frame, bool resimul
   auto& replay = match.replay;
   if (restored)
     replay.checksums.erase(replay.checksums.lower_bound(frame), replay.checksums.end());
+  // The replay feed sends a record once its frame can no longer be re-run.
+  Orca::UX::ReplayCapture::SetFinalEnd(
+      match.session ? std::min(frame + 1, match.session->FinalFrame()) : frame + 1);
+  // The feed's struggle rules read these totals on the room thread.
+  if (match.session && !resimulating)
+  {
+    const Orca::Net::Stats& stats = match.session->GetStats();
+    Orca::UX::ReplayCapture::SetHealth(
+        {stats.rollbacks, stats.resimulated_frames, stats.stalls, stats.hitches});
+  }
+  if (!resimulating)
+    Orca::Online::TestChatFrame(frame);
   on_frame(frame, resimulating, ports, read_own);
+  RecordDesyncBlocks(system, frame);
   if (frame % 60 == 0 && replay.first_frame >= 0)
   {
     auto& memory = system.GetMemory();
@@ -342,6 +655,7 @@ void SetNames(Match& match, const Orca::Net::KeyframeInfo& from_host);
 void RefreshOwnValues(Match& match, int frame);
 std::vector<Orca::Events::PortInfo> PortsAt(Match& match, int frame);
 void Leave(Match& match);
+bool HoldsQueueImage(const Match& match);
 void JoinInPlay(Match& match, const std::string& code, bool keep_room = false);
 
 Match& TheMatch()
@@ -511,6 +825,32 @@ int s_auto_reduction = [] {
   const int value = env && *env ? std::atoi(env) : AUTO_DELAY_REDUCTION;
   return value >= 2 && value <= 4 ? value : AUTO_DELAY_REDUCTION;
 }();
+// The misprediction test's switches (Orca::Net::TestHooks; PORT_GUIDE roadmap step 2), set once
+// from the environment. Both copies of a test get the same values; the seat masks say which copy
+// each applies to.
+//   ORCA_TEST_NO_PREDICTION=<seat mask>          that copy never guesses, so never rolls back
+//   ORCA_TEST_MISPREDICT=<frames>[,<seat mask>]  that copy guesses from an input this much older
+const Orca::Net::TestHooks s_test_hooks = [] {
+  Orca::Net::TestHooks hooks;
+  if (const char* env = std::getenv("ORCA_TEST_NO_PREDICTION"); env && *env)
+    hooks.no_prediction_seats = static_cast<unsigned>(std::strtoul(env, nullptr, 0)) & 0xFu;
+  if (const char* env = std::getenv("ORCA_TEST_MISPREDICT"); env && *env)
+  {
+    char* end = nullptr;
+    hooks.mispredict_frames = std::clamp(static_cast<int>(std::strtol(env, &end, 10)), 0, 60);
+    hooks.mispredict_seats =
+        end && *end == ',' ? static_cast<unsigned>(std::strtoul(end + 1, nullptr, 0)) & 0xFu : 0xFu;
+    if (hooks.mispredict_frames == 0)
+      hooks.mispredict_seats = 0;
+  }
+  Orca::Net::SetTestHooks(hooks);
+  return hooks;
+}();
+bool TestHooksOn()
+{
+  return s_test_hooks.no_prediction_seats != 0 || s_test_hooks.mispredict_frames > 0;
+}
+
 std::vector<int> s_auto_round_trips;
 bool s_auto_decided = false;
 std::optional<int> s_auto_own_ping;
@@ -637,7 +977,15 @@ void DecideAutoDelay(int ping, bool shared, const char* source = nullptr)
                  source ? source : shared ? "agreed with the other players" : "this side's only",
                  s_auto_floor, s_auto_reduction);
   if (Orca::Online::ChosenDelay() == frames && !s_pending_delay)
+  {
+    // The player's own number was the same: only whose it is changes.
+    if (!Orca::Online::ChosenDelayIsAutomatic())
+    {
+      Orca::Online::SetChosenDelay(frames, true);
+      NOTICE_LOG_FMT(ROLLBACK, "Subspace: input delay stays {}, now the automatic one", frames);
+    }
     return;
+  }
   s_auto_target = frames;
 }
 
@@ -993,6 +1341,8 @@ void UpdateEarlyRead(Match& match)
 void ResetAutoDelay()
 {
   LogPcSpeed("at the end of the session");
+  // Safety net: any match totals no other ending wrote.
+  Rollback::Diag::CostReport("end of the session");
   s_early_fight_seen = false;
   s_early_logged = false;
   s_start_ping_ms.reset();
@@ -1050,7 +1400,7 @@ void TakeLobbyDelay(const Match& match)
   {
     if (next > s_pending_delay->at)
     {
-      WARN_LOG_FMT(ROLLBACK, "Subspace: input delay {} heard {} frames after frame {}",
+      NOTICE_LOG_FMT(ROLLBACK, "Subspace: input delay {} heard {} frames after frame {}",
                    s_pending_delay->frames, next - s_pending_delay->at, s_pending_delay->at);
     }
     Orca::Online::SetChosenDelay(s_pending_delay->frames, s_pending_delay->automatic);
@@ -1209,8 +1559,29 @@ Orca::Net::Config SessionConfig()
   config.snapshot_every = Orca::TestSnapshotEvery();
   config.fixed_delay = ChosenDelay();
   config.smooth_time_sync = true;
-  static const bool late_off = Orca::GetEnv("ORCA_LATE_INPUT") == "0";
-  config.late_local_sample = !late_off && !Rollback::ViBoundaryActive();
+  // Where the local controller is read. With the screen-refresh boundary: early, a fixed time
+  // into the frame. With the old hook boundary: late, at the screen refresh. Gameplay-only
+  // rollback's loop-top boundary fell to "late" because it turns the screen-refresh boundary
+  // off, and its pads then came unevenly (runs 135535/140902, same matches: 0.1-1.3% of pads
+  // under half a frame after the last with the mode off, 7.7-10% with it on; a frame that
+  // re-runs frames first reads late, the next on time). It reads early now.
+  // ORCA_LATE_INPUT=0: never late. ORCA_LATE_INPUT=1: late in gameplay-only rollback too (the
+  // behaviour before this change), for comparing.
+  static const std::string late_env = Orca::GetEnv("ORCA_LATE_INPUT");
+  const bool late_off = late_env == "0";
+  const bool gameplay = Rollback::GameplayLoopTop();
+  config.late_local_sample =
+      !late_off && !Rollback::ViBoundaryActive() && (!gameplay || late_env == "1");
+  static bool s_said = false;
+  if (!std::exchange(s_said, true))
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Subspace: local controller read: {} (screen-refresh boundary {}, gameplay-only "
+                   "loop top {}, ORCA_LATE_INPUT '{}')",
+                   config.late_local_sample ? "late, at the screen refresh" :
+                                              "early, a fixed time into the frame",
+                   Rollback::ViBoundaryActive() ? "on" : "off", gameplay ? "on" : "off", late_env);
+  }
   return config;
 }
 
@@ -1345,7 +1716,7 @@ void StepTail(Match& match, int frame)
     return;
   if (fresh.kind == FreshKind::Menu && fresh.css_streak < FRESH_CSS_SETTLE)
   {
-    WARN_LOG_FMT(ROLLBACK, "Drop-in: the fresh start's tail found no character select in {} "
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the fresh start's tail found no character select in {} "
                            "frames; it ends at frame {}",
                  FRESH_TAIL_LIMIT, frame);
   }
@@ -1377,6 +1748,125 @@ void StepUnseen(Match& match)
   ++fresh.unseen_frames;
   if (!FreshUnseen(fresh.queue, fresh.unseen_frames))
     ShowFresh(match, "its unseen frames ran out");
+}
+
+// Local menus (the section before Boundary).
+bool LocalMenusOn();
+void LmSoloPads(Match& match, int frame, Pads* pads);
+
+// The game as the frame about to run begins (on a re-run: as loaded). Reads only.
+std::pair<TakeOver::Scene, bool> TakeOverScene()
+{
+  auto& memory = Core::System::GetInstance().GetMemory();
+  if (!memory.IsInitialized())
+    return {TakeOver::Scene::Other, false};
+  const std::string name = Region::ReadSceneState(memory).name;
+  if (name == "scMelee")
+    return {TakeOver::Scene::Fight, Region::ReadMatchEnd(memory).game_set};
+  return {name == "scMemoryChange" ? TakeOver::Scene::Between :
+          name == "scVsResult"     ? TakeOver::Scene::Results :
+                                     TakeOver::Scene::Other,
+          false};
+}
+
+std::string SeatPorts(u32 seats)
+{
+  std::string text;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+  {
+    if (seats & (1u << seat))
+      text += fmt::format("{}{}", text.empty() ? "" : ", ", Orca::Online::SeatPort(seat) + 1);
+  }
+  return text;
+}
+
+Pads TakeOverTrack::Serve(int frame, const Pads& raw)
+{
+  // Everything as before game set decided anything (the A/B switch).
+  if (Orca::UX::EarlyResultsOff())
+    return raw;
+  // An earlier frame than the newest: it, and all after it, run again.
+  states.erase(states.lower_bound(frame), states.end());
+  if (states.empty())
+    last_taken = -1;
+  const TakeOver::State before = states.empty() ? TakeOver::State{} : states.rbegin()->second;
+  const auto [scene, game_set] = TakeOverScene();
+  const TakeOver::State state = TakeOver::Next(before, scene, game_set, raw);
+  states[frame] = state;
+  while (states.size() > KEPT)
+    states.erase(states.begin());
+  taken = TakeOver::Taken(state, raw);
+  if (taken != 0)
+    last_taken = std::max(last_taken, frame);
+  if (state.phase == TakeOver::Phase::None)
+    peer_on_results = false;
+
+  const bool results = state.phase == TakeOver::Phase::Results;
+  const int source = taken == 0 ? -1 : TakeOver::Source(raw);
+  if (const u32 ended = said_taken & ~taken; ended != 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Take-over: port {} no longer played on from frame {}: {}",
+                   SeatPorts(ended), frame,
+                   (TakeOver::Plugged(raw) & ended) == ended ? "its player is back" :
+                   TakeOver::Plugged(raw) == 0               ? "no player is left here" :
+                   state.phase == TakeOver::Phase::None ? "the results screen or the fight was left" :
+                                                          "a re-run frame has it otherwise");
+  }
+  if (const u32 begun = taken & ~said_taken; begun != 0)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Take-over: port {} played on from frame {}: its player left after game set; {}",
+                   SeatPorts(begun), frame,
+                   results ? "on the results screen" :
+                   state.phase == TakeOver::Phase::SuddenDeath ?
+                             "at rest until the results screen (a sudden death is on)" :
+                             "at rest until the results screen");
+  }
+  if (taken != 0 && results &&
+      (!said_results || source != said_source || (taken & ~said_taken) != 0))
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Take-over: port {} on the results screen from frame {}: A, Start and the main "
+                   "stick copied from port {}, nothing else",
+                   SeatPorts(taken), frame, Orca::Online::SeatPort(source) + 1);
+  }
+  said_taken = taken;
+  said_source = source;
+  said_results = taken != 0 && results;
+  return TakeOver::Apply(state, raw);
+}
+
+// The game a new session gets (match.port must exist).
+Orca::Net::Game& SessionGame(Match& match)
+{
+  if (!match.served || match.served->Port() != match.port.get())
+    match.served = std::make_unique<ServedPort>(*match.port, match.take_over);
+  return *match.served;
+}
+
+// A game decided at game set and still on its way to the results screen is followed past a
+// NoteResync that leaves the frames running on (the session's end). Call it before the next frame.
+void KeepDecided()
+{
+  if (Orca::UX::Tracker().DecidedGame())
+    Orca::UX::Tracker().Adopt(Orca::Events::Resyncs());
+}
+
+// Local menus: a player who came back is in their own menus, not on this PC's results screen, where
+// their port would wait for them for good. It stays played on until pads of that screen come in.
+void LmTakeOver(Match& match, Pads* pads)
+{
+  auto& track = match.take_over;
+  const int seat = match.lm.peer_seat;
+  if (!LocalMenusOn() || seat < 0 || track.taken == 0 || (track.taken & (1u << seat)) == 0)
+    return;
+  if (!track.peer_on_results)
+  {
+    track.peer_on_results = std::ranges::any_of(
+        match.lm.remote, [](const auto& remote) { return remote.scene == "scVsResult"; });
+  }
+  if (!track.peer_on_results)
+    (*pads)[seat] = Orca::Net::UNPLUGGED_PAD;
 }
 
 void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
@@ -1419,6 +1909,15 @@ void RunSolo(Match& match, const std::function<Pad(int)>& local_pad)
         co_pad[0] &= static_cast<u8>(~(PAD_BUTTON_START >> 8));
       pads[seat] = match.fresh ? Pad{} : co_pad;
     }
+    // Local menus: the other player's port from their pad stream, this player's pad sent on.
+    if (LocalMenusOn())
+      LmSoloPads(match, frame, &pads);
+    if (!match.fresh)
+    {
+      LmTakeOver(match, &pads);
+      // Into the log as served: whoever joins from it plays the same pads.
+      pads = match.take_over.Serve(frame, pads);
+    }
   }
   match.port->SetPads(frame, pads);
   match.log.push_back(pads);
@@ -1447,7 +1946,10 @@ void DropFriends(Match& match, const std::string& reason, bool announce = true)
   match.plugging.clear();
   Orca::Online::SetOpponentPlugged(false);
   if (reason == "desync")
+  {
     Orca::Online::ReportDesync();
+    ReportDesync(Core::System::GetInstance(), "a friend's game desynced");
+  }
   if (announce)
   {
     Orca::Status::State("friend-left " + reason);
@@ -1456,11 +1958,38 @@ void DropFriends(Match& match, const std::string& reason, bool announce = true)
 }
 
 void ConfirmResults(Match& match);
+// Partial replays (2026-12-22; partial-replay-plan.txt, "CORRECTED PLAN"). A counted game that
+// will not finish on this PC is cut here: the part every PC confirmed is written as a replay
+// (ReplayCapture::WritePartial). Called by the abnormal ends only, before the session goes; a
+// normal end (GoSolo for a finished local-menus fight, "no friends left", a queue move) never
+// calls it. `sync`: write on this thread (the shutdown path).
+void CutReplay(Match& match, const char* why, const char* caller, bool sync = false);
+// The first frame not confirmed by every PC, read from the live session (match.session must
+// exist): never past a frame a player of the open game was unplugged at.
+int ReplayBound(const Match& match);
+// This PC's own frame the open counted game began at (the frame its recording must have reached),
+// -1 when it is not known as a frame; `open`: whether a counted game is open at all.
+int OpenGameFrame(const Match& match, bool* open);
+void LmEndFight(Match& match, const std::string& why, bool keep_result);
 
 void GoSolo(Match& match, const char* why, const char* state = "playing")
 {
   ConfirmResults(match);
+  // Partial replays: the bound is kept on the recording take while the session still exists, so
+  // a later cut with no session never counts the frames played alone from here on. Only the open
+  // counted game's own take is stamped.
+  {
+    bool game_open = false;
+    const int game_frame = OpenGameFrame(match, &game_open);
+    Orca::UX::ReplayCapture::NoteSessionBound(ReplayBound(match), match.running, why, game_open,
+                                              game_frame);
+  }
+  if (Orca::UX::Tracker().DecidedGame())
+    Orca::UX::ReplayCapture::FlushDecided(ReplayBound(match), why, false);
   Orca::Events::NoteResync();
+  KeepDecided();
+  if (match.take_over.last_taken >= 0)
+    match.joinable_from = match.running + 1;
   match.log = match.session->TakeLog(&match.log_base);
   for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
   {
@@ -1471,6 +2000,9 @@ void GoSolo(Match& match, const char* why, const char* state = "playing")
   Orca::Net::Stats stats = match.session->GetStats();
   NOTICE_LOG_FMT(ROLLBACK, "Drop-in: back to solo play at frame {} ({}): {} rollbacks, {} checksums matched",
                  match.running + 1, why, stats.rollbacks, stats.checksums_matched);
+  // The other player left: the match's cost report is written here (a report already written by
+  // LogStats, e.g. "host left", leaves nothing to write).
+  Rollback::Diag::CostReport(fmt::format("back to solo play ({})", why).c_str());
   match.session.reset();
   Orca::Online::SetSessionActive(false);
   match.plugging.clear();
@@ -1590,11 +2122,16 @@ std::pair<Orca::Engine::Mode, u8> WantedRulesMode(const Match& match)
 {
   using Orca::Engine::Mode;
   namespace MB = Orca::Engine;
-  if (match.joining)
+  // Local menus (stage 3d-3): every PC runs its own menus, so every seated player's game holds
+  // the room's header, not only the host's (the joiner no longer gets it in the host's memory).
+  // It is the same on every PC: the mode and flags are the room's, the coin and room number come
+  // from the room's code.
+  const bool local_menus = LocalMenusOn() && match.local_seat >= 0;
+  if (match.joining && !local_menus)
     return {Mode::None, 0};
   const auto [mode, flags] = RoomRules(!Orca::Online::RoomEnded());
   if (mode != Mode::None &&
-      (match.local_seat == 0 ||
+      (match.local_seat == 0 || local_menus ||
        ((match.linger_until || Orca::Online::SetOver()) && mode == Mode::Ranked)))
   {
     return {mode, flags};
@@ -1615,7 +2152,7 @@ void UpdateWanted(const Match& match)
                     (flags & Orca::Engine::FLAG_SOLO) == 0;
   if (Orca::UX::Game().Header().SetWanted(mode, flags, room ? Orca::Online::Code() : std::string()))
   {
-    DEBUG_LOG_FMT(ROLLBACK, "Online rules: header {} flags {:#04x} wanted from frame {}",
+    NOTICE_LOG_FMT(ROLLBACK, "Online rules: header {} flags {:#04x} wanted from frame {}",
                   static_cast<int>(mode), flags, match.running + 1);
   }
 }
@@ -1645,7 +2182,7 @@ bool SoloQuiet(const Match& match)
 
 void FailHeaderWait(Match& match)
 {
-  WARN_LOG_FMT(ROLLBACK,
+  NOTICE_LOG_FMT(ROLLBACK,
                "Online rules: room {}: this game's header isn't the room's after {} boundaries "
                "with the opponent waiting, frame {}: leaving (mismatch)",
                Orca::Online::Code(), HEADER_FAIL_BOUNDARIES, match.running + 1);
@@ -1738,7 +2275,7 @@ void KeepRoomOpen(Match& match, Clock::time_point now = Clock::now())
     return;
   if (match.reopen_pending)
   {
-    if (now < *match.reopen_pending)
+    if (now < *match.reopen_pending || HoldsQueueImage(match))
       return;
     match.reopen_pending.reset();
     Orca::Online::StartRoom("", false);
@@ -1885,6 +2422,7 @@ void BecomeSolo(Match& match, const char* why, const char* state, bool own_boot 
   }
   else
   {
+    KeepDecided();
     match.log.clear();
     match.log_base = match.running + 1;
     ClearQueuedLocal(match);
@@ -2025,7 +2563,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
     {
       if (event.seat <= 0 || event.seat >= Orca::Net::MAX_SEATS || event.host)
       {
-        WARN_LOG_FMT(ROLLBACK, "Drop-in: ignoring a player at seat {}{}", event.seat + 1,
+        NOTICE_LOG_FMT(ROLLBACK, "Drop-in: ignoring a player at seat {}{}", event.seat + 1,
                      event.host ? " that says it hosts" : "");
         continue;
       }
@@ -2254,8 +2792,21 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
   });
   const bool was_fight_holding = match.fight_holding;
   match.fight_holding = FightJoinHeld(fight);
+  // A port is played on for someone who left after game set. A joiner replays the session's own
+  // pads, which don't have that: under a session they wait until the results screen is left, and
+  // start from a frame after it.
+  const bool taken_over = match.take_over.taken != 0;
+  if (match.session && match.take_over.last_taken >= 0)
+    match.joinable_from = std::max(match.joinable_from, match.take_over.last_taken + 1);
+  // The frame count went back (a fresh start): those frames are gone.
+  if (match.joinable_from > match.running + 1)
+    match.joinable_from = -1;
+  if (match.keyframe && match.keyframe->frame < match.joinable_from && !match.waiting.empty())
+    match.keyframe_wanted = true;
+  const int keyframe_from = std::max(match.recovery_keyframe_from, match.joinable_from);
   const bool hold = !match.waiting.empty() &&
-      (Orca::UX::Game().Read().DropInHeld() || !batch_ready || match.fight_holding);
+      (Orca::UX::Game().Read().DropInHeld() || !batch_ready || match.fight_holding ||
+       (match.session && taken_over));
   const bool notice_hold = hold || !match.menu_waiting.empty();
   if (notice_hold != match.holding ||
       (notice_hold && was_fight_holding != match.fight_holding))
@@ -2366,16 +2917,16 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
 
   const int next = match.running + 1;
   const bool usable = match.keyframe && match.keyframe_generation == generation;
-  const bool fresh = usable && match.keyframe->frame >= match.recovery_keyframe_from &&
+  const bool fresh = usable && match.keyframe->frame >= keyframe_from &&
                      next - match.keyframe->frame <= KEYFRAME_FRESH_FRAMES;
   bool capture_failed = false;
   const auto capture = ChooseJoinCapture(match.session.get(), match.doubles, next,
-      std::max(match.replay.first_frame + 1, match.recovery_keyframe_from));
+      std::max(match.replay.first_frame + 1, keyframe_from));
   if (match.keyframe_wanted && !match.job && match.store && header_ready)
   {
     if (fresh)
       match.keyframe_wanted = false;
-    else if (next >= FirstKeyframeFrame() && next >= match.recovery_keyframe_from &&
+    else if (next >= FirstKeyframeFrame() && next >= keyframe_from &&
              OriginReady(match) && next > match.replay.first_frame &&
              !match.fresh && capture)
     {
@@ -2393,15 +2944,26 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
     }
   }
   if (!match.store && !match.waiting.empty())
-    WARN_LOG_FMT(ROLLBACK, "Drop-in: no keyframe store: a friend can't join yet");
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: no keyframe store: a friend can't join yet");
 
   if (!match.keyframe || match.waiting.empty() || match.job || s_pausing ||
       (capture_failed && !match.session) || !header_ready || !usable)
   {
     return;
   }
-  if (match.keyframe->frame < match.recovery_keyframe_from)
+  if (match.keyframe->frame < keyframe_from)
     return;
+  // Playing alone the log has the pads as served, so a joiner comes to the same take-over by
+  // itself, once it has replayed one such frame after game set or on the results screen.
+  if (!match.session && taken_over)
+  {
+    const TakeOver::Phase phase = match.take_over.At(match.running).phase;
+    if (match.keyframe->frame > match.running ||
+        (phase != TakeOver::Phase::GameSet && phase != TakeOver::Phase::Results))
+    {
+      return;
+    }
+  }
   if (!match.session && (locals_changed ||
       (match.keyframe->frame >= match.log_base &&
        !(test_room ? test_room->TryStartSession(match.co_seats) :
@@ -2459,7 +3021,7 @@ void HostEvents(Core::System& system, Match& match, Orca::Net::RelayRoom* test_r
       config.plan = plan;
       auto* transport = test_room ? test_room : Orca::Online::Transport();
       transport->Receive();
-      match.session = std::make_unique<Orca::Net::Session>(config, *match.port,
+      match.session = std::make_unique<Orca::Net::Session>(config, SessionGame(match),
                                                           *transport);
       match.stall_budget.Clear();
       SeedRoundTrips(match);
@@ -2611,7 +3173,17 @@ void UpdateJoinCard(const Match& match, bool blocked)
 {
   if (match.replay_play)
     return;
-  if (!match.joining || match.joined || !match.host_here)
+  // Local menus: each player is in their own menus and there is no session to join until the fight, so
+  // the card goes with the boot's cover.
+  const bool own_menus =
+      LocalMenusOn() && !CanonicalBoot(match) && !blocked && !Orca::UX::LoadCover::Active();
+  if (own_menus && match.joining && !match.joined && match.host_here)
+  {
+    static bool s_told = false;
+    if (!std::exchange(s_told, true))
+      NOTICE_LOG_FMT(ROLLBACK, "Join card: gone with the boot's cover (local menus)");
+  }
+  if (!match.joining || match.joined || !match.host_here || own_menus)
   {
     if (!Orca::UX::LoadCover::Active())
       Orca::UX::ClearJoinCard();
@@ -2668,7 +3240,7 @@ JoinPump PumpJoin(Match& match, std::string* last_status)
           continue;
         if (event.reason == "mismatch")
         {
-          WARN_LOG_FMT(ROLLBACK, "Online rules: the host left room {}: its game wasn't set up for "
+          NOTICE_LOG_FMT(ROLLBACK, "Online rules: the host left room {}: its game wasn't set up for "
                        "this match (mismatch)", Orca::Online::Code());
           match.join_error_code = "mismatch";
           match.join_error = "That match couldn't start";
@@ -2904,7 +3476,7 @@ std::optional<int> FreshStart(Core::System& system, Match& match)
   if (!OriginReady(match) || match.session || match.joining || match.replaying || match.download ||
       match.job || !match.port || !FreshExitAllowed(kind, exit))
   {
-    WARN_LOG_FMT(ROLLBACK, "Drop-in: a fresh start was due at frame {}, but this game isn't solo "
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: a fresh start was due at frame {}, but this game isn't solo "
                            "with an origin; skipped",
                  match.running + 1);
     return std::nullopt;
@@ -2993,7 +3565,7 @@ Load LoadKeyframe(Core::System& system, Match& match, int* frame_out)
   if (download->replay.origin_hash != match.origin_hash ||
       download->replay.first_frame != match.origin_frame)
   {
-    WARN_LOG_FMT(ROLLBACK, "Drop-in: the host's origin is frame {} ({:016x}), this game's frame {} "
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the host's origin is frame {} ({:016x}), this game's frame {} "
                            "({:016x})",
                  download->replay.first_frame, download->replay.origin_hash, match.origin_frame,
                  match.origin_hash);
@@ -3004,7 +3576,7 @@ Load LoadKeyframe(Core::System& system, Match& match, int* frame_out)
   if (!Orca::Net::HeadersFitRuleset(download->replay,
                                     static_cast<u8>(Orca::UX::Game().ProfileRuleset())))
   {
-    WARN_LOG_FMT(ROLLBACK, "Drop-in: the host's replay sets another game's rules: refused");
+    NOTICE_LOG_FMT(ROLLBACK, "Drop-in: the host's replay sets another game's rules: refused");
     match.join_error_code = "room_mismatch";
     match.join_error = "Your friend's game data differs from yours";
     return Load::Failed;
@@ -3086,8 +3658,9 @@ void FinishReplay(Match& match)
   plan[match.host_seat] = {0, Orca::Net::NEVER, 0};
   config.plan = plan;
   Orca::Online::SetSessionActive(true);
-  match.session =
-      std::make_unique<Orca::Net::Session>(config, *match.port, *Orca::Online::Transport());
+  match.take_over = {};
+  match.session = std::make_unique<Orca::Net::Session>(config, SessionGame(match),
+                                                       *Orca::Online::Transport());
   match.stall_budget.Clear();
   match.session->SetValuesHeld(match.names_version);
   SeedRoundTrips(match);
@@ -3230,6 +3803,7 @@ ReplayStep AdvanceReplay(Core::System& system, Match& match, const FrameHook& on
                               {memory.GetEXRAM(), memory.GetEXRAM() ? memory.GetExRamSize() : 0});
   if (hash != match.replay.target_hash)
   {
+    ReportDesync(system, "the drop-in replay's memory checksum didn't match the host's");
     if (!RestoreBeforeJoin(system, match))
     {
       StopEmulation(system, "Couldn't return to your own game");
@@ -3312,6 +3886,7 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
         NOTICE_LOG_FMT(ROLLBACK, "Drop-in: joining room {} instead", *code);
         OSD::DiscardTypedMessage(OSD::MessageType::OrcaJoin);
         ResetDropIn(match);
+        Orca::UX::SetEnd::Current().SelfLeftRoom(Orca::UX::SetEnd::NowMs());
         Orca::Online::ShutdownInBackground();
         Orca::Online::StartRoom(*code, true, !QueueOrSearch());
         match.boot_time = Clock::now();
@@ -3353,6 +3928,7 @@ std::optional<int> JoinHost(Core::System& system, Match& match)
 
 void Leave(Match& match)
 {
+  match.leave_chosen = true;
   if (std::exchange(match.opponent_no_show, false) &&
       VoidFirst({.queue_room = Orca::Online::RoomQueue() != "private",
                  .match_live = Orca::Online::MatchLive(),
@@ -3366,8 +3942,28 @@ void Leave(Match& match)
   }
   if (Orca::Online::RoomQueue() == "ranked" && Orca::Online::MatchLive())
     Orca::UX::SetEnd::Current().SelfLeft(false, Orca::UX::SetEnd::NowMs());
+  else
+    Orca::UX::SetEnd::Current().SelfLeftRoom(Orca::UX::SetEnd::NowMs());
   Orca::UX::Search::End();
   match.linger_until.reset();
+  // Partial replays, local menus: a fight's session has no leaving by unplugging (LmSessionStep
+  // never finishes one), so this player's leave ends the fight's session here, cut, and the room
+  // is left below as outside a fight. The fight scene goes on alone, as after any abnormal end.
+  if (LocalMenusOn() && !CanonicalBoot(match) && match.session)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: this player leaves the room inside fight {} at frame "
+                             "{}: the fight's session ends here and the game is cut",
+                   match.lm.fight, match.running + 1);
+    LmEndFight(match, "this player left the room", false);
+    match.lm.phase = Match::LocalMenus::Phase::Refused;
+    match.lm.why = "this player left the room";
+  }
+  else if (!match.session)
+  {
+    // No session, but a counted game may still be open (local menus: the fight scene is over
+    // and its result not yet read): its part is cut with the bound stored on the take.
+    CutReplay(match, "this player left the room", "Leave (no session)");
+  }
   if (match.joining && match.session && match.session->CatchingUp())
   {
     NOTICE_LOG_FMT(ROLLBACK, "Drop-in: left while catching up, frame {}", match.running);
@@ -3392,7 +3988,11 @@ void Leave(Match& match)
   else
   {
     if (match.session)
+    {
+      // Partial replays: the host leaves its own room in the middle of a game: a cut.
+      CutReplay(match, "this player left the room", "Leave (host)");
       GoSolo(match, "left", nullptr);
+    }
     ResetDropIn(match);
     ReopenRoom(match);
   }
@@ -3404,7 +4004,12 @@ void JoinInPlay(Match& match, const std::string& code, bool keep_room)
   if (code == Orca::Online::Code() && match.joining)
     return;
   if (match.session)
+  {
+    // Partial replays: leaving a game in play for another room is a cut (nothing when no
+    // counted game is open).
+    CutReplay(match, "this player left to join another game", "JoinInPlay");
     GoSolo(match, "joining another game", nullptr);
+  }
   ResetDropIn(match);
   ForgetRoom(match);
   match.linger_until.reset();
@@ -3414,6 +4019,7 @@ void JoinInPlay(Match& match, const std::string& code, bool keep_room)
     Orca::UX::Search::JoinStarted();
   if (!keep_room)
   {
+    Orca::UX::SetEnd::Current().SelfLeftRoom(Orca::UX::SetEnd::NowMs());
     Orca::Online::ShutdownInBackground();
     Orca::Online::StartRoom(code, true, !queued);
   }
@@ -3441,7 +4047,7 @@ void HostInPlay(Match& match, const std::string& code)
                      !Orca::Online::DropInPending();
   if (!alone)
   {
-    WARN_LOG_FMT(ROLLBACK, "Matchmaking: can't host room {}: this game isn't alone", code);
+    NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: can't host room {}: this game isn't alone", code);
     Orca::Status::Line("unsupported host");
     return;
   }
@@ -3449,6 +4055,7 @@ void HostInPlay(Match& match, const std::string& code)
   ResetDropIn(match);
   ForgetRoom(match);
   match.linger_until.reset();
+  Orca::UX::SetEnd::Current().SelfLeftRoom(Orca::UX::SetEnd::NowMs());
   Orca::Online::ShutdownInBackground();
   Orca::Online::StartRoom(code, false, false);
   Orca::UX::Search::Matched(true);
@@ -3536,8 +4143,27 @@ bool InQueueRoom()
                                            Orca::Engine::Mode::None;
 }
 
+// From game set until the results screen is left.
+bool PastGameSet(const Match& match)
+{
+  const TakeOver::Phase phase = match.take_over.At(match.running).phase;
+  return phase == TakeOver::Phase::GameSet || phase == TakeOver::Phase::Between ||
+         phase == TakeOver::Phase::Results ||
+         (phase == TakeOver::Phase::SuddenDeath && Orca::UX::Tracker().DecidedGame());
+}
+
+// The other player left after game set: this player plays on to the results screen, and their own
+// game comes back when it is left.
+bool HoldsQueueImage(const Match& match)
+{
+  return match.queue_image && match.queue_image->armed && !match.session && !match.joining &&
+         !match.leave_chosen && !InQueueRoom() && PastGameSet(match);
+}
+
 bool MaybeRestoreQueueImage(Core::System& system, Match& match)
 {
+  if (!match.leave_requested && !PastGameSet(match))
+    match.leave_chosen = false;
   if (!match.queue_image)
     return false;
   Match::QueueImage& qi = *match.queue_image;
@@ -3553,6 +4179,16 @@ bool MaybeRestoreQueueImage(Core::System& system, Match& match)
     match.queue_image.reset();
     return false;
   }
+  const bool holds = HoldsQueueImage(match);
+  if (holds != std::exchange(match.queue_image_held, holds))
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Queue: this player's own character select {} at frame {}",
+                   holds ? "waits until the results screen is left: the room is gone after game set" :
+                           "no longer waits for the results screen",
+                   match.running + 1);
+  }
+  if (holds)
+    return false;
   if (!qi.armed || match.session || match.joining || match.download || match.job ||
       match.linger_until || !match.waiting.empty() || !match.plugging.empty() || InQueueRoom() ||
       !match.port || match.port->CatchingUp())
@@ -3579,6 +4215,7 @@ bool MaybeRestoreQueueImage(Core::System& system, Match& match)
   Orca::UX::Game().Css()->DisarmOwnPick();
   Orca::Events::NoteResync();
   Orca::UX::Game().Header().MemoryReplaced();
+  Orca::UX::ResultsSave::Forget();
   match.log.clear();
   match.log_base = frame;
   match.running = frame - 1;
@@ -3789,7 +4426,8 @@ void RearmFriendsPick(Match& match)
 
 void TellNoRoom(Match& match)
 {
-  if (!match.tell_no_room || Orca::Online::RoomsLeaving())
+  // Kept while held: a room of its own opens after the restore.
+  if (!match.tell_no_room || Orca::Online::RoomsLeaving() || HoldsQueueImage(match))
     return;
   match.tell_no_room = false;
   NOTICE_LOG_FMT(ROLLBACK, "Drop-in: no room of its own on port {}", Orca::Online::SeatPort(match.local_seat) + 1);
@@ -3803,7 +4441,7 @@ void LeaveOnMismatch(Match& match)
   const auto why = Orca::UX::Game().Header().TakeMismatch();
   if (!why)
     return;
-  WARN_LOG_FMT(ROLLBACK, "Online rules: leaving room {}: {}", Orca::Online::Code(), *why);
+  NOTICE_LOG_FMT(ROLLBACK, "Online rules: leaving room {}: {}", Orca::Online::Code(), *why);
   Orca::Online::SetLeaveReason(*why);
   Orca::Status::Report(*why, "That match couldn't start");
   Leave(match);
@@ -3915,7 +4553,9 @@ std::vector<Orca::Events::PortInfo> PortsAt(Match& match, int frame)
 {
   if (CanonicalBoot(match))
     return {Orca::Events::PortInfo{Orca::Online::SeatPort(0), "", false, {}, {}}};
-  if (!match.joining && !match.session && Orca::Online::Seat() == match.local_seat)
+  // (Local menus: the joiner too keeps its own name and controls; no host's keyframe brings them.)
+  if ((!match.joining || LocalMenusOn()) && !match.session &&
+      Orca::Online::Seat() == match.local_seat)
   {
     const Orca::Net::KeyframeInfo::Name* now = EntryAt(match, match.local_seat, frame);
     std::string own = Orca::Online::SeatName(match.local_seat);
@@ -3944,6 +4584,18 @@ std::vector<Orca::Events::PortInfo> PortsAt(Match& match, int frame)
   std::vector<Orca::Events::PortInfo> ports;
   if (!match.session)
   {
+    if (LocalMenusOn() && match.lm.peer_seat >= 0)
+    {
+      // Local menus: the other player's port is plugged in outside fights too (the game will not
+      // start a fight with one player), in seat order as a session lists them, so the list does
+      // not change when a fight's session starts or ends.
+      std::vector<int> seats{match.local_seat, match.lm.peer_seat};
+      seats.insert(seats.end(), match.co_seats.begin(), match.co_seats.end());
+      std::ranges::sort(seats);
+      for (const int seat : seats)
+        ports.push_back(port(seat));
+      return ports;
+    }
     ports.push_back(port(match.local_seat));
     for (const int seat : match.co_seats)
       ports.push_back(port(seat));
@@ -4160,6 +4812,57 @@ void CloseAfterTournamentSet(Core::System& system, Match& match)
   End("tournament set over");
 }
 
+// SetEnd's messages say that the other player left, and what comes of it: nothing else does then.
+bool LeaveIsSaid(const std::string& instead_of)
+{
+  if (!Orca::UX::SetEnd::Current().CoversLeave(Orca::UX::SetEnd::NowMs()))
+    return false;
+  NOTICE_LOG_FMT(ROLLBACK, "Set end: not shown, the messages of the leave say it: '{}'",
+                 instead_of);
+  return true;
+}
+
+// Results ConfirmResults has reported so far (End() and CutReplay log whether a call made one).
+u64 s_results_confirmed = 0;
+
+// Which of the frames ConfirmResults reads next may decide a game at game set.
+Orca::UX::EarlyGate EarlyGateNow(const Match& match);
+
+// A ranked set is over (its last game's results screen).
+void NoteSetEnd(Match& match, int number, int set_done, int set_winner)
+{
+  NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: the set ended with game {}: {}", number,
+                 set_done == 1 ? fmt::format("port {} won", set_winner + 1) : std::string("void"));
+  if (TournamentRoom() && !match.tournament_close_at)
+  {
+    match.tournament_close_at =
+        Clock::now() + (match.local_seat == 0 ? TOURNAMENT_CLOSE_HOST : TOURNAMENT_CLOSE_GUEST);
+  }
+}
+
+// What came later of the games that were reported at game set: never a second report.
+void DecidedLater(Match& match)
+{
+  using Kind = Orca::UX::ResultsTracker::DecidedLater::Kind;
+  for (auto& later : Orca::UX::Tracker().TakeDecidedLater())
+  {
+    if (match.decided_start >= 0)
+      later.game.start = match.decided_start;
+    if (later.kind == Kind::FightLeft)
+    {
+      // Also with no room left: the replay code holds the room the game was played in.
+      Orca::UX::ReplayCapture::GameEnded(later.game);
+      continue;
+    }
+    if (later.set_done)
+      NoteSetEnd(match, later.game.number, later.set_done, later.set_winner);
+    Orca::Online::ReportSetEnd(later.game.start, later.set_done, later.set_winner);
+    match.decided_start = -1;
+    if (match.replay_out)
+      match.replay_out->SendPacked();
+  }
+}
+
 void ConfirmResults(Match& match)
 {
   if (!match.started || match.finished || !match.port)
@@ -4170,7 +4873,38 @@ void ConfirmResults(Match& match)
   {
     if (match.session->Resimulating())
       return;
-    confirmed = std::min(confirmed, match.session->ConfirmedFrame() + 1);
+    // Not a frame a rollback has still to run again, either.
+    confirmed = std::min(confirmed, match.session->FinalFrame());
+    // Replay trace item 6: every seat's pad for each newly confirmed session frame.
+    if (Orca::UX::ReplayCapture::Tracing())
+    {
+      static const Orca::Net::Session* s_traced_session = nullptr;
+      static int s_traced_through = -1;
+      if (s_traced_session != match.session.get())
+      {
+        s_traced_session = match.session.get();
+        s_traced_through = -1;
+        Orca::UX::ReplayCapture::Trace(fmt::format(
+            "CS a session's confirmed inputs start (running frame {}, local seat {})",
+            match.running, match.session->LocalSeat()));
+      }
+      const int through = match.session->ConfirmedFrame();
+      for (int f = std::max(s_traced_through + 1, through - 600); f <= through; ++f)
+      {
+        if (f < 0)
+          continue;
+        const Orca::Net::Pads pads = match.session->TracePads(f);
+        std::string line = fmt::format("C frame={}", f);
+        for (int seat = 0; seat < 4 && seat < Orca::Net::MAX_SEATS; ++seat)
+        {
+          line += fmt::format(" s{}={}", seat + 1,
+                              Orca::UX::ReplayCapture::TraceHex(pads[seat].data(),
+                                                                pads[seat].size()));
+        }
+        Orca::UX::ReplayCapture::Trace(line);
+      }
+      s_traced_through = std::max(s_traced_through, through);
+    }
     int plugged = 0, latest = -1;
     for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
     {
@@ -4183,6 +4917,13 @@ void ConfirmResults(Match& match)
     if (plugged >= (Orca::Online::RoomDoubles() ? Orca::Net::MAX_SEATS : 2))
       plug = latest;
   }
+  // Local menus: there is a session only inside a fight, and a fight's start (its scene's entry)
+  // and its result (the results screen) are both read outside it. Runs 100507 and before: with
+  // "no session = nobody plugged" no game start and no result was ever reported. With the other
+  // player in the room every fight counts; alone, none does.
+  const bool lm_report = LocalMenusOn() && !CanonicalBoot(match);
+  if (lm_report && !match.session)
+    plug = match.lm.peer_seat >= 0 ? -1 : INT32_MAX;
   Orca::UX::QueueApp::ConfirmTimeout(confirmed, match.local_seat);
   if (const auto no_show = Orca::UX::Game().Results().ConfirmNoShow(confirmed))
   {
@@ -4201,15 +4942,76 @@ void ConfirmResults(Match& match)
       Core::DisplayMessage("Your opponent didn't pick a character in time", 6000);
     }
   }
+  // During-a-frame events: a frame counts only once it can't be run again. Before the tracker's
+  // Confirm, so that a press goes to its own game and not to the next one.
+  Orca::UX::ResultsSave::Settle(match.session ? match.session->FinalFrame() : match.running + 1);
   std::vector<int> starts;
-  const std::vector<Orca::Engine::GameResult> results =
+  Orca::UX::Tracker().SetEarlyGate(EarlyGateNow(match));
+  std::vector<Orca::Engine::GameResult> results =
       Orca::UX::Game().Results().Confirm(confirmed, plug, &starts);
   if (match.joining && match.leave_requested)
     starts.clear();
+  // Local menus: a game is named to the server by its start, and each PC's own frame count is
+  // not the other's. The number agreed at the fight's entry stands in (a ranked game's record
+  // already carries it; this covers the games read from the results screen alone).
+  if (lm_report && match.lm.report_id != 0 && (!starts.empty() || !results.empty()))
+  {
+    const int id = static_cast<int>(match.lm.report_id);
+    for (int& start : starts)
+    {
+      if (start != id)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: a game's start is reported as the agreed number {} "
+                                 "(this PC's own frame was {})",
+                       id, start);
+        start = id;
+      }
+    }
+    for (Orca::Engine::GameResult& r : results)
+    {
+      if (r.start != id)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: a game's result is reported with the agreed start "
+                                 "{} (this PC's own was {}{})",
+                       id, r.start, r.from_set_block ? "; WARNING: from the set record, which "
+                                                       "should carry the agreed number" :
+                                                       "");
+        r.start = id;
+      }
+      // Decided at game set: a frame of the session, the same number on both PCs already.
+      if (r.early)
+        continue;
+      if (!r.from_set_block && match.lm.report_end != 0 && r.frame != match.lm.report_end)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: a game's result is reported with the fight's last "
+                                 "frame {} (this PC's results screen came up at its own frame {})",
+                       match.lm.report_end, r.frame);
+        r.frame = match.lm.report_end;
+      }
+      else if (!r.from_set_block && match.lm.report_end == 0)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: a game's result keeps this PC's own end "
+                                 "frame {} (the fight's last frame was not kept)",
+                       r.frame);
+      }
+    }
+  }
+  else if (lm_report && (!starts.empty() || !results.empty()))
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: {} game start(s) and {} result(s) are reported "
+                             "with this PC's own frame numbers (no agreed number for the fight)",
+                   starts.size(), results.size());
+  }
+  // A friends' room has no verdicts: the overlay's messages after a leave go by these results.
+  const bool friends = Orca::Online::RoomQueue() == "private" && !Orca::Online::RoomDoubles() &&
+                       !TournamentRoom();
+  if (friends && !starts.empty())
+    Orca::UX::SetEnd::Current().FriendsGameBegan(Orca::UX::SetEnd::NowMs());
   for (const int start : starts)
   {
     NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: a game began (the fight from frame {})", start);
     Orca::Online::ReportGameStart(start);
+    Orca::UX::ReplayCapture::GameBegan(start);
   }
   if (!starts.empty() || !results.empty())
     Orca::UX::SetEnd::Current().GameBegan(Orca::UX::SetEnd::NowMs());
@@ -4218,28 +5020,312 @@ void ConfirmResults(Match& match)
     const auto report = Orca::Net::FromGameResult(r, Orca::Online::RoomDoubles() ?
         std::optional(Orca::Online::RoomTeams()) : std::nullopt);
     if (r.set_done)
-    {
-      NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: the set ended with game {}: {}", r.number,
-                     r.set_done == 1 ? fmt::format("port {} won", r.set_winner + 1) :
-                                       std::string("void"));
-      if (TournamentRoom() && !match.tournament_close_at)
-      {
-        match.tournament_close_at =
-            Clock::now() + (match.local_seat == 0 ? TOURNAMENT_CLOSE_HOST : TOURNAMENT_CLOSE_GUEST);
-      }
-    }
-    NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: a game ended at frame {}: {}", r.frame,
+      NoteSetEnd(match, r.number, r.set_done, r.set_winner);
+    NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: a game ended at frame {}{}: {}{}", r.frame,
+                   r.early ? " (decided at game set)" : "",
                    report.kind == Orca::Net::GameReport::Kind::Win ?
                        fmt::format("port {} won, {}", r.winner_port + 1, report.detail) :
                    report.kind == Orca::Net::GameReport::Kind::Draw ?
                        fmt::format("a draw, {}", report.detail) :
-                       fmt::format("void ({})", report.why));
+                       fmt::format("void ({})", report.why),
+                   r.early ? "; report queued" : "");
     Orca::Online::ReportGame(report);
-    if (Orca::Online::InRoom())
+    if (friends)
+    {
+      using Outcome = Orca::UX::SetEnd::Outcome;
+      const bool mine = Orca::Online::PortSeat(r.winner_port) == match.local_seat;
+      Orca::UX::SetEnd::Current().FriendsGameOver(
+          report.kind == Orca::Net::GameReport::Kind::Win  ? (mine ? Outcome::Won : Outcome::Lost) :
+          report.kind == Orca::Net::GameReport::Kind::Draw ? Outcome::Draw :
+                                                             Outcome::Void,
+          Orca::UX::SetEnd::NowMs());
+    }
+    ++s_results_confirmed;
+    if (r.early)
+    {
+      match.decided_start = r.start;
+      Orca::UX::ReplayCapture::GameDecided(r);
+    }
+    else if (Orca::Online::InRoom())
       Orca::UX::ReplayCapture::GameEnded(r);
+    else
+      Orca::UX::ReplayCapture::GameEndedWithoutRoom(r);
     if (match.replay_out)
       match.replay_out->SendPacked();
   }
+  // Back on the menus: no game to win, and the last one's result is old.
+  if (friends && Orca::UX::Game().Results().LatestScene() == Orca::Engine::SceneKind::Other)
+    Orca::UX::SetEnd::Current().FriendsNoGame();
+  DecidedLater(match);
+}
+
+// Shared menus: what the session's seat plan says of the counted game that began at frame `start`.
+// A seat is the game's when it was plugged before the start and not unplugged by then (a friend
+// who dropped in mid-fight never was). The game goes on as a counted game while as many seats
+// are plugged as ConfirmResults asks for (all four in doubles, else two): `stop_frame` is the
+// unplug frame that leaves fewer (NEVER while the game is still counted).
+struct SeatLoss
+{
+  int in_game = 0;
+  int needed = 0;
+  int lost = 0;
+  int stop_frame = Orca::Net::NEVER;
+  std::array<bool, Orca::Net::MAX_SEATS> of_game{};
+};
+
+SeatLoss GameSeatLoss(const Match& match, int start)
+{
+  SeatLoss loss;
+  loss.needed = Orca::Online::RoomDoubles() ? Orca::Net::MAX_SEATS : 2;
+  std::vector<int> unplugs;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+  {
+    const Orca::Net::SeatPlan& plan = match.session->Plan()[seat];
+    if (plan.plug_from == Orca::Net::NEVER || plan.plug_from >= start || plan.unplug_from <= start)
+      continue;
+    loss.of_game[seat] = true;
+    ++loss.in_game;
+    if (plan.unplug_from != Orca::Net::NEVER)
+      unplugs.push_back(plan.unplug_from);
+  }
+  std::sort(unplugs.begin(), unplugs.end());
+  loss.lost = static_cast<int>(unplugs.size());
+  const int spare = std::max(loss.in_game - loss.needed, 0);
+  if (loss.lost > spare)
+    loss.stop_frame = unplugs[spare];
+  return loss;
+}
+
+int ReplayBound(const Match& match)
+{
+  int bound = std::min(match.running + 1, match.session->FinalFrame());
+  // Local menus: a fight's session never unplugs a player; it ends.
+  if (LocalMenusOn() && !CanonicalBoot(match))
+    return bound;
+  // The frame the open game stopped being a counted game at: a player of it was unplugged (left,
+  // dropped, stalled) and too few are left. The frames from there on were played without them.
+  const auto open = Orca::UX::Tracker().OpenGameStart();
+  if (!open)
+    return bound;
+  return std::min(bound, GameSeatLoss(match, open->start).stop_frame);
+}
+
+Orca::UX::EarlyGate EarlyGateNow(const Match& match)
+{
+  Orca::UX::EarlyGate gate;
+  if (!match.session)
+    return gate;
+  gate.session = true;
+  gate.final_frame = match.session->FinalFrame();
+  gate.seats_plugged = true;
+  // Local menus: a fight's session never unplugs a player; it ends.
+  if (LocalMenusOn() && !CanonicalBoot(match))
+    return gate;
+  if (const auto open = Orca::UX::Tracker().OpenGameStart())
+  {
+    const SeatLoss loss = GameSeatLoss(match, open->start);
+    gate.seats_plugged = loss.in_game >= loss.needed;
+    if (loss.stop_frame != Orca::Net::NEVER)
+      gate.stop_frame = loss.stop_frame;
+  }
+  return gate;
+}
+
+int OpenGameFrame(const Match& match, bool* open_out)
+{
+  const auto open = Orca::UX::Tracker().OpenGameStart();
+  *open_out = open.has_value();
+  if (!open)
+    return -1;
+  // Local menus, a ranked set: the set record's start is the number both PCs agreed on, not a
+  // frame of this PC. The fight's session start is (the recording runs through it).
+  if (open->from_set && LocalMenusOn() && !CanonicalBoot(match))
+    return match.lm.session_first;
+  return open->start;
+}
+
+void CutReplay(Match& match, const char* why, const char* caller, bool sync)
+{
+  namespace Capture = Orca::UX::ReplayCapture;
+  Capture::PartialCut cut;
+  cut.why = why;
+  cut.caller = caller;
+  cut.sync = sync;
+  cut.running = match.running;
+  cut.had_session = match.session != nullptr;
+  const auto skipped = [&](const char* reason) {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay partial: partial skipped ({}): why '{}', caller {}, match "
+                             "frame {}, session existed {}",
+                   reason, why, caller, match.running, cut.had_session ? 1 : 0);
+  };
+  if (!match.started || match.finished || !match.port)
+  {
+    skipped("no counted game: the match is not running");
+    return;
+  }
+  if (Capture::PlaybackNow())
+  {
+    skipped("playback: this game plays a replay");
+    return;
+  }
+  if (match.replay_play || match.replaying || Orca::Online::Watching())
+  {
+    skipped(match.replay_play || Orca::Online::Watching() ? "playback: this game is spectating" :
+                                                            "playback: a join's replay is running");
+    return;
+  }
+  if (match.joining && !match.joined && !LocalMenusOn())
+  {
+    skipped("no counted game: this player had not joined the game yet");
+    return;
+  }
+  const u64 results_before = s_results_confirmed;
+  ConfirmResults(match);
+  const bool result_made = s_results_confirmed != results_before;
+  if (Orca::UX::Tracker().DecidedGame())
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay partial: not cut: the game was decided at game set ({}, {})",
+                   caller, why);
+    return;
+  }
+  if (match.session)
+    cut.bound = ReplayBound(match);
+  const bool lm = LocalMenusOn() && !CanonicalBoot(match);
+  if (const auto open = Orca::UX::Tracker().OpenGameStart())
+  {
+    cut.start = open->start;
+    cut.start_source = open->source;
+    // The frame the game's recording must have reached (before the agreed number stands in).
+    bool game_open = false;
+    cut.game_frame = OpenGameFrame(match, &game_open);
+    // Local menus: the game is named by the number both PCs agreed at the fight's entry, as
+    // ConfirmResults reports its start and result.
+    if (lm && match.lm.report_id != 0)
+    {
+      const int id = static_cast<int>(match.lm.report_id);
+      cut.start_source = id == cut.start ?
+                             fmt::format("{}, equal to the local-menus report id", open->source) :
+                             fmt::format("local-menus report id (this PC's own {} was {})",
+                                         open->source, cut.start);
+      cut.start = id;
+    }
+    else if (lm)
+    {
+      cut.start_source = fmt::format("{}; WARNING: local menus with no agreed number for the "
+                                     "fight, the other PC's id will differ",
+                                     open->source);
+    }
+  }
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Replay partial: cut asked: why '{}', caller {}, match frame {}, session {}, "
+                 "ConfirmResults made a result {}; bound {} (source: {}); game start {} (source: "
+                 "{}), this PC's game start frame {}; local menus {} (phase {}, fight {}, report id "
+                 "{}), joining {}, seat {}, room '{}' (in a room {}), write {}",
+                 why, caller, match.running,
+                 match.session ? fmt::format("exists (current frame {}, confirmed {}, final {}, "
+                                             "resimulating {})",
+                                             match.session->CurrentFrame(),
+                                             match.session->ConfirmedFrame(),
+                                             match.session->FinalFrame(),
+                                             match.session->Resimulating() ? 1 : 0) :
+                                 std::string("none"),
+                 result_made ? 1 : 0, cut.bound,
+                 match.session ? "live session" : "none here: the one stored on the take is used",
+                 cut.start, cut.start_source.empty() ? "no counted game is open" : cut.start_source,
+                 cut.game_frame, lm ? 1 : 0, static_cast<int>(match.lm.phase), match.lm.fight,
+                 match.lm.report_id,
+                 match.joining ? 1 : 0, match.local_seat, Orca::Online::Code(),
+                 Orca::Online::InRoom() ? 1 : 0, sync ? "synchronous" : "on the writer thread");
+  if (cut.start >= 0)
+    Orca::UX::Tracker().CloseEarly(why);
+  Capture::WritePartial(cut);
+}
+
+// Partial replays, shared menus: a player who leaves or is dropped is unplugged and the session
+// goes on without them (HostEvents, DropFriends, the leave by unplugging), so no session end marks
+// the moment. This does: the first boundary at or past a seat's unplug frame cuts the open game,
+// when that seat was a player of it and the loss leaves too few for a counted game (GameSeatLoss).
+// A friend who dropped in mid-fight and left again, or one of three or four whose leaving the
+// game survives, cuts nothing: that game finishes and writes its one finished file.
+void CutOnSeatLoss(Match& match)
+{
+  static std::array<int, Orca::Net::MAX_SEATS> s_done{};
+  static const Orca::Net::Session* s_session = nullptr;
+  if (!match.started || match.finished || !match.session ||
+      (LocalMenusOn() && !CanonicalBoot(match)) || match.session->Resimulating())
+  {
+    return;
+  }
+  if (std::exchange(s_session, match.session.get()) != match.session.get())
+    s_done.fill(Orca::Net::NEVER);
+  std::array<bool, Orca::Net::MAX_SEATS> newly{};
+  int lost = -1;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+  {
+    const Orca::Net::SeatPlan& plan = match.session->Plan()[seat];
+    if (plan.plug_from == Orca::Net::NEVER || plan.unplug_from == Orca::Net::NEVER)
+    {
+      s_done[seat] = Orca::Net::NEVER;
+      continue;
+    }
+    if (match.running + 1 < plan.unplug_from || s_done[seat] == plan.unplug_from)
+      continue;
+    s_done[seat] = plan.unplug_from;
+    newly[seat] = true;
+    lost = seat;
+    NOTICE_LOG_FMT(ROLLBACK, "Replay partial: seat {} (port {}{}) is unplugged from frame {} "
+                             "(plugged from {}); match frame {}",
+                   seat, Orca::Online::SeatPort(seat) + 1,
+                   match.session->IsLocal(seat) ? ", this PC's own" : "", plan.unplug_from,
+                   plan.plug_from, match.running);
+  }
+  if (lost < 0)
+    return;
+  // The newest confirmed frames first (as CutReplay does), so a game that just began is seen.
+  ConfirmResults(match);
+  if (match.finished || !match.session)
+    return;
+  if (Orca::UX::Tracker().DecidedGame())
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay partial: not cut: the game was decided at game set "
+                             "(CutOnSeatLoss, a player was unplugged from the session)");
+    return;
+  }
+  const auto open = Orca::UX::Tracker().OpenGameStart();
+  if (!open)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Replay partial: not cut on the seat's loss: no counted game is open "
+                             "(match frame {})",
+                   match.running);
+    return;
+  }
+  const SeatLoss loss = GameSeatLoss(match, open->start);
+  bool of_game = false;
+  for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+    of_game |= newly[seat] && loss.of_game[seat];
+  const bool stopped = loss.stop_frame != Orca::Net::NEVER && match.running + 1 >= loss.stop_frame;
+  if (!of_game || !stopped)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Replay partial: not cut on the seat's loss: {}; the game from frame {} ({}) "
+                   "has {} seat(s) of its own, {} unplugged, {} needed for a counted game, stops "
+                   "being one at frame {}; match frame {}. It goes on and its finished file is "
+                   "written as usual",
+                   !of_game ? "the seat was not a player of the open game (plugged after its "
+                              "start, or unplugged before it)" :
+                              "enough players are left for the game to count",
+                   open->start, open->source, loss.in_game, loss.lost, loss.needed,
+                   loss.stop_frame == Orca::Net::NEVER ? std::string("none") :
+                                                         fmt::format("{}", loss.stop_frame),
+                   match.running);
+    return;
+  }
+  NOTICE_LOG_FMT(ROLLBACK, "Replay partial: the seat's loss ends the counted game from frame {} "
+                           "({}): {} seat(s) of its own, {} unplugged, {} needed, stopped at frame "
+                           "{}; match frame {}",
+                 open->start, open->source, loss.in_game, loss.lost, loss.needed, loss.stop_frame,
+                 match.running);
+  CutReplay(match, "a player was unplugged from the session", "CutOnSeatLoss");
 }
 
 void PublishStall(Match& match, double stalled_ms)
@@ -4290,7 +5376,7 @@ void JoinerEvents(Match& match)
         }
         else
         {
-          WARN_LOG_FMT(ROLLBACK,
+          NOTICE_LOG_FMT(ROLLBACK,
                        "Drop-in: a name for frame {} arrived at frame {}, too late to re-run",
                        earliest, match.running + 1);
         }
@@ -4313,7 +5399,7 @@ void CheckOwnValues(Match& match)
   const int plug_from = match.session->Plan()[match.local_seat].plug_from;
   if (OwnValuesKept(AllNames(match), match.local_seat, plug_from, own))
     return;
-  WARN_LOG_FMT(ROLLBACK,
+  NOTICE_LOG_FMT(ROLLBACK,
                "Drop-in: the host's values for port {} aren't this player's own: the "
                "session ends",
                Orca::Online::SeatPort(match.local_seat) + 1);
@@ -4325,6 +5411,8 @@ void FinishLeave(Match& match)
   LogStats("at leave");
   if (Orca::Online::RoomQueue() != "ranked")
     Core::DisplayMessage(fmt::format("You left {}'s game", match.host_name), 4000);
+  // Partial replays: this player's leave is done (unplugged, or the host went first): a cut.
+  CutReplay(match, "this player left the game", "FinishLeave");
   BecomeSolo(match, "left", nullptr);
   Orca::Status::Event("left");
 }
@@ -4349,6 +5437,11 @@ void HostGone(Core::System& system, Match& match, const std::function<Pad(int)>&
     RunSolo(match, local_pad);
     return;
   }
+  // Partial replays: the host left, dropped or desynced under a game in play: a cut, made while
+  // the session still exists (every path below ends it).
+  CutReplay(match, fmt::format("the host is gone ({})",
+                               event.reason.empty() ? "left" : event.reason).c_str(),
+            "HostGone", !Soft());
   LogStats("host left");
   if ((event.reason == "room-away-silent" || event.reason == "room-resume") &&
       WaitForAwayHost(match))
@@ -4357,7 +5450,10 @@ void HostGone(Core::System& system, Match& match, const std::function<Pad(int)>&
     return;
   }
   if (event.reason == "desync")
+  {
     ++s_desyncs;
+    ReportDesync(system, "the host's game desynced");
+  }
   if (Soft())
   {
     if (event.reason == "desync")
@@ -4365,8 +5461,12 @@ void HostGone(Core::System& system, Match& match, const std::function<Pad(int)>&
       Orca::Online::ReportDesync();
       Orca::Status::Report("desync", "Your games went out of sync, so the match ended");
     }
-    if (Orca::Online::RoomQueue() == "private")
-      Core::DisplayMessage(fmt::format("{} left: you play on", match.host_name), 6000);
+    const std::string plays_on = fmt::format("{} left: you play on", match.host_name);
+    if (Orca::Online::RoomQueue() == "private" &&
+        (event.reason == "desync" || !LeaveIsSaid(plays_on)))
+    {
+      Core::DisplayMessage(plays_on, 6000);
+    }
     const bool linger = Orca::Online::RoomQueue() == "ranked" && Orca::Online::MatchLive() &&
                         !Orca::Online::RoomEnded();
     const bool stay = Orca::Online::RoomQueue() == "ranked" && Orca::Online::SetOver();
@@ -4408,6 +5508,2245 @@ std::vector<int> LeftSeatsInPlay(const Match& match)
     }
   }
   return seats;
+}
+
+// =================================================================================================
+// Local menus (roadmap step 3, stages 3b-2 and 3c; port guide "Step 3 (local menus)").
+// On when Orca::LocalMenus() says so (Profile.cpp: ORCA_LOCAL_MENUS=1 forces it on and =0 off;
+// otherwise ranked rooms only, by ORCA_REPLAY_KIND), which must come out the same on every PC of
+// the room; without it nothing here runs.
+//
+// Outside fights there is no session: every PC, the joiner too, runs its own menus on the RunSolo
+// path (no keyframe, no replay of the host's history). The other player's port is plugged in and
+// fed from their pad stream: each PC sends the pads its own game was given, tagged with the scene
+// they were read in, and the other PC plays them back in order in the same scene.
+//
+// A fight, in four steps at the main loop's top:
+//   1. Scene entry (the fight scene queued or current, before it loads anything): the host sends
+//      its seed and init block ("init"); the joiner waits for it and takes the stage-variant byte;
+//      both seed the RNG words and set the task id counter (MatchSync::WriteMatchStart).
+//   2. The barrier, at the first simulated frame: both send what they hold ("state"); a setup
+//      that differs refuses the fight and names the part; the joiner takes the host's sync block
+//      and task order and answers ("applied").
+//   3. The countdown: fixed (neutral) input on both ports until game frame 120, no session.
+//   4. The start barrier: both say "ready"; the host measures the round trip ("ping"/"pong"),
+//      picks the session's first frame number (past both PCs' own counts) and says "go"; the
+//      joiner starts when it hears it, the host half a round trip later. A symmetric session of
+//      the two seats runs from there to the fight scene's end, then both are back in their menus.
+// Every wait is 60 s at most; "over" from the other side ends one at once.
+//
+// On purpose: no held buttons through the countdown (neutral); the frame
+// numbers are Subspace's running count, so both PCs jump forward to the agreed number.
+// Not here yet (stage 3d): rules, name tags, seats, ranked sets, the queue; a third player.
+// =================================================================================================
+
+bool LocalMenusOn()
+{
+  // One rule for the whole process (Profile.cpp), read once there.
+  return Orca::LocalMenus();
+}
+
+using LmPhase = Match::LocalMenus::Phase;
+constexpr std::chrono::seconds LM_WAIT_LIMIT{60};
+constexpr std::size_t LM_PADS_PER_MESSAGE = 3;
+// Five minutes of the other player's pads (a joiner still booting holds the host's first menu
+// input this long); more means this PC's menus stand still.
+constexpr std::size_t LM_REMOTE_MOST = 5 * 60 * 60;
+// Their pads are held to their own scene frame unless that is more than this many frames past
+// this PC's (they sat in the scene before this PC reached it): then they play from now.
+constexpr s64 LM_ALIGN_MOST = 600;
+// Their pads wait this many frames here before they play, so a message a few frames late leaves
+// no hole in a held direction (133 ms).
+constexpr s64 LM_JITTER = 8;
+// The session's first frame is this far past the higher of the two PCs' counts.
+constexpr int LM_START_MARGIN = 120;
+
+const char* LmPhaseName(LmPhase phase)
+{
+  switch (phase)
+  {
+  case LmPhase::Menus:
+    return "menus";
+  case LmPhase::Entered:
+    return "fight loading";
+  case LmPhase::Countdown:
+    return "countdown";
+  case LmPhase::Running:
+    return "fight";
+  case LmPhase::Refused:
+    return "fight refused";
+  }
+  return "?";
+}
+
+std::string LmHex(std::span<const u8> bytes)
+{
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const u8 b : bytes)
+    out += fmt::format("{:02x}", b);
+  return out;
+}
+
+std::optional<std::vector<u8>> LmUnhex(std::string_view hex)
+{
+  if (hex.size() % 2 != 0)
+    return std::nullopt;
+  const auto digit = [](char c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+  };
+  std::vector<u8> out;
+  out.reserve(hex.size() / 2);
+  for (std::size_t i = 0; i < hex.size(); i += 2)
+  {
+    const int high = digit(hex[i]), low = digit(hex[i + 1]);
+    if (high < 0 || low < 0)
+      return std::nullopt;
+    out.push_back(static_cast<u8>(high << 4 | low));
+  }
+  return out;
+}
+
+std::optional<long long> LmNumber(std::string_view text, int base = 10)
+{
+  long long value = 0;
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value, base);
+  if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+    return std::nullopt;
+  return value;
+}
+
+bool LmSendAs(u32 fight, const char* type, std::string body)
+{
+  const std::size_t size = body.size();
+  const bool queued =
+      Orca::Online::SendSync({-1, static_cast<int>(fight), type, std::move(body)});
+  if (!queued)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: WARNING: message '{}' of fight {} ({} bytes) could not be queued",
+                   type, fight, size);
+  }
+  return queued;
+}
+
+bool LmSend(Match& match, const char* type, std::string body)
+{
+  return LmSendAs(match.lm.fight, type, std::move(body));
+}
+
+// A message body's fields (':' between them).
+std::vector<std::string_view> LmFields(std::string_view body)
+{
+  std::vector<std::string_view> out;
+  for (;;)
+  {
+    const std::size_t colon = body.find(':');
+    out.push_back(body.substr(0, colon));
+    if (colon == std::string_view::npos)
+      return out;
+    body.remove_prefix(colon + 1);
+  }
+}
+
+// Stage 3d: a worn name tag on the wire, "<name, UTF-16 big-endian, hex>:<controls hex>"; both
+// empty when none is worn.
+std::string LmTagText(const Orca::UX::WornTag& tag)
+{
+  if (!tag.worn)
+    return ":";
+  std::vector<u8> name;
+  for (const char16_t c : tag.name)
+  {
+    name.push_back(static_cast<u8>(c >> 8));
+    name.push_back(static_cast<u8>(c & 0xFF));
+  }
+  return LmHex(name) + ":" + LmHex(tag.profile);
+}
+
+// nullopt: unreadable. A tag that is not worn reads as one.
+std::optional<Orca::UX::WornTag> LmTagFrom(std::string_view name_hex, std::string_view profile_hex)
+{
+  Orca::UX::WornTag tag;
+  if (name_hex.empty() && profile_hex.empty())
+    return tag;
+  const auto name = LmUnhex(name_hex);
+  const auto profile = LmUnhex(profile_hex);
+  if (!name || !profile || name->empty() || name->size() % 2 != 0 ||
+      name->size() > 2 * static_cast<std::size_t>(Orca::UX::TAG_CHARS) ||
+      profile->size() != Orca::UX::CONTROLS_PROFILE_SIZE)
+  {
+    return std::nullopt;
+  }
+  for (std::size_t i = 0; i < name->size(); i += 2)
+    tag.name.push_back(static_cast<char16_t>((*name)[i] << 8 | (*name)[i + 1]));
+  tag.profile = *profile;
+  tag.worn = true;
+  return tag;
+}
+
+// For the log: the name's plain characters.
+std::string LmTagName(const Orca::UX::WornTag& tag)
+{
+  if (!tag.worn)
+    return "none";
+  std::string out = "'";
+  for (const char16_t c : tag.name)
+    out.push_back(c >= 0x20 && c < 0x7F ? static_cast<char>(c) : '?');
+  return out + "'";
+}
+
+// Test knobs of stage 3d. ORCA_TEST_LM_PICK=<host|joiner>,<character hex>,<costume hex>: that PC
+// changes its own player's pick in its own setup at the fight scene's entry, as if the player had
+// picked something the other PC's copy of their button presses did not show.
+// ORCA_TEST_LM_STAGE=<stage hex>: the host changes the stage the same way.
+struct LmTestPick
+{
+  bool on = false;
+  bool host = false;
+  u8 character = 0;
+  u8 costume = 0;
+};
+const LmTestPick& LmTestPickKnob()
+{
+  static const LmTestPick pick = [] {
+    LmTestPick out;
+    const std::string value = Orca::GetEnv("ORCA_TEST_LM_PICK");
+    const std::vector<std::string_view> fields = [&] {
+      std::vector<std::string_view> list;
+      std::string_view rest = value;
+      for (;;)
+      {
+        const std::size_t comma = rest.find(',');
+        list.push_back(rest.substr(0, comma));
+        if (comma == std::string_view::npos)
+          return list;
+        rest.remove_prefix(comma + 1);
+      }
+    }();
+    if (value.empty() || !Orca::UX::TestKnobsAllowed() || fields.size() != 3 ||
+        (fields[0] != "host" && fields[0] != "joiner"))
+    {
+      return out;
+    }
+    const auto character = LmNumber(fields[1], 16), costume = LmNumber(fields[2], 16);
+    if (!character || *character < 0 || *character > 0x3F || !costume || *costume < 0 ||
+        *costume > 0x0F)
+    {
+      return out;
+    }
+    out.on = true;
+    out.host = fields[0] == "host";
+    out.character = static_cast<u8>(*character);
+    out.costume = static_cast<u8>(*costume);
+    return out;
+  }();
+  return pick;
+}
+// ORCA_TEST_LM_DROP=<host|joiner>,<button mask hex>,<scene name or *>: that PC never sees those
+// buttons of the other player's in that scene (slice 2: it must follow by the scene message).
+struct LmTestDrop
+{
+  bool on = false;
+  bool host = false;
+  u16 mask = 0;
+  std::string scene;
+};
+const LmTestDrop& LmTestDropKnob()
+{
+  static const LmTestDrop drop = [] {
+    LmTestDrop out;
+    const std::string value = Orca::GetEnv("ORCA_TEST_LM_DROP");
+    const std::size_t first = value.find(','), second = value.rfind(',');
+    if (value.empty() || !Orca::UX::TestKnobsAllowed() || first == std::string::npos ||
+        second == first)
+    {
+      return out;
+    }
+    const std::string role = value.substr(0, first);
+    const auto mask = LmNumber(std::string_view(value).substr(first + 1, second - first - 1), 16);
+    if ((role != "host" && role != "joiner") || !mask || *mask <= 0 || *mask > 0xFFFF)
+      return out;
+    out.on = true;
+    out.host = role == "host";
+    out.mask = static_cast<u16>(*mask);
+    out.scene = value.substr(second + 1);
+    return out;
+  }();
+  return drop;
+}
+// ORCA_TEST_LM_STAGE=<stage hex>[,<song hex>]: the song part (the match's song, see
+// MatchSync::TestWriteStage).
+std::optional<u32> LmTestSongKnob()
+{
+  static const std::optional<u32> song = []() -> std::optional<u32> {
+    const std::string value = Orca::GetEnv("ORCA_TEST_LM_STAGE");
+    const std::size_t comma = value.find(',');
+    if (comma == std::string::npos || !Orca::UX::TestKnobsAllowed())
+      return std::nullopt;
+    char* end = nullptr;
+    const unsigned long number = std::strtoul(value.c_str() + comma + 1, &end, 16);
+    if (end == value.c_str() + comma + 1 || number == 0 || number > 0xFFFFFFFFul)
+      return std::nullopt;
+    return static_cast<u32>(number);
+  }();
+  return song;
+}
+int LmTestStageKnob()
+{
+  static const int stage = [] {
+    const std::string whole = Orca::GetEnv("ORCA_TEST_LM_STAGE");
+    const std::string value = whole.substr(0, whole.find(','));
+    const auto number = LmNumber(value, 16);
+    return !value.empty() && Orca::UX::TestKnobsAllowed() && number && *number > 0 &&
+                   *number < 0x100 ?
+               static_cast<int>(*number) :
+               -1;
+  }();
+  return stage;
+}
+
+// The pad a port reads while the other player's stream has nothing for it: the buttons they
+// last held (no new press, no release), the sticks and the D-pad at rest (no cursor movement).
+Pad LmPausePad(const Pad& last)
+{
+  GCPadStatus status = Orca::Net::DecodePad(last);
+  status.button &= static_cast<u16>(
+      ~(PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT | PAD_BUTTON_UP | PAD_BUTTON_DOWN));
+  status.stickX = status.stickY = status.substickX = status.substickY = 128;
+  return Orca::Net::EncodePad(status);
+}
+
+// Nothing in this pad moves a cursor.
+bool LmStill(const Pad& pad)
+{
+  const GCPadStatus status = Orca::Net::DecodePad(pad);
+  return status.stickX == 128 && status.stickY == 128 && status.substickX == 128 &&
+         status.substickY == 128 &&
+         (status.button &
+          (PAD_BUTTON_LEFT | PAD_BUTTON_RIGHT | PAD_BUTTON_UP | PAD_BUTTON_DOWN)) == 0;
+}
+
+void LmLogStream(const Match& match, const char* when)
+{
+  const auto& lm = match.lm;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: pad stream {}: {} menu frames; own pads sent {} in {} messages ({} "
+                 "messages not queued); theirs received {}, used {}, timing set again after a gap {} times, dropped "
+                 "at a scene change {}, waiting {}; frames with nothing of theirs {} (plus {} "
+                 "while they were in another scene, {} held to their timing); scene here '{}' "
+                 "(entry {}, frame {}), theirs next '{}'",
+                 when, lm.menu_frames, lm.pads_sent, lm.pad_messages, lm.pad_send_failed,
+                 lm.pads_received, lm.pads_used, lm.pads_idle_skipped, lm.pads_scene_dropped,
+                 lm.remote.size(), lm.pads_starved, lm.pads_ahead, lm.pads_early, lm.scene,
+                 lm.scene_serial, lm.scene_frame,
+                 lm.remote.empty() ? std::string("(none waiting)") : lm.remote.front().scene);
+}
+
+void LmFlushPads(Match& match)
+{
+  auto& lm = match.lm;
+  if (lm.outbox.empty())
+    return;
+  std::string body = fmt::format("{}:{}:{}:", lm.scene_serial, lm.outbox_index, lm.scene);
+  for (const Pad& pad : lm.outbox)
+    body += LmHex(pad);
+  if (Orca::Online::SendSync({-1, static_cast<int>(lm.fight), "pad", std::move(body)}))
+  {
+    lm.pads_sent += lm.outbox.size();
+    ++lm.pad_messages;
+  }
+  else if (lm.pad_send_failed++ < 10)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: WARNING: {} pads of scene '{}' could not be queued for the other "
+                   "player ({} such so far): their copy of this player's menu input has a gap",
+                   lm.outbox.size(), lm.scene, lm.pad_send_failed);
+  }
+  lm.outbox.clear();
+}
+
+// Stage 3d-4, first step (logs only): a casual or ranked room's set state (stage strikes and
+// picks, coin, score, the set's results) is each PC's own under local menus. At the two points it
+// must be the same on both PCs (going into a fight, leaving the results), each PC sends its bytes
+// and compares them with the other's for the same point.
+struct LmSetChecks
+{
+  std::map<std::string, std::string> own, peer;
+  std::map<std::string, int> own_count, peer_count;
+};
+LmSetChecks& LmSets()
+{
+  static LmSetChecks checks;
+  return checks;
+}
+
+void LmCompareSet(const std::string& key)
+{
+  LmSetChecks& c = LmSets();
+  const auto own = c.own.find(key), peer = c.peer.find(key);
+  if (own == c.own.end() || peer == c.peer.end())
+    return;
+  if (own->second == peer->second)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: set state at '{}': the same on both PCs ({} bytes)",
+                   key, own->second.size() / 2);
+  }
+  else
+  {
+    std::string where;
+    int differing = 0;
+    const std::size_t n = std::min(own->second.size(), peer->second.size()) / 2;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      if (own->second.compare(i * 2, 2, peer->second, i * 2, 2) != 0 && differing++ < 24)
+      {
+        where += fmt::format(" +{:#x} {}/{}", i, own->second.substr(i * 2, 2),
+                             peer->second.substr(i * 2, 2));
+      }
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: WARNING: set state at '{}' DIFFERS between the PCs: {} of {} "
+                   "bytes (offset ours/theirs; the stage state is +0x0..+0x3f, the set's results "
+                   "from +0x40):{}{}",
+                   key, differing, n, where,
+                   own->second.size() != peer->second.size() ? "; the sizes differ too" : "");
+  }
+  c.own.erase(own);
+  c.peer.erase(peer);
+}
+
+// This PC's set state at a scene change that is one of the two points; empty with no set state.
+std::string LmSetStateHex(const std::string& from, const std::string& to, std::string* key)
+{
+  namespace BS = Orca::UX::BrawlStages;
+  const bool fight = from == "scSelStage" && to == "scMemoryChange";
+  if (!fight && from != "scVsResult")
+    return {};
+  auto& memory = Core::System::GetInstance().GetMemory();
+  if (memory.Read_U32(BS::kRegion) != BS::kMagic)
+    return {};
+  std::string hex;
+  for (u32 i = 0; i < BS::kRegionSize; ++i)
+    hex += fmt::format("{:02x}", memory.Read_U8(BS::kRegion + i));
+  for (u32 i = 0; i < 0x80; ++i)
+    hex += fmt::format("{:02x}", memory.Read_U8(BS::kResultsSet + i));
+  const std::string point = fight ? "into the fight" : "leaving the results";
+  *key = fmt::format("{} {}", point, ++LmSets().own_count[point]);
+  return hex;
+}
+
+// Every room message waiting: the pad stream to its queue, the rest to the inbox the fight's
+// steps read.
+// Stage 3d-5: the other player's saved tags and controls, sent again when they change them
+// (they were taken once, with their arrival). Put in force only in this PC's menus: a fight plays
+// on what both PCs held at its entry.
+void LmTakePeerControls(Match& match)
+{
+  auto& lm = match.lm;
+  if (!lm.peer_controls_pending || lm.peer_seat < 0)
+    return;
+  std::vector<u8> controls = std::move(*lm.peer_controls_pending);
+  lm.peer_controls_pending.reset();
+  const int frame = match.running + 1;
+  const Orca::Net::KeyframeInfo::Name* now = EntryAt(match, lm.peer_seat, frame);
+  const u64 hash = controls.empty() ? 0 : XXH3_64bits(controls.data(), controls.size());
+  if (now ? now->controls == controls : controls.empty())
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: {}'s controls came again at frame {} ({} bytes, hash {:016x}): "
+                   "the same as held, nothing changed",
+                   lm.peer_name, frame, controls.size(), hash);
+    return;
+  }
+  const std::size_t before = now ? now->controls.size() : 0;
+  std::string name = now ? now->name : lm.peer_name;
+  std::vector<u8> queue = now ? now->queue : std::vector<u8>{};
+  const std::size_t size = controls.size();
+  AddName(match, {lm.peer_seat, frame, std::move(name), std::move(controls), std::move(queue)});
+  ++lm.controls_taken;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: {}'s controls changed: in force here from frame {} ({} bytes, hash "
+                 "{:016x}; {} bytes before; {} change(s) taken so far)",
+                 lm.peer_name, frame, size, hash, before, lm.controls_taken);
+}
+
+void LmTakeMessages(Match& match)
+{
+  auto& lm = match.lm;
+  static u64 s_odd = 0;
+  for (Orca::Net::SyncMessage& message : Orca::Online::TakeSyncMessages())
+  {
+    if (lm.peer_seat >= 0 && message.seat == lm.peer_seat)
+    {
+      if (!std::exchange(lm.heard_any, true))
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Local menus: the first message from {} ('{}') at frame {}, {:.1f} s after "
+                       "their arrival; silence counts from here",
+                       lm.peer_name, message.type, match.running + 1,
+                       lm.last_heard == Clock::time_point{} ?
+                           0.0 :
+                           std::chrono::duration<double>(Clock::now() - lm.last_heard).count());
+      }
+      lm.last_heard = Clock::now();
+    }
+    if (lm.peer_seat >= 0 && message.seat == lm.peer_seat && message.type == "controls")
+    {
+      const auto bytes = LmUnhex(message.body);
+      if (!bytes || bytes->size() > Orca::Net::MAX_CONTROLS)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: a controls message could not be read ({} "
+                                 "bytes)",
+                       message.body.size());
+        continue;
+      }
+      lm.peer_controls_pending = std::move(*bytes);
+      if (lm.phase == LmPhase::Menus && !match.session)
+        LmTakePeerControls(match);
+      else
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: {}'s controls came in phase {}; held until this "
+                                 "PC is back in its menus",
+                       lm.peer_name, LmPhaseName(lm.phase));
+      continue;
+    }
+    if (lm.peer_seat < 0 || message.seat != lm.peer_seat)
+    {
+      if (s_odd++ < 10)
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Local menus: message '{}' from seat {} dropped (the other player is seat "
+                       "{})",
+                       message.type, message.seat, lm.peer_seat);
+      }
+      continue;
+    }
+    if (message.type == "set")
+    {
+      // <point>:<bytes in hex>
+      const std::size_t colon = message.body.find(':');
+      if (colon == std::string::npos || message.body.size() > 600)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: a set message could not be read ({} "
+                                 "bytes)",
+                       message.body.size());
+        continue;
+      }
+      const std::string key = message.body.substr(0, colon);
+      LmSets().peer[key] = message.body.substr(colon + 1);
+      LmCompareSet(key);
+      continue;
+    }
+    if (message.type == "scene")
+    {
+      // <their scene entry>:<from>:<to>:<chosen stage hex>:<variant hex>
+      // and, leaving the character select, :<character>.<colour>.<game kind>.<game file> (hex):
+      // the sender's own panel.
+      const std::vector<std::string_view> fields = LmFields(message.body);
+      const bool sized = fields.size() == 5 || fields.size() == 6;
+      const auto stage = sized ? LmNumber(fields[3], 16) : std::nullopt;
+      const auto variant = sized ? LmNumber(fields[4], 16) : std::nullopt;
+      if (stage && variant && fields.size() == 6)
+      {
+        std::array<u32, 4> part{};
+        std::size_t count = 0;
+        std::string_view rest = fields[5];
+        bool good = true;
+        while (good && count < part.size())
+        {
+          const std::size_t dot = rest.find('.');
+          const auto number = LmNumber(rest.substr(0, dot), 16);
+          good = number.has_value();
+          if (good)
+            part[count++] = static_cast<u32>(*number);
+          if (dot == std::string_view::npos)
+            break;
+          rest.remove_prefix(dot + 1);
+        }
+        if (good && count == 4 && part[0] <= 0x29 && part[1] < 0x20 && part[2] <= 0xFF &&
+            part[3] <= 0xFF)
+        {
+          lm.peer_panel = {true, 1, part[0], part[1], static_cast<u8>(part[2]),
+                           static_cast<u8>(part[3])};
+          NOTICE_LOG_FMT(ROLLBACK, "Local menus: the other player's own panel as they left the "
+                                   "character select: {}",
+                         MatchSync::DescribePanel(lm.peer_panel));
+        }
+        else
+        {
+          NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: the panel in a scene message could not "
+                                   "be read ('{}')",
+                         fields[5].substr(0, 40));
+        }
+      }
+      if (!stage || !variant || fields[1].size() > 40 || fields[2].size() > 40)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: a scene message could not be read ({} "
+                                 "bytes)",
+                       message.body.size());
+        continue;
+      }
+      lm.peer_from = std::string(fields[1]);
+      lm.peer_to = std::string(fields[2]);
+      const bool bound = (lm.peer_from == "scSelStage" && lm.peer_to == "scMemoryChange") ||
+                         (lm.peer_fight_bound && lm.peer_to == "scMelee");
+      if (bound && !lm.peer_fight_bound)
+      {
+        lm.peer_stage = static_cast<u16>(*stage);
+        lm.peer_variant = static_cast<u8>(*variant);
+        lm.peer_bound_at = Clock::now();
+      }
+      lm.peer_fight_bound = bound;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: the other PC went '{}' -> '{}' (their entry {}){}; this game is "
+                     "in '{}' at scene frame {}, {} of their pads waiting",
+                     lm.peer_from, lm.peer_to, fields[0],
+                     bound ? fmt::format(", into the fight on stage {:04x} variant {:#x}",
+                                         lm.peer_stage, lm.peer_variant) :
+                             std::string(),
+                     lm.scene, lm.scene_frame, lm.remote.size());
+      continue;
+    }
+    if (message.type != "pad")
+    {
+      if (lm.inbox.size() >= 64)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: 64 messages unread; the oldest ('{}' of "
+                                 "fight {}) is dropped",
+                       lm.inbox.front().type, lm.inbox.front().match);
+        lm.inbox.erase(lm.inbox.begin());
+      }
+      lm.inbox.push_back(std::move(message));
+      continue;
+    }
+    const std::string_view body = message.body;
+    // <their scene entry>:<scene frame of the first pad>:<scene name>:<pads in hex>
+    const std::size_t npos = std::string_view::npos;
+    const std::size_t colon = body.find(':'), last = body.rfind(':');
+    const std::size_t first = colon == npos ? npos : body.find(':', colon + 1);
+    const bool shaped = first != npos && first < last;
+    const auto serial = shaped ? LmNumber(body.substr(0, colon)) : std::nullopt;
+    const auto index = shaped ? LmNumber(body.substr(colon + 1, first - colon - 1)) : std::nullopt;
+    const auto bytes = shaped ? LmUnhex(body.substr(last + 1)) : std::nullopt;
+    const std::size_t pad_size = Pad{}.size();
+    if (!serial || *serial < 0 || !index || *index < 0 || *index > 0x7fffffff || !bytes ||
+        bytes->empty() || bytes->size() % pad_size != 0 || last - first - 1 > 40)
+    {
+      if (s_odd++ < 10)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: WARNING: a pad message could not be read ({} bytes)",
+                       body.size());
+      }
+      continue;
+    }
+    const std::string scene(body.substr(first + 1, last - first - 1));
+    for (std::size_t at = 0; at < bytes->size(); at += pad_size)
+    {
+      Match::LocalMenus::RemotePad entry;
+      entry.serial = static_cast<u32>(*serial);
+      entry.scene = scene;
+      entry.index = static_cast<u32>(*index + static_cast<long long>(at / pad_size));
+      std::copy_n(bytes->begin() + at, pad_size, entry.pad.begin());
+      // Their port stays plugged in whatever arrives.
+      entry.pad[0] &= static_cast<u8>(~Orca::Net::PAD_WIRE_UNPLUGGED);
+      lm.remote.push_back(std::move(entry));
+      ++lm.pads_received;
+    }
+    if (lm.remote.size() > LM_REMOTE_MOST)
+    {
+      const std::size_t drop = lm.remote.size() - LM_REMOTE_MOST;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: WARNING: {} of the other player's pads waiting (scene '{}', this "
+                     "game is in '{}'); the oldest {} are dropped",
+                     lm.remote.size(), lm.remote.front().scene, lm.scene, drop);
+      lm.remote.erase(lm.remote.begin(), lm.remote.begin() + drop);
+      lm.pads_scene_dropped += drop;
+    }
+  }
+}
+
+// The first message of this fight with this tag, taken out of the inbox.
+std::optional<Orca::Net::SyncMessage> LmTake(Match& match, std::string_view type)
+{
+  auto& inbox = match.lm.inbox;
+  for (auto it = inbox.begin(); it != inbox.end(); ++it)
+  {
+    if (it->type == type && it->match == static_cast<int>(match.lm.fight))
+    {
+      Orca::Net::SyncMessage message = std::move(*it);
+      inbox.erase(it);
+      return message;
+    }
+  }
+  return std::nullopt;
+}
+
+// A new other player, or none: everything about the last one goes; this PC's own scene tracking
+// stays (their pads are timed against it).
+void LmReset(Match::LocalMenus* lm)
+{
+  Match::LocalMenus fresh;
+  fresh.scene = lm->scene;
+  fresh.scene_serial = lm->scene_serial;
+  fresh.scene_frame = lm->scene_frame;
+  *lm = std::move(fresh);
+}
+void LmEndFight(Match& match, const std::string& why, bool keep_result = false);
+
+// LmPeerGone's reason when it is this player who leaves, by the idle limit.
+constexpr const char* LM_IDLE_WHY = "this player was idle";
+
+// The other player is gone (left, or the room ended): this game goes on alone.
+void LmPeerGone(Match& match, const std::string& why)
+{
+  auto& lm = match.lm;
+  if (lm.peer_seat < 0)
+    return;
+  const int seat = lm.peer_seat;
+  const std::string name = lm.peer_name;
+  const double silent_s =
+      lm.last_heard == Clock::time_point{} ?
+          0.0 :
+          std::chrono::duration<double>(Clock::now() - lm.last_heard).count();
+  const bool was_silent = lm.silent || (lm.heard_any && silent_s >= 3.0 &&
+                                        lm.phase == LmPhase::Menus && !lm.peer_fight_bound);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: {} (seat {}) is gone at frame {} ({}); phase {}, fight {}, {} fights "
+                 "played, {} refused",
+                 name, seat, match.running + 1, why, LmPhaseName(lm.phase), lm.fight,
+                 lm.fights_played, lm.fights_refused);
+  LmLogStream(match, "at the other player's leaving");
+  if (match.session)
+    LmEndFight(match, "the other player left: " + why);
+  LmReset(&lm);
+  match.port_names.erase(seat);
+  ++match.names_version;
+  Orca::Online::SetOpponentPlugged(false);
+  Orca::Status::State(match.joining ? "host-left" : "friend-left " + why);
+  match.friend_left_told = true;
+  // Stage 3d-5: said on the overlay, and as what it was. The room gives no reason for an
+  // ordinary leave or a lost connection alike, so a player who had gone silent first counts as
+  // disconnected.
+  const std::string notice =
+      why == LM_IDLE_WHY            ? std::string("You left the room: no input for too long") :
+      why == "stalled"              ? fmt::format("{}'s game stopped responding", name) :
+      why == "desync"               ? fmt::format("{} left: the games went out of sync", name) :
+      why.starts_with("the room ended") ? std::string("The room ended") :
+      was_silent                    ? fmt::format("{} disconnected", name) :
+                                      fmt::format("{} left", name);
+  // Only a plain leave or a lost connection: the other reasons are said as before.
+  if (why != LM_IDLE_WHY && why != "stalled" && why != "desync" &&
+      !why.starts_with("the room ended") && LeaveIsSaid(notice))
+  {
+    return;
+  }
+  NOTICE_LOG_FMT(ROLLBACK, "Local menus: shown on the overlay: '{}' (reason '{}', silent for "
+                           "{:.1f} s before)",
+                 notice, why, silent_s);
+  Orca::UX::ShowToast(notice);
+  Core::DisplayMessage(notice, 6000);
+}
+
+// Arrivals and leavings, on both PCs (HostEvents and PumpJoin do not run under local menus).
+void LmPeerEvents(Match& match)
+{
+  auto& lm = match.lm;
+  using Kind = Orca::Net::PeerEvent::Kind;
+  for (const Orca::Net::PeerEvent& event : Orca::Online::TakePeerEvents())
+  {
+    if (event.kind == Kind::Arrived)
+    {
+      const bool wrong_side = match.joining ? !event.host : event.host;
+      if (event.seat < 0 || event.seat >= Orca::Net::MAX_SEATS || event.seat == match.local_seat ||
+          wrong_side || (lm.peer_seat >= 0 && lm.peer_seat != event.seat))
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Local menus: ignoring {} at seat {}{} (this game is seat {}, the other "
+                       "player seat {}): two players only for now",
+                       event.name, event.seat, event.host ? ", who hosts" : "", match.local_seat,
+                       lm.peer_seat);
+        if (!match.joining && event.seat > 0 && event.seat < Orca::Net::MAX_SEATS &&
+            event.seat != lm.peer_seat && !event.host)
+        {
+          Orca::Online::DropPeer(event.seat, "room_full");
+        }
+        continue;
+      }
+      // The same seat again: their game restarted or reconnected. Its counts start over.
+      if (lm.peer_seat == event.seat)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: seat {} arrived again (phase {}, fight {})",
+                       event.seat, LmPhaseName(lm.phase), lm.fight);
+        if (match.session)
+          LmEndFight(match, "the other player arrived again");
+      }
+      LmReset(&lm);
+      lm.peer_seat = event.seat;
+      lm.peer_name = event.name.empty() ? "your friend" : event.name;
+      lm.last_heard = lm.own_active = Clock::now();
+      AddName(match, {event.seat, match.running + 1, event.name, event.controls, event.queue});
+      if (match.joining)
+      {
+        match.host_here = true;
+        match.host_seat = event.seat;
+        match.host_name = lm.peer_name;
+      }
+      else
+      {
+        Orca::Online::SetOpponentPlugged(true);
+        Orca::UX::Search::End();
+        Orca::Status::State("friend-joined");
+        match.friend_left_told = false;
+      }
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: {} is here on port {} (seat {}{}{}) at frame {}; this game is "
+                     "seat {} on port {} ({}); each game keeps its own menus, fights sync at their "
+                     "first frame; room {}",
+                     lm.peer_name, Orca::Online::SeatPort(event.seat) + 1, event.seat,
+                     event.controls.empty() ? "" : ", with their own controls",
+                     event.recovering ? ", recovering" : "", match.running + 1, match.local_seat,
+                     Orca::Online::SeatPort(match.local_seat) + 1,
+                     match.joining ? "joined" : "hosting", Orca::Online::StatusLine());
+      Core::DisplayMessage(fmt::format("{} is in Port {}", lm.peer_name,
+                                       Orca::Online::SeatPort(event.seat) + 1),
+                           4000);
+    }
+    else if (event.kind == Kind::Left)
+    {
+      if (event.seat == lm.peer_seat || (match.joining && event.host))
+        LmPeerGone(match, event.reason.empty() ? "left" : event.reason);
+    }
+    else
+    {
+      // Keyframe offers, join holds, names and co-seats belong to the shared menus.
+      static u64 s_other = 0;
+      if (s_other++ < 10)
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: room event {} from seat {} not used",
+                       static_cast<int>(event.kind), event.seat);
+      }
+    }
+  }
+}
+
+// Stage 3d-5: the idle limit, the silence notice and this player's controls sent again when they
+// change. Once a menu frame with the other player in the room.
+//
+// Idle limit (PORT_GUIDE gap 3d): in a casual room, five minutes in the menus with
+// no input from this player and this game leaves the room, with a warning 30 s before. Not in
+// private rooms (friends may wait for each other), not in ranked ones (the set's own timers
+// rule there). ORCA_TEST_LM_IDLE=<seconds> (test knobs only) sets the limit and applies it in
+// any room.
+constexpr std::chrono::seconds LM_IDLE_LIMIT{300};
+constexpr std::chrono::seconds LM_IDLE_WARN_BEFORE{30};
+constexpr std::chrono::seconds LM_SILENT_AFTER{3};
+constexpr std::chrono::seconds LM_SILENT_AGAIN{10};
+
+std::chrono::seconds LmIdleLimit(bool* forced)
+{
+  static const int knob = [] {
+    const std::string value = Orca::GetEnv("ORCA_TEST_LM_IDLE");
+    if (value.empty() || !Orca::UX::TestKnobsAllowed())
+      return 0;
+    const auto seconds = LmNumber(value);
+    return seconds && *seconds >= 5 && *seconds <= 3600 ? static_cast<int>(*seconds) : 0;
+  }();
+  *forced = knob > 0;
+  return knob > 0 ? std::chrono::seconds(knob) : LM_IDLE_LIMIT;
+}
+
+// A button held, a stick well off its centre or a trigger well down (a stick that rests a little
+// off centre is not input).
+bool LmPadActive(const Pad& pad)
+{
+  const auto off = [](u8 value) { return std::abs(static_cast<int>(static_cast<s8>(value))); };
+  if (pad[0] & Orca::Net::PAD_WIRE_UNPLUGGED)
+    return false;
+  return pad[0] != 0 || pad[1] != 0 || off(pad[2]) > 40 || off(pad[3]) > 40 || off(pad[4]) > 40 ||
+         off(pad[5]) > 40 || pad[6] > 60 || pad[7] > 60;
+}
+
+void LmUpkeep(Match& match, const Pad& own)
+{
+  auto& lm = match.lm;
+  if (lm.peer_seat < 0 || lm.phase != LmPhase::Menus)
+    return;
+  const auto now = Clock::now();
+  const auto seconds = [](Clock::duration d) {
+    return std::chrono::duration<double>(d).count();
+  };
+
+  // 1. The idle limit.
+  if (lm.own_active == Clock::time_point{} || LmPadActive(own))
+  {
+    if (lm.idle_warned)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Local menus: idle limit: input again at frame {} after {:.0f} s; "
+                               "the count starts over",
+                     match.running + 1, seconds(now - lm.own_active));
+    }
+    lm.own_active = now;
+    lm.idle_warned = false;
+  }
+  bool forced = false;
+  const std::chrono::seconds limit = LmIdleLimit(&forced);
+  if ((forced || Orca::Online::RoomQueue() == "casual") && !match.leave_requested)
+  {
+    const auto idle = now - lm.own_active;
+    const auto warn_at = limit - std::min(LM_IDLE_WARN_BEFORE, limit / 2);
+    if (idle >= limit)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: idle limit: no input from this player for {:.0f} s in the menus "
+                     "(limit {} s{}, room queue '{}', scene '{}', frame {}): leaving the room",
+                     seconds(idle), limit.count(), forced ? ", set by the test knob" : "",
+                     Orca::Online::RoomQueue(), lm.scene, match.running + 1);
+      Orca::Online::SetLeaveReason("idle");
+      Orca::Status::Report("idle", "You left the room after a long time without input");
+      lm.idle_leave = true;
+      lm.own_active = now;
+      lm.idle_warned = false;
+    }
+    else if (!lm.idle_warned && idle >= warn_at)
+    {
+      lm.idle_warned = true;
+      const long long left = std::chrono::duration_cast<std::chrono::seconds>(limit - idle).count();
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: idle limit: no input for {:.0f} s (limit {} s{}); warned, {} s "
+                     "left",
+                     seconds(idle), limit.count(), forced ? ", set by the test knob" : "", left);
+      Orca::UX::ShowToast(fmt::format("No input: you leave the room in {} seconds", left));
+    }
+  }
+
+  // 2. Their silence. They send pads on every one of their menu frames, so seconds of nothing
+  // mean a stalled game or a lost link (their fight's loading sends none: not counted).
+  if (lm.last_heard == Clock::time_point{})
+    lm.last_heard = now;
+  const auto quiet = now - lm.last_heard;
+  if (lm.heard_any && quiet >= LM_SILENT_AFTER && !lm.peer_fight_bound)
+  {
+    if (!lm.silent || now - lm.silent_shown >= LM_SILENT_AGAIN)
+    {
+      if (!lm.silent)
+      {
+        lm.silent_since = lm.last_heard;
+        ++lm.silences;
+      }
+      lm.silent = true;
+      lm.silent_shown = now;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: nothing heard from {} for {:.1f} s (frame {}, scene '{}' frame "
+                     "{}; their last change '{}' -> '{}'; {} of their pads waiting; silence {} "
+                     "of this stay)",
+                     lm.peer_name, seconds(quiet), match.running + 1, lm.scene, lm.scene_frame,
+                     lm.peer_from, lm.peer_to, lm.remote.size(), lm.silences);
+      const std::string silence = fmt::format("No signal from {} for {} seconds", lm.peer_name,
+                                              static_cast<int>(seconds(quiet)));
+      if (!LeaveIsSaid(silence))
+        Orca::UX::ShowToast(silence);
+    }
+  }
+  else if (lm.silent && quiet < LM_SILENT_AFTER)
+  {
+    lm.silent = false;
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: {} is heard again at frame {} after {:.1f} s of nothing",
+                   lm.peer_name, match.running + 1, seconds(now - lm.silent_since));
+    Orca::UX::ShowToast(fmt::format("{} is back", lm.peer_name));
+  }
+
+  // 3. This player's saved tags and controls: sent once after the other player arrived (so both
+  // PCs hold the same from then on), and again whenever they change.
+  std::vector<u8> controls = Orca::Events::OwnControls();
+  if ((!lm.controls_sent_once || controls != lm.controls_sent) &&
+      controls.size() <= Orca::Net::MAX_CONTROLS)
+  {
+    const bool sent = LmSend(match, "controls", LmHex(controls));
+    ++lm.controls_sends;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: this player's controls {} at frame {}: {} bytes, hash {:016x} "
+                   "({} bytes before; send {} of this stay{})",
+                   lm.controls_sent_once ? "CHANGED, sent again" : "sent once after the arrival",
+                   match.running + 1, controls.size(),
+                   controls.empty() ? 0 : XXH3_64bits(controls.data(), controls.size()),
+                   lm.controls_sent.size(), lm.controls_sends,
+                   sent ? "" : "; WARNING: the message could not be queued");
+    lm.controls_sent = std::move(controls);
+    lm.controls_sent_once = true;
+  }
+  // Theirs that came during a fight.
+  if (lm.peer_controls_pending && !match.session)
+    LmTakePeerControls(match);
+}
+
+// One frame outside a session with the other player in the room (RunSolo): this player's pad to
+// their stream, their port from theirs.
+void LmSoloPads(Match& match, int frame, Pads* pads)
+{
+  auto& lm = match.lm;
+  if (lm.peer_seat >= 0 && (lm.phase == LmPhase::Countdown || lm.phase == LmPhase::Entered))
+  {
+    ++lm.menu_frames;
+    // Without held buttons: both players' ports connected and at rest, the
+    // same on both PCs, whatever either player presses. The same while the fight loads (at
+    // rest, no press there can come to differ).
+    (*pads)[match.local_seat] = Pad{};
+    (*pads)[lm.peer_seat] = Pad{};
+    return;
+  }
+  const std::string scene =
+      Region::ReadSceneState(Core::System::GetInstance().GetMemory()).name;
+  if (scene != lm.scene)
+  {
+    LmFlushPads(match);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: scene '{}' -> '{}' at frame {} (entry {}); {} of the other "
+                   "player's pads waiting{}",
+                   lm.scene, scene, frame, lm.scene_serial + 1, lm.remote.size(),
+                   lm.remote.empty() ? std::string() :
+                                       fmt::format(", the next from their '{}' (entry {})",
+                                                   lm.remote.front().scene,
+                                                   lm.remote.front().serial));
+    // Stage 3d slice 2: the other PC is told, after the last pads of the scene left (the
+    // messages keep their order), so it can follow without the press that did this.
+    if (lm.peer_seat >= 0)
+    {
+      const MatchSync::MenuState menu =
+          MatchSync::ReadMenuState(Core::System::GetInstance().GetMemory());
+      std::string body = fmt::format("{}:{}:{}:{:x}:{:x}", lm.scene_serial + 1, lm.scene, scene,
+                                     menu.stage, menu.variant);
+      if (lm.scene == "scSelctCharacter" && lm.own_panel.readable &&
+          lm.own_panel.player_kind == 1 && lm.own_panel.char_kind != 0x28)
+      {
+        body += fmt::format(":{:x}.{:x}.{:x}.{:x}", lm.own_panel.char_kind, lm.own_panel.colour,
+                            lm.own_panel.gm_kind, lm.own_panel.gm_file);
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: this PC's own panel sent with the scene change: {}",
+                       MatchSync::DescribePanel(lm.own_panel));
+      }
+      LmSend(match, "scene", body);
+      std::string key;
+      if (const std::string hex = LmSetStateHex(lm.scene, scene, &key); !hex.empty())
+      {
+        LmSend(match, "set", key + ":" + hex);
+        LmSets().own[key] = hex;
+        NOTICE_LOG_FMT(ROLLBACK, "Local menus: set state at '{}' sent: stage state {}, results {}",
+                       key, hex.substr(0, 0x80), hex.substr(0x80, 64));
+        LmCompareSet(key);
+      }
+    }
+    // Their panel stays until this PC has left the character select it belongs to (it can
+    // arrive before this PC is even on that screen).
+    if (lm.scene == "scSelctCharacter")
+      lm.peer_panel = {};
+    lm.own_panel = {};
+    lm.scene = scene;
+    ++lm.scene_serial;
+    lm.scene_frame = 0;
+    lm.align_serial = 0xffffffff;
+    // Their last change was about the scene this PC has now left.
+    lm.peer_from.clear();
+    lm.peer_to.clear();
+    lm.no_pads_frames = 0;
+    lm.follow_hold = 0;
+    lm.follow_press = false;
+    lm.follow_press_frames = 0;
+    lm.follow_stage_written = false;
+  }
+  const s64 now = lm.scene_frame++;
+  if (lm.peer_seat < 0)
+    return;
+  LmUpkeep(match, (*pads)[match.local_seat]);
+  // The panel is gone by the time the scene change is seen, so it is read while the screen is up.
+  if (lm.scene == "scSelctCharacter")
+  {
+    const MatchSync::CssPanel mine = MatchSync::ReadCssPanel(
+        Core::System::GetInstance().GetMemory(),
+        static_cast<u32>(Orca::Online::SeatPort(match.local_seat)));
+    if (mine.readable)
+      lm.own_panel = mine;
+  }
+  ++lm.menu_frames;
+  if (lm.outbox.empty())
+    lm.outbox_index = static_cast<u32>(now);
+  lm.outbox.push_back((*pads)[match.local_seat]);
+  if (lm.outbox.size() >= LM_PADS_PER_MESSAGE)
+    LmFlushPads(match);
+
+  auto& queue = lm.remote;
+  // Their stream moved on to this scene while pads of an earlier one were left: those go.
+  if (!queue.empty() && queue.front().scene != lm.scene)
+  {
+    const auto mine = std::ranges::find_if(
+        queue, [&](const Match::LocalMenus::RemotePad& pad) { return pad.scene == lm.scene; });
+    if (mine != queue.end())
+    {
+      lm.pads_scene_dropped += static_cast<u64>(mine - queue.begin());
+      queue.erase(queue.begin(), mine);
+    }
+  }
+  Pad pad = LmPausePad(lm.remote_last);
+  if (!queue.empty() && queue.front().scene == lm.scene)
+  {
+    if (queue.front().serial != lm.align_serial)
+    {
+      // A new entry of theirs for this scene. Their pads keep their scene frame here; only when
+      // they were in the scene long before this PC (a friend arriving) do they start at once.
+      // Run 055102: played as they came, a held D-pad direction had one-frame holes wherever a
+      // message was a frame late, the cursor's speed-up started over, and it stopped on another
+      // character. So every pad of an entry plays at its scene frame plus one fixed number: zero
+      // when they are comfortably ahead of this PC, otherwise whatever puts the first one
+      // LM_JITTER frames from now. Nothing is skipped; a gap in their stream starts over.
+      lm.align_serial = queue.front().serial;
+      const s64 ahead = static_cast<s64>(queue.front().index) - now;
+      lm.align = ahead >= LM_JITTER && ahead <= LM_ALIGN_MOST ? 0 : ahead - LM_JITTER;
+      static u64 s_timing_lines = 0;
+      if (++s_timing_lines <= 200)
+        NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: their pads of '{}' (their entry {}) start at their scene frame "
+                     "{}, this game is at scene frame {}: {}",
+                     lm.scene, lm.align_serial, queue.front().index, now,
+                     lm.align == 0 ? fmt::format("held {} frames, played at their own scene frame",
+                                                 ahead) :
+                     lm.align > 0  ? fmt::format("too far ahead, played {} frames early from now on",
+                                                 lm.align) :
+                                     fmt::format("played {} frames late from now on", -lm.align));
+    }
+    const auto due = [&](const Match::LocalMenus::RemotePad& entry) {
+      return static_cast<s64>(entry.index) - lm.align - now;
+    };
+    if (due(queue.front()) <= 0)
+    {
+      pad = queue.front().pad;
+      queue.pop_front();
+      ++lm.pads_used;
+      // Test knob: some of their presses never arrive in this scene.
+      if (const LmTestDrop& drop = LmTestDropKnob();
+          drop.on && drop.host == !match.joining && (drop.scene == "*" || drop.scene == lm.scene))
+      {
+        GCPadStatus status = Orca::Net::DecodePad(pad);
+        status.button &= static_cast<u16>(~drop.mask);
+        pad = Orca::Net::EncodePad(status);
+      }
+    }
+    else
+    {
+      ++lm.pads_early;
+    }
+    lm.no_pads_frames = 0;
+  }
+  else if (queue.empty())
+  {
+    // A gap in their stream (more than LM_JITTER frames late, or they are in a fight's loading):
+    // the next pad sets the timing again.
+    if (lm.align_serial != 0xffffffff)
+      ++lm.pads_idle_skipped;  // counted as "timing set again" in the stream's totals
+    lm.align_serial = 0xffffffff;
+    ++lm.pads_starved;
+  }
+  else
+  {
+    ++lm.pads_ahead;
+  }
+  if (queue.empty() || queue.front().scene != lm.scene)
+    ++lm.no_pads_frames;
+  // Following out of the stage select (LmFollow): their port presses A while the game is still
+  // choosing, on even ticks of the stage select's own clock so every press is a new one (as
+  // Subspace's stage strikes press it).
+  if (lm.follow_press && lm.scene == "scSelStage")
+  {
+    const MatchSync::MenuState menu =
+        MatchSync::ReadMenuState(Core::System::GetInstance().GetMemory());
+    GCPadStatus status = Orca::Net::DecodePad(LmPausePad(Pad{}));
+    status.button = 0;
+    if (menu.sss_task && menu.sss_state == 0 && (menu.sss_clock & 1) == 0)
+      status.button |= PAD_BUTTON_A;
+    pad = Orca::Net::EncodePad(status);
+    ++lm.follow_press_frames;
+  }
+  (*pads)[lm.peer_seat] = pad;
+  lm.remote_last = pad;
+  if (lm.menu_frames % 1800 == 0)
+    LmLogStream(match, fmt::format("at frame {}", frame).c_str());
+}
+
+// The fight is not played together: this game goes on in it alone (the other player's port fed
+// from their stream, as in a menu) until its player leaves it.
+void LmRefuse(Match& match, const std::string& why)
+{
+  auto& lm = match.lm;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {} REFUSED at frame {} (phase {}): {}; this game goes on "
+                 "without a session until the fight scene ends",
+                 lm.fight, match.running + 1, LmPhaseName(lm.phase), why);
+  if (lm.peer_seat >= 0)
+    LmSend(match, "over", why.substr(0, 200));
+  lm.phase = LmPhase::Refused;
+  lm.why = why;
+  ++lm.fights_refused;
+  Core::DisplayMessage(fmt::format("This match is not played together: {}", why), 10000);
+  if (match.port)
+    match.port->ResetPacing();
+}
+
+enum class LmWait
+{
+  Got,
+  TimedOut,
+  Gone,
+  Stopped,
+  PeerOver,
+};
+
+const char* LmWaitText(LmWait wait)
+{
+  switch (wait)
+  {
+  case LmWait::Got:
+    return "arrived";
+  case LmWait::TimedOut:
+    return "nothing from the other player in time";
+  case LmWait::Gone:
+    return "the other player left";
+  case LmWait::Stopped:
+    return "this game is stopping";
+  case LmWait::PeerOver:
+    return "the other player's game gave this fight up";
+  }
+  return "?";
+}
+
+// Holds the game at the loop top until `ready` (no guest code runs; the room's own thread keeps
+// the connection going), reading arrivals, leavings and messages meanwhile.
+LmWait LmWaitFor(Core::System& system, Match& match, Clock::time_point since, const char* what,
+                 const std::function<bool()>& ready,
+                 std::chrono::seconds limit = LM_WAIT_LIMIT)
+{
+  // Read gaps (log only): the whole hold counts as the fight barrier's.
+  const Rollback::GapTime gap_time(Rollback::GapCause::FightBarrier);
+  auto next_note = std::chrono::seconds(5);
+  for (;;)
+  {
+    if (!Orca::Online::RoomEnded())
+    {
+      LmPeerEvents(match);
+      LmTakeMessages(match);
+    }
+    if (ready())
+      return LmWait::Got;
+    if (match.lm.peer_seat < 0 || Orca::Online::RoomEnded())
+      return LmWait::Gone;
+    if (LmTake(match, "over"))
+      return LmWait::PeerOver;
+    if (Stopping(system))
+      return LmWait::Stopped;
+    const auto waited = Clock::now() - since;
+    if (waited > limit)
+      return LmWait::TimedOut;
+    if (waited > next_note)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: still waiting for {} after {} s ({} "
+                               "messages unread)",
+                     match.lm.fight, what, next_note.count(), match.lm.inbox.size());
+      next_note += std::chrono::seconds(5);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+// Step 1, scene entry. `pending`: the fight scene is queued, not yet current.
+void LmEnterFight(const Core::CPUThreadGuard& guard, Match& match, bool pending)
+{
+  auto& lm = match.lm;
+  Core::System& system = guard.GetSystem();
+  const auto since = Clock::now();
+  lm.report_id = 0;
+  lm.report_end = 0;
+  lm.session_first = -1;
+  LmFlushPads(match);
+  LmTakeMessages(match);
+  // Earlier fights' messages are done with. The host numbers the fights; its "over" tells the
+  // joiner a fight it never entered has gone by.
+  const u32 fight_before = lm.fight;
+  for (const Orca::Net::SyncMessage& message : lm.inbox)
+  {
+    if (message.type == "over" && match.joining && message.match > 0)
+      lm.fight = std::max(lm.fight, static_cast<u32>(message.match));
+  }
+  if (!match.joining)
+  {
+    // The joiner's picks that were followed by its giving a fight up are of that fight.
+    std::size_t last_over = lm.inbox.size();
+    for (std::size_t i = 0; i < lm.inbox.size(); ++i)
+    {
+      if (lm.inbox[i].type == "over")
+        last_over = i;
+    }
+    std::size_t stale = 0;
+    for (std::size_t i = last_over < lm.inbox.size() ? last_over : 0; i-- > 0;)
+    {
+      if (lm.inbox[i].type == "picks")
+      {
+        lm.inbox.erase(lm.inbox.begin() + static_cast<std::ptrdiff_t>(i));
+        ++stale;
+      }
+    }
+    if (stale > 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Local menus: {} set(s) of the joiner's picks were of a fight it "
+                               "gave up; dropped",
+                     stale);
+    }
+  }
+  // (The joiner's picks stay whatever their number: it numbers by guess, and the ones of a fight
+  // it gave up have just gone.)
+  std::erase_if(lm.inbox, [&](const Orca::Net::SyncMessage& message) {
+    return message.match <= static_cast<int>(lm.fight) && message.type != "picks";
+  });
+  // The host gave up a fight this game never entered: most likely this one, reached too late.
+  // Its next fight's setup may still be on the way, so a short wait and not the long one.
+  const bool given_up = lm.fight > fight_before;
+  if (given_up)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: the host's game gave up fight {} before this game entered a "
+                   "fight (the last here was {}); waiting 3 s for a newer one's setup",
+                   lm.fight, fight_before);
+  }
+  // Stage 3d, the setup by message. What a player picked is theirs to say, not what their button
+  // presses happened to do on the other PC: each PC reads its own player's entry and worn name
+  // tag here, where the menus have just built the setup and the fight scene has read nothing.
+  // The joiner sends its own to the host; the host puts them into its setup and sends the whole
+  // setup, the rules and its own tag; the joiner takes all of it.
+  auto& memory = system.GetMemory();
+  const u32 own_port = static_cast<u32>(Orca::Online::SeatPort(match.local_seat));
+  const u32 peer_port = static_cast<u32>(Orca::Online::SeatPort(lm.peer_seat));
+  if (const LmTestPick& knob = LmTestPickKnob(); knob.on && knob.host == !match.joining)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: TEST: this PC's own pick changed at the entry: {}",
+                   MatchSync::TestWritePick(guard, own_port, knob.character, knob.costume));
+  }
+  if (const int stage = LmTestStageKnob(); stage >= 0 && !match.joining)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: TEST: the host's stage changed at the entry: {}",
+                   MatchSync::TestWriteStage(guard, static_cast<u16>(stage), LmTestSongKnob()));
+  }
+  const std::vector<u8> own_entry = MatchSync::PlayerEntry(memory, own_port);
+  const u32 own_slot = MatchSync::NameTagOf(memory, own_port);
+  const Orca::UX::WornTag own_tag = Orca::UX::ReadWornTag(guard, own_slot);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: this PC's own picks at the entry (frame {}, the fight scene {}): "
+                 "P{} entry {}; name-tag slot {} ({}{}{}); P{}'s entry as their button presses "
+                 "left it here {} (name-tag slot {})",
+                 match.running + 1, pending ? "queued" : "current", own_port + 1,
+                 LmHex(own_entry), own_slot, LmTagName(own_tag), own_tag.worn ? ", controls " : "",
+                 own_tag.worn ? LmHex(own_tag.profile) : std::string(), peer_port + 1,
+                 LmHex(MatchSync::PlayerEntry(memory, peer_port)),
+                 MatchSync::NameTagOf(memory, peer_port));
+  // Their worn tag into this game: a slot of this PC's own table that holds it, written as their
+  // entry's name-tag number.
+  const auto wear_theirs = [&](const Orca::UX::WornTag& tag) {
+    u32 slot = MatchSync::NO_NAME_TAG;
+    std::string note = "they wear none";
+    if (tag.worn)
+    {
+      const int lent = Orca::UX::LendTag(guard, static_cast<int>(peer_port), tag, &note);
+      if (lent >= 0)
+        slot = static_cast<u32>(lent);
+      else
+        note = "WARNING: " + note + "; their fighter has NO name tag here";
+    }
+    const u32 before = MatchSync::NameTagOf(memory, peer_port);
+    const bool written = MatchSync::WriteNameTag(guard, peer_port, slot);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: P{}'s name tag {}{}{}: {}; their entry's name-tag slot "
+                   "{} -> {}{}",
+                   lm.fight, peer_port + 1, LmTagName(tag), tag.worn ? ", controls " : "",
+                   tag.worn ? LmHex(tag.profile) : std::string(), note, before, slot,
+                   written ? "" : " (WARNING: could not be written)");
+  };
+  std::vector<u8> host_block;
+  if (!match.joining)
+  {
+    ++lm.fight;
+    lm.seed = NewHistorySeed();
+    std::optional<Orca::Net::SyncMessage> picks;
+    const LmWait wait = LmWaitFor(system, match, since, "the joiner's picks", [&] {
+      // The last to arrive.
+      for (auto it = lm.inbox.begin(); it != lm.inbox.end();)
+      {
+        if (it->type == "picks")
+        {
+          picks = std::move(*it);
+          it = lm.inbox.erase(it);
+        }
+        else
+        {
+          ++it;
+        }
+      }
+      return picks.has_value();
+    });
+    if (lm.peer_seat < 0)
+      return;
+    if (wait != LmWait::Got)
+    {
+      lm.phase = LmPhase::Entered;
+      LmRefuse(match, fmt::format("the joiner's game never reached the match ({})",
+                                  LmWaitText(wait)));
+      return;
+    }
+    const std::vector<std::string_view> fields = LmFields(picks->body);
+    const auto port = fields.size() == 4 ? LmNumber(fields[0]) : std::nullopt;
+    const auto entry = fields.size() == 4 ? LmUnhex(fields[1]) : std::nullopt;
+    const auto tag = fields.size() == 4 ? LmTagFrom(fields[2], fields[3]) : std::nullopt;
+    if (!port || *port != static_cast<long long>(peer_port) || !entry || !tag)
+    {
+      lm.phase = LmPhase::Entered;
+      LmRefuse(match, fmt::format("the joiner's picks could not be read ({} bytes, {} fields, "
+                                  "port {})",
+                                  picks->body.size(), fields.size(), port.value_or(-1)));
+      return;
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: the joiner's picks after {:.0f} ms (sent as fight {}): "
+                   "P{} entry {}: {}",
+                   lm.fight, MsSince(since), picks->match, peer_port + 1, LmHex(*entry),
+                   MatchSync::TakePlayerPicks(guard, peer_port, *entry));
+    wear_theirs(*tag);
+    host_block = MatchSync::InitBlock(memory);
+    const std::vector<u8> setup = MatchSync::MatchSetup(memory);
+    const std::vector<u8> rule = MatchSync::RuleBlock(memory);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: the host's match setup sent: {} bytes, hash {:016x}; "
+                   "rules {}; host's name tag {}",
+                   lm.fight, setup.size(), XXH3_64bits(setup.data(), setup.size()), LmHex(rule),
+                   LmTagName(own_tag));
+    lm.fight_id = static_cast<u32>(match.running + 1) & 0x7FFFFFFFu;
+    LmSend(match, "init", fmt::format("{:08x}:{}:{}:{}:{}", lm.seed, LmHex(setup), LmHex(rule),
+                                      LmTagText(own_tag), lm.fight_id));
+  }
+  else
+  {
+    // The host numbers the fights; this is a guess it does not depend on.
+    LmSendAs(lm.fight + 1, "picks",
+             fmt::format("{}:{}:{}", own_port, LmHex(own_entry), LmTagText(own_tag)));
+    std::optional<Orca::Net::SyncMessage> init;
+    const LmWait wait = LmWaitFor(system, match, since, "the host's match setup", [&] {
+      // The newest: an older one is a fight the host gave up before this game got here.
+      for (auto it = lm.inbox.begin(); it != lm.inbox.end();)
+      {
+        if (it->type == "init" && it->match > static_cast<int>(lm.fight) &&
+            (!init || it->match > init->match))
+        {
+          init = std::move(*it);
+          it = lm.inbox.erase(it);
+        }
+        else
+        {
+          ++it;
+        }
+      }
+      return init.has_value();
+    }, given_up ? std::chrono::seconds(3) : LM_WAIT_LIMIT);
+    if (lm.peer_seat < 0)
+      return;
+    if (wait != LmWait::Got)
+    {
+      // (The fight keeps the last number: the host's numbers are the only ones.)
+      lm.phase = LmPhase::Entered;
+      LmRefuse(match, given_up ? std::string("the host's game had given this match up") :
+                                 fmt::format("the host's match setup never arrived ({})",
+                                             LmWaitText(wait)));
+      return;
+    }
+    lm.fight = static_cast<u32>(init->match);
+    // <seed>:<the whole setup>:<rules>:<host's tag name>:<host's tag controls>:<fight id>
+    const std::vector<std::string_view> fields = LmFields(init->body);
+    const bool init_sized = fields.size() == 5 || fields.size() == 6;
+    const auto seed = init_sized ? LmNumber(fields[0], 16) : std::nullopt;
+    const auto setup = init_sized ? LmUnhex(fields[1]) : std::nullopt;
+    const auto rule = init_sized ? LmUnhex(fields[2]) : std::nullopt;
+    const auto tag = init_sized ? LmTagFrom(fields[3], fields[4]) : std::nullopt;
+    const auto fight_id = fields.size() == 6 ? LmNumber(fields[5]) : std::nullopt;
+    lm.fight_id = fight_id && *fight_id > 0 && *fight_id <= 0x7FFFFFFF ?
+                      static_cast<u32>(*fight_id) :
+                      0;
+    if (!seed || !setup || setup->size() != MatchSync::MATCH_SETUP_SIZE || !rule || !tag)
+    {
+      lm.phase = LmPhase::Entered;
+      LmRefuse(match, fmt::format("the host's match setup could not be read ({} bytes, {} fields)",
+                                  init->body.size(), fields.size()));
+      return;
+    }
+    lm.seed = static_cast<u32>(*seed);
+    host_block.assign(setup->begin(), setup->begin() + MatchSync::INIT_BLOCK_SIZE);
+    // What the host's game holds for this PC's own player is what this PC sent it, unless the
+    // host's game could not take it: said, since the player then fights as something else.
+    const std::vector<u8> before = MatchSync::MatchSetup(memory);
+    // The game creates the loader for the scenery parts of Lylat Cruise (stage 0x13) and Castle
+    // Siege (0x19) only when the stage is one of the two as scMemoryChange runs, which was before
+    // this entry with this game's own stage. The host's stage written now would then load without
+    // its parts and the fight desync: nothing of the host's is taken, this game plays its own
+    // fight alone (the setup's stage kind is the u16 at +0x12, the sub-stage the byte at +0x14).
+    constexpr u32 LM_SETUP_STAGE = 0x12;
+    const bool stage_readable = before.size() == MatchSync::MATCH_SETUP_SIZE;
+    const u16 own_stage = stage_readable ? static_cast<u16>(before[LM_SETUP_STAGE] << 8 |
+                                                            before[LM_SETUP_STAGE + 1]) :
+                                           u16{0};
+    const u16 host_stage =
+        static_cast<u16>((*setup)[LM_SETUP_STAGE] << 8 | (*setup)[LM_SETUP_STAGE + 1]);
+    const auto has_parts = [](u16 part_stage) { return part_stage == 0x13 || part_stage == 0x19; };
+    if (stage_readable && has_parts(host_stage) && !has_parts(own_stage))
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: fight {}: STAGE GUARD at frame {}: the host's setup has stage "
+                     "{:04x} variant {:#x}, this game's stage select left with stage {:04x} variant "
+                     "{:#x}: this game made no loader for that stage's scenery parts (stages 0013 "
+                     "and 0019 need it from scMemoryChange on); nothing of the host's setup is "
+                     "taken and the fight is refused",
+                     lm.fight, match.running + 1, host_stage,
+                     (*setup)[MatchSync::INIT_BLOCK_VARIANT], own_stage,
+                     before[MatchSync::INIT_BLOCK_VARIANT]);
+      lm.phase = LmPhase::Entered;
+      LmRefuse(match, fmt::format("this game's stage select left with another stage ({:04x}) "
+                                  "than the host's ({:04x}), which can't be loaded this late",
+                                  own_stage, host_stage));
+      return;
+    }
+    if (stage_readable && (own_stage != host_stage || before[MatchSync::INIT_BLOCK_VARIANT] !=
+                                                          (*setup)[MatchSync::INIT_BLOCK_VARIANT]))
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: fight {}: STAGE TAKEN at the entry (frame {}): this game's stage "
+                     "select left with stage {:04x} variant {:#x}, the host's setup has stage "
+                     "{:04x} variant {:#x}; written after this game's scMemoryChange",
+                     lm.fight, match.running + 1, own_stage,
+                     before[MatchSync::INIT_BLOCK_VARIANT], host_stage,
+                     (*setup)[MatchSync::INIT_BLOCK_VARIANT]);
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: the host's match setup after {:.0f} ms ({} bytes, hash "
+                   "{:016x}; this game's was {:016x}): {}",
+                   lm.fight, MsSince(since), setup->size(),
+                   XXH3_64bits(setup->data(), setup->size()),
+                   XXH3_64bits(before.data(), before.size()),
+                   MatchSync::TakeHostSetup(guard, *setup));
+    const std::vector<u8> own_after = MatchSync::PlayerEntry(memory, own_port);
+    if (own_after.size() == own_entry.size() && !own_entry.empty() &&
+        (own_after[0] != own_entry[0] || own_after[5] != own_entry[5]))
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: fight {}: WARNING: the host's setup has this PC's own player as "
+                     "character {:#x} costume {:#x}, not the {:#x} / {:#x} picked here",
+                     lm.fight, own_after[0], own_after[5], own_entry[0], own_entry[5]);
+    }
+    // The host's rules stand in this game's for the fight; this PC's own come back after it.
+    if (match.lm_own_rule.empty())
+      match.lm_own_rule = MatchSync::RuleBlock(memory);
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: the host's rules {} over this game's {}: {}",
+                   lm.fight, LmHex(*rule), LmHex(match.lm_own_rule),
+                   MatchSync::WriteRuleBlock(guard, *rule));
+    wear_theirs(*tag);
+  }
+  // The ranked set's record of this fight carries this number on both PCs (RankedSet::Frame
+  // writes it over its own frame count while the fight is on; nothing reads it outside a ranked
+  // room).
+  Orca::UX::RankedSet::SetFightId(lm.fight_id);
+  lm.report_id = lm.fight_id;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {}: the fight's id for the set record and the game's report "
+                 "is {} ({}; this PC's own frame is {}){}",
+                 lm.fight, lm.fight_id, match.joining ? "the host's, from its setup" : "this host's frame",
+                 match.running + 1,
+                 lm.fight_id == 0 ? "; WARNING: none came with the host's setup, each PC keeps its "
+                                    "own frame" :
+                                    "");
+  const auto seeds = MatchSync::MatchSeeds(lm.seed, lm.fight);
+  const std::string start = MatchSync::WriteMatchStart(guard, seeds);
+  lm.phase = LmPhase::Entered;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {} entered at frame {} ({}, the fight scene {}; seed {:08x}; "
+                 "init block {}; waited {:.0f} ms): {}",
+                 lm.fight, match.running + 1, match.joining ? "joiner" : "host",
+                 pending ? "queued" : "current", lm.seed, LmHex(host_block), MsSince(since),
+                 start);
+  if (match.port)
+    match.port->ResetPacing();
+}
+
+// Step 2, the barrier at the first simulated frame.
+void LmBarrier(const Core::CPUThreadGuard& guard, Match& match)
+{
+  auto& lm = match.lm;
+  Core::System& system = guard.GetSystem();
+  auto& memory = system.GetMemory();
+  const auto since = Clock::now();
+  const MatchSync::Snapshot mine = MatchSync::TakeSnapshot(memory);
+  const u32 humans = MatchSync::HumanPorts(memory);
+  const u64 setup = MatchSync::SetupHash(mine.parts);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {}: at the barrier (frame {}, {}, human ports {:#x}, setup "
+                 "{:016x}, {} tasks, order {:016x}); {} pads of theirs unused",
+                 lm.fight, match.running + 1, match.joining ? "joiner" : "host", humans, setup,
+                 MatchSync::TaskCount(mine.order), MatchSync::TaskOrderHash(mine.order),
+                 lm.remote.size());
+  // Nothing of an earlier fight's session may reach the next one: neither PC has one now.
+  if (Orca::Net::Transport* transport = Orca::Online::Transport())
+    transport->Receive();
+  LmSend(match, "state", fmt::format("{:x}\n{}", humans, MatchSync::Pack(mine)));
+
+  std::optional<MatchSync::Snapshot> theirs;
+  u32 their_humans = 0;
+  std::string unreadable;
+  LmWait wait = LmWaitFor(system, match, since, "the other player's match state", [&] {
+    const auto message = LmTake(match, "state");
+    if (!message)
+      return false;
+    const std::string_view body = message->body;
+    const std::size_t line = body.find('\n');
+    const auto ports = line == std::string_view::npos ? std::nullopt :
+                                                        LmNumber(body.substr(0, line), 16);
+    if (ports)
+      theirs = MatchSync::UnpackSnapshot(body.substr(line + 1));
+    if (!ports || !theirs)
+      unreadable = fmt::format("{} bytes", body.size());
+    else
+      their_humans = static_cast<u32>(*ports);
+    return true;
+  });
+  if (lm.peer_seat < 0)
+    return;
+  if (wait != LmWait::Got || !theirs)
+  {
+    LmRefuse(match, wait != LmWait::Got ?
+                        fmt::format("the other player's game never reached the match's start ({})",
+                                    LmWaitText(wait)) :
+                        fmt::format("the other player's match state could not be read ({})",
+                                    unreadable));
+    return;
+  }
+  const double state_ms = MsSince(since);
+  // The players: both ports human here and there.
+  const u32 want = (1u << Orca::Online::SeatPort(match.local_seat)) |
+                   (1u << Orca::Online::SeatPort(lm.peer_seat));
+  const std::vector<std::string> differ = MatchSync::SetupDifference(mine.parts, theirs->parts);
+  std::string problem;
+  if ((humans & want) != want || humans != their_humans)
+  {
+    problem = fmt::format("the match's players differ (human ports {:#x} here, {:#x} there; the "
+                          "room's two players are ports {:#x})",
+                          humans, their_humans, want);
+  }
+  else if (!differ.empty())
+  {
+    problem = "the match setup differs in";
+    for (const std::string& name : differ)
+      problem += " [" + name + "]";
+  }
+  if (!problem.empty())
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: setup here: {}", lm.fight,
+                   MatchSync::DescribeSetup(mine.parts));
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: setup there: {}", lm.fight,
+                   MatchSync::DescribeSetup(theirs->parts));
+    LmRefuse(match, problem);
+    return;
+  }
+  bool all_same = false;
+  const std::string before = MatchSync::Compare(mine, *theirs, &all_same);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {}: the other player's state after {:.0f} ms: {} with this "
+                 "game's: {}",
+                 lm.fight, state_ms, all_same ? "ALL SAME" : "DIFFERENT", before);
+  // Stage 3d: the parts that are not in the key yet, byte by byte, and what the scene built.
+  const auto part_of = [](const std::vector<MatchSync::SetupPart>& parts,
+                          std::string_view name) -> const std::vector<u8>* {
+    for (const MatchSync::SetupPart& part : parts)
+    {
+      if (part.name == name)
+        return &part.bytes;
+    }
+    return nullptr;
+  };
+  for (const char* name : {"whole setup", "setup head", "pad layouts"})
+  {
+    const std::vector<u8>* here = part_of(mine.parts, name);
+    const std::vector<u8>* there = part_of(theirs->parts, name);
+    std::string text;
+    u32 differing = 0;
+    if (here && there && here->size() == there->size())
+    {
+      for (std::size_t i = 0; i < here->size(); ++i)
+      {
+        if ((*here)[i] == (*there)[i])
+          continue;
+        if (differing++ < 24)
+          text += fmt::format(" +{:#x} {:02x}/{:02x}", i, (*here)[i], (*there)[i]);
+      }
+    }
+    NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: {} (not in the key): {}{}", lm.fight, name,
+                   !here || !there ? "MISSING on one side" :
+                   here->size() != there->size() ? "DIFFERENT sizes" :
+                   differing == 0 ? fmt::format("the same on both PCs ({} bytes)", here->size()) :
+                                    fmt::format("{} bytes DIFFER (here/there):", differing),
+                   text);
+  }
+  NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: tasks here: {}", lm.fight,
+                 MatchSync::TaskNames(mine.order));
+  if (match.joining)
+  {
+    // The controller layouts the fight plays with: the host's, whatever each game copied from
+    // its own name-tag table (the line above says whether they came out the same).
+    if (const std::vector<u8>* layouts = part_of(theirs->parts, "pad layouts"))
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: joiner took the host's controller layouts: "
+                               "{}",
+                     lm.fight, MatchSync::WritePadLayouts(guard, *layouts));
+    }
+    const std::string block = MatchSync::WriteSyncBlock(guard, theirs->block);
+    const int relinked = MatchSync::ApplyTaskOrder(guard, theirs->order);
+    if (relinked < 0)
+    {
+      LmRefuse(match, "this game built the match from other tasks than the host's (the task "
+                      "lists can't be put in the host's order)");
+      return;
+    }
+    bool same_after = false;
+    const std::string after =
+        MatchSync::Compare(MatchSync::TakeSnapshot(memory), *theirs, &same_after);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: joiner took the host's sync block ({}) and task order "
+                   "({} lists relinked); against the host's now: {}: {}",
+                   lm.fight, block, relinked, same_after ? "ALL SAME" : "STILL DIFFERENT", after);
+    LmSend(match, "applied", fmt::format("{}:{}", same_after ? 1 : 0, relinked));
+  }
+  else
+  {
+    std::string answer;
+    wait = LmWaitFor(system, match, since, "the joiner to take this game's state", [&] {
+      const auto message = LmTake(match, "applied");
+      if (message)
+        answer = message->body;
+      return message.has_value();
+    });
+    if (lm.peer_seat < 0)
+      return;
+    if (wait != LmWait::Got)
+    {
+      LmRefuse(match, fmt::format("the joiner never took this game's match state ({})",
+                                  LmWaitText(wait)));
+      return;
+    }
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: the joiner took this game's state after {:.0f} ms: {} "
+                   "(same after : lists relinked = {})",
+                   lm.fight, MsSince(since),
+                   answer.starts_with("1:") ? "all the same there now" :
+                                              "WARNING: something still differs there",
+                   answer);
+  }
+  lm.phase = LmPhase::Countdown;
+  match.port->ResetPacing();
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {}: barrier passed in {:.0f} ms; both ports at rest until "
+                 "game frame {}",
+                 lm.fight, MsSince(since), MatchSync::DEFAULT_START_FRAME);
+}
+
+// Step 4's end: the fight's session, from the agreed frame number.
+bool LmStartSession(Match& match, int start, double waited_ms)
+{
+  auto& lm = match.lm;
+  Orca::Net::Transport* const transport = Orca::Online::Transport();
+  if (!transport || start <= match.running || start > (1 << 29))
+  {
+    LmRefuse(match, !transport ? std::string("no connection to the other player's game") :
+                                 fmt::format("the session's first frame {} does not fit this "
+                                             "game's frame {}",
+                                             start, match.running + 1));
+    return false;
+  }
+  Orca::Net::Config config = SessionConfig();
+  config.per_peer_inputs = false;
+  config.prediction_window = WindowFor(false);
+  config.local_seat = match.local_seat;
+  config.co_seats.clear();
+  // No authority: neither side sends the other a roster or a history. Both seats play from the
+  // session's first frame to its last.
+  config.authority_seat = -1;
+  config.start_frame = start;
+  config.start_pad = Pad{};
+  std::array<Orca::Net::SeatPlan, Orca::Net::MAX_SEATS> plan{};
+  plan[match.local_seat] = {0, Orca::Net::NEVER, 0};
+  plan[lm.peer_seat] = {0, Orca::Net::NEVER, 0};
+  config.plan = plan;
+  const int delta = start - 1 - match.running;
+  match.running = start - 1;
+  Harness::ShiftFrames(delta);
+  // The results tracker follows frame by frame; without this the jump reads as a break and the
+  // fight it was following is dropped (no result reported for it).
+  Orca::UX::Tracker().Shift(delta);
+  match.log.clear();
+  match.log_base = start;
+  ClearQueuedLocal(match);
+  match.session = std::make_unique<Orca::Net::Session>(config, SessionGame(match), *transport);
+  match.stall_budget.Clear();
+  SeedRoundTrips(match);
+  Orca::Online::SetSessionActive(true);
+  match.last_return.reset();
+  match.idle_frames = 0;
+  match.stats_frame = -1;
+  match.port->SetCatchingUp(false);
+  match.port->ResetPacing();
+  lm.phase = LmPhase::Running;
+  lm.session_first = start;
+  ++lm.fights_played;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {}: session starts at frame {} (this game's frames moved on "
+                 "by {}), game frame {}, seat {} against seat {}, input delay {} ({}), start "
+                 "barrier {:.0f} ms; {}",
+                 lm.fight, start, delta,
+                 MatchSync::GameFrame(Core::System::GetInstance().GetMemory()), match.local_seat,
+                 lm.peer_seat, match.session->Delay(), DelaySource(), waited_ms,
+                 match.session->Error().empty() ? "no error" : match.session->Error());
+  return true;
+}
+
+// Step 4, the start barrier at the countdown's last loop top (file loads are done: the caller
+// runs after the IO wait).
+void LmStartBarrier(const Core::CPUThreadGuard& guard, Match& match)
+{
+  auto& lm = match.lm;
+  Core::System& system = guard.GetSystem();
+  const auto since = Clock::now();
+  NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: at the start barrier (frame {}, game frame {})",
+                 lm.fight, match.running + 1, MatchSync::GameFrame(system.GetMemory()));
+  LmSend(match, "ready", fmt::format("{}", match.running));
+  int start = 0;
+  if (!match.joining)
+  {
+    std::optional<long long> their_running;
+    LmWait wait = LmWaitFor(system, match, since, "the joiner's countdown to end", [&] {
+      const auto message = LmTake(match, "ready");
+      if (message)
+        their_running = LmNumber(message->body);
+      return message.has_value();
+    });
+    if (lm.peer_seat < 0)
+      return;
+    if (wait != LmWait::Got || !their_running || *their_running < 0 ||
+        *their_running > (1 << 29))
+    {
+      LmRefuse(match, fmt::format("the joiner's game never reached the session's start ({})",
+                                  LmWaitText(wait)));
+      return;
+    }
+    const double ready_ms = MsSince(since);
+    // The way there and back, measured now: the joiner starts when "go" arrives, this game half
+    // of this later.
+    const auto ping_sent = Clock::now();
+    LmSend(match, "ping", "");
+    wait = LmWaitFor(system, match, since, "the joiner's answer",
+                     [&] { return LmTake(match, "pong").has_value(); });
+    if (lm.peer_seat < 0)
+      return;
+    if (wait != LmWait::Got)
+    {
+      LmRefuse(match, fmt::format("the joiner's game stopped answering at the session's start "
+                                  "({})",
+                                  LmWaitText(wait)));
+      return;
+    }
+    const double round_trip_ms = std::min(MsSince(ping_sent), 5000.0);
+    start = std::max(match.running, static_cast<int>(*their_running)) + LM_START_MARGIN + 1;
+    LmSend(match, "go", fmt::format("{}", start));
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: go: session frame {} (frame {} here, {} there); the "
+                   "joiner was ready after {:.0f} ms; message round trip {:.0f} ms (the room's "
+                   "{} ms), this game starts in {:.0f} ms",
+                   lm.fight, start, match.running + 1, *their_running + 1, ready_ms, round_trip_ms,
+                   Orca::Online::RoundTripMs(), round_trip_ms / 2);
+    const Rollback::GapTime gap_time(Rollback::GapCause::FightBarrier);
+    std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(round_trip_ms / 2));
+  }
+  else
+  {
+    std::optional<long long> go;
+    const LmWait wait = LmWaitFor(system, match, since, "the host's go", [&] {
+      if (LmTake(match, "ping"))
+        LmSend(match, "pong", "");
+      const auto message = LmTake(match, "go");
+      if (message)
+        go = LmNumber(message->body);
+      return message.has_value();
+    });
+    if (lm.peer_seat < 0)
+      return;
+    if (wait != LmWait::Got || !go)
+    {
+      LmRefuse(match, fmt::format("the host's game never started the session ({})",
+                                  LmWaitText(wait)));
+      return;
+    }
+    start = static_cast<int>(std::clamp<long long>(*go, 0, 1 << 30));
+  }
+  LmStartSession(match, start, MsSince(since));
+}
+
+// A fight's session is over (the fight scene ended, the other player left, or it failed): back
+// to this game's own menus, with no session.
+// `keep_result`: the fight ran to its end, so the game it opened is still to be read off the
+// results screen. Any other end (the other player left or came back, the session failed) drops
+// it, as before.
+void LmEndFight(Match& match, const std::string& why, bool keep_result)
+{
+  auto& lm = match.lm;
+  if (match.session)
+  {
+    const Orca::Net::Stats stats = match.session->GetStats();
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {} over at frame {} ({}): {} rollbacks, {} checksums made, "
+                   "{} matched, mismatch {}; {}",
+                   lm.fight, match.running + 1, why, stats.rollbacks, stats.checksums_made,
+                   stats.checksums_matched,
+                   stats.desync_frame < 0 ? std::string("none") :
+                                            fmt::format("at frame {}", stats.desync_frame),
+                   match.session->Describe());
+    LogStats(fmt::format("ended ({})", why).c_str());
+    // Partial replays: a fight that ran to its scene's end (keep_result) is a normal end and is
+    // never cut; every other end of a fight's session (the other player left, went silent or
+    // came back, this player left, the session failed or desynced) is a cut, made while the
+    // session exists.
+    if (!keep_result)
+      CutReplay(match, why.c_str(), "LmEndFight");
+    else
+      NOTICE_LOG_FMT(ROLLBACK, "Replay partial: not cut: fight {} ended normally ({}), frame {}",
+                     lm.fight, why, match.running + 1);
+    GoSolo(match, why.c_str(), nullptr);
+    if (keep_result)
+    {
+      lm.report_end = match.running + 1;
+      // GoSolo has done it for a game decided at game set.
+      if (!Orca::UX::Tracker().DecidedGame())
+        Orca::UX::Tracker().Adopt(Orca::Events::Resyncs());
+    }
+    // Pads read ahead for the session's later frames are not menu input.
+    ClearQueuedLocal(match);
+  }
+  if (lm.peer_seat >= 0 && !match.joining)
+    LmSend(match, "over", "");
+  lm.phase = LmPhase::Menus;
+  lm.remote_last = Pad{};
+}
+
+// Stage 3d slice 2: this game follows the other PC through the menus when the press that moved
+// theirs did not move this one. Their "scene" message says where they went; once none of their
+// pads are left for this PC's scene for LM_FOLLOW_GRACE frames (so the press has had its chance
+// here), this game is moved by the menu's own exit: character select to stage select, stage
+// select into the fight on their stage, stage select back to the character select.
+constexpr u32 LM_FOLLOW_GRACE = 30;
+constexpr u32 LM_FOLLOW_SETTLE = 60;
+constexpr u32 LM_FOLLOW_RETRY = 120;
+constexpr std::chrono::seconds LM_FOLLOW_FIGHT_MOST{50};
+
+void LmFollow(const Core::CPUThreadGuard& guard, Match& match)
+{
+  auto& lm = match.lm;
+  if (lm.peer_seat < 0 || lm.phase != LmPhase::Menus)
+    return;
+  // They wait at their fight's entry for 60 s at most: past that, following only starts a fight
+  // they have given up.
+  const bool bound =
+      lm.peer_fight_bound && Clock::now() - lm.peer_bound_at < LM_FOLLOW_FIGHT_MOST;
+  enum class Move { None, CssForward, StageForward, StageBack } move = Move::None;
+  if (lm.scene == "scSelctCharacter" &&
+      (bound || (lm.peer_from == "scSelctCharacter" && lm.peer_to == "scSelStage")))
+  {
+    move = Move::CssForward;
+  }
+  else if (lm.scene == "scSelStage" && bound)
+  {
+    move = Move::StageForward;
+  }
+  else if (lm.scene == "scSelStage" && lm.peer_from == "scSelStage" &&
+           lm.peer_to == "scSelctCharacter")
+  {
+    move = Move::StageBack;
+  }
+  // The joiner's stage select does not leave with another stage than the host's when the host's
+  // is known while this game still shows its own as taken (the scene has not read it yet): the
+  // taken stage is made the host's, as FOLLOW does below, so scMemoryChange asks for that stage's
+  // loaders. Nothing is written when the two agree. (0x42: the host chose at random; the stage
+  // is then not known here.) A stage select that left before the host's is not covered: the
+  // guard at the fight's entry (LmEnterFight) is for that.
+  if (match.joining && bound && lm.scene == "scSelStage" && !lm.follow_press &&
+      lm.peer_stage != 0 && lm.peer_stage != 0x42)
+  {
+    const MatchSync::MenuState menu = MatchSync::ReadMenuState(guard.GetSystem().GetMemory());
+    if (menu.sss_task && menu.sss_state >= 2 && menu.sss_state != 0xFFFFFFFF &&
+        (menu.sss_taken != lm.peer_stage || menu.sss_sel_kind != 1))
+    {
+      bool done = false;
+      const std::string what =
+          MatchSync::WriteTakenStage(guard, lm.peer_stage, lm.peer_variant, &done);
+      if (!lm.follow_stage_written)
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Local menus: STAGE at frame {}: this game's stage select took another stage "
+                       "than the host's {:04x} (state {}, scene frame {}); made the host's before "
+                       "the scene reads it: {}{}",
+                       match.running + 1, lm.peer_stage, menu.sss_state, lm.scene_frame, what,
+                       done ? "" : " (WARNING: not written)");
+      }
+      lm.follow_stage_written = true;
+    }
+  }
+  if (move == Move::None || lm.no_pads_frames < LM_FOLLOW_GRACE ||
+      lm.scene_frame < LM_FOLLOW_SETTLE)
+  {
+    return;
+  }
+  // Out of the stage select by the game's own way. Run 073014: writing the scene's exit code
+  // directly started the fight on the right stage, and 21 s into it the game crashed in the
+  // audio library (__AXSyncPBs, __AXServiceVPB): the stage select's own exit (its fade, its
+  // music stop) had not run. So A is pressed for them, the game takes whatever tile their cursor
+  // is on, and the taken stage is made theirs before the scene reads it.
+  if (move == Move::StageForward)
+  {
+    auto& memory = guard.GetSystem().GetMemory();
+    const MatchSync::MenuState menu = MatchSync::ReadMenuState(memory);
+    if (!lm.follow_press && lm.follow_hold == 0)
+    {
+      lm.follow_press = true;
+      lm.follow_press_frames = 0;
+      lm.follow_stage_written = false;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: FOLLOW at frame {} (scene '{}' frame {}, {} frames with none of "
+                     "their pads left for it; they went into the fight on stage {:04x} variant "
+                     "{:#x}): stage select into the fight: pressing A for them ({})",
+                     match.running + 1, lm.scene, lm.scene_frame, lm.no_pads_frames, lm.peer_stage,
+                     lm.peer_variant, MatchSync::DescribeMenu(menu));
+    }
+    if (lm.follow_hold > 0)
+      --lm.follow_hold;
+    if (lm.follow_press && menu.sss_task && menu.sss_state >= 2 &&
+        menu.sss_state != 0xFFFFFFFF &&
+        (menu.sss_taken != lm.peer_stage || menu.sss_sel_kind != 1 || !lm.follow_stage_written))
+    {
+      bool done = false;
+      const std::string what =
+          MatchSync::WriteTakenStage(guard, lm.peer_stage, lm.peer_variant, &done);
+      if (!lm.follow_stage_written)
+      {
+        ++(done ? lm.follows : lm.follows_failed);
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Local menus: FOLLOW at frame {}: the game took a stage after {} frames of "
+                       "pressing; made theirs: {} ({} followed, {} not, so far)",
+                       match.running + 1, lm.follow_press_frames, what, lm.follows,
+                       lm.follows_failed);
+      }
+      lm.follow_stage_written = true;
+    }
+    else if (lm.follow_press && menu.sss_state == 0 && lm.follow_press_frames > 180)
+    {
+      ++lm.follows_failed;
+      lm.follow_press = false;
+      lm.follow_hold = 600;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: WARNING: FOLLOW at frame {}: the stage select took no stage in "
+                     "{} frames of pressing A for them (their cursor is on no stage here?); tried "
+                     "again in 10 s ({})",
+                     match.running + 1, lm.follow_press_frames, MatchSync::DescribeMenu(menu));
+    }
+    return;
+  }
+  if (lm.follow_hold > 0)
+  {
+    --lm.follow_hold;
+    return;
+  }
+  const u32 own_port = static_cast<u32>(Orca::Online::SeatPort(match.local_seat));
+  const u32 peer_port = static_cast<u32>(Orca::Online::SeatPort(lm.peer_seat));
+  // Lock-in: their own panel, as they left with it, goes into this PC's panel for them first, so
+  // a coin press of theirs that never came down here (or came down on another character) does
+  // not block or change the exit.
+  if (move == Move::CssForward && lm.peer_panel.readable)
+  {
+    const MatchSync::CssPanel here =
+        MatchSync::ReadCssPanel(guard.GetSystem().GetMemory(), peer_port);
+    // A coin of theirs still on a hand here counts too: the exit would build a random fighter
+    // for them even with the right character on the panel.
+    if (here.readable && (!here.Same(lm.peer_panel) || here.coin_on_hand))
+    {
+      bool wrote = false;
+      const std::string panel = MatchSync::WriteCssPanel(guard, peer_port, lm.peer_panel, &wrote);
+      lm.panel_writes += wrote ? 1 : 0;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: FOLLOW at frame {}: their panel here differs from the one they "
+                     "left with; {} ({} panel(s) written so far)",
+                     match.running + 1, panel, lm.panel_writes);
+    }
+  }
+  bool done = false;
+  const std::string what =
+      move == Move::CssForward ?
+          MatchSync::ForceCharacterSelectForward(guard, (1u << own_port) | (1u << peer_port),
+                                                 peer_port, &done) :
+          MatchSync::ForceStageSelectBack(guard, &done);
+  ++(done ? lm.follows : lm.follows_failed);
+  // Said once a try, and a failed try is tried again: their coin may still come down.
+  lm.follow_hold = LM_FOLLOW_RETRY;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: FOLLOW at frame {} (scene '{}' frame {}, {} frames with none of "
+                 "their pads left for it; they went '{}' -> '{}'{}): {}: {} ({} followed, {} not, "
+                 "so far)",
+                 match.running + 1, lm.scene, lm.scene_frame, lm.no_pads_frames, lm.peer_from,
+                 lm.peer_to, bound ? ", into the fight" : "",
+                 move == Move::CssForward   ? "character select to the stage select" :
+                 move == Move::StageForward ? "stage select into the fight" :
+                                              "stage select back to the character select",
+                 what, lm.follows, lm.follows_failed);
+}
+
+// One boundary of a fight's session (Boundary's session code without the drop-in parts).
+std::optional<int> LmSessionStep(Core::System& system, Match& match,
+                                 const std::function<Pad(int)>& local_pad,
+                                 const FrameHook& on_frame,
+                                 const std::function<void(int)>& local_pad_waiting,
+                                 std::optional<int> rewound_to)
+{
+  auto& lm = match.lm;
+  bool peer_silent = false;
+  bool peer_left = false;
+  std::chrono::nanoseconds waited{};
+  const auto step_start = Clock::now();
+  auto stall_published = step_start;
+  bool stall_shown = false;
+  const int stalls_before = match.session->GetStats().stalls;
+  const int running_before = match.running;
+  std::optional<Orca::Perf::StepScope> perf_scope;
+  perf_scope.emplace();
+  const Orca::Net::Step step = StepSession(
+      *match.session, *match.port, match.running, local_pad,
+      [&] {
+        if (local_pad_waiting)
+          local_pad_waiting(match.local_seat);
+        const auto poll_time = Clock::now();
+        if (poll_time - stall_published > std::chrono::milliseconds(10))
+        {
+          stall_published = poll_time;
+          stall_shown = true;
+          PublishStall(match, MsSince(step_start));
+          Orca::Events::NotifyStall(static_cast<int>(MsSince(step_start)));
+          peer_left = match.joining ? Orca::Online::HostLeftPending() :
+                                      !Orca::Online::LeftSeatsPending().empty();
+        }
+        return peer_left || Stopping(system);
+      },
+      std::chrono::milliseconds{1}, PEER_SILENCE_LIMIT, &peer_silent, &waited, {},
+      TestHooksOn() ? nullptr : &match.stall_budget);
+  perf_scope.reset();
+  Orca::Perf::AddWait(waited);
+  Rollback::NoteBoundaryWait(waited);
+  Rollback::Diag::NoteInputWait(std::chrono::duration<double, std::milli>(waited).count());
+  match.last_return = Clock::now();
+  if (stall_shown)
+    PublishStall(match, 0);
+  for (const std::string& note : match.session->TakeDelayNotes())
+    NOTICE_LOG_FMT(ROLLBACK, "Online match: {}", note);
+  if (match.session->GetStats().stalls > stalls_before)
+    match.stats_stall_ms += MsSince(step_start);
+  if (step.kind == Orca::Net::StepKind::Rollback)
+  {
+    Orca::Perf::NoteRollback(running_before - step.frame + 1);
+    match.stats_rbmax = std::max(match.stats_rbmax, running_before - step.frame + 1);
+    auto* record = Orca::Net::ReplayRecordingScope::Frame(step.frame);
+    auto ports = PortsAt(match, step.frame);
+    auto canonical = Orca::Net::SyncedPorts(ports);
+    if (record)
+    {
+      record->ports =
+          std::make_shared<const std::vector<Orca::Events::PortInfo>>(std::move(canonical));
+    }
+    Orca::Net::ReplayScope replay_scope(record, true);
+    ReplayFrameHook(system, match, step.frame, true, ports, false, on_frame, true);
+  }
+  if (step.kind == Orca::Net::StepKind::Run || step.kind == Orca::Net::StepKind::Rollback)
+  {
+    match.running = step.frame;
+    PublishStats(match);
+    // The same line on both PCs carries the same hash while they agree (the summary pairs them).
+    static int s_chain_logged = 0;
+    const auto& chain = match.session->GetStats();
+    if (chain.chain_count != s_chain_logged)
+    {
+      s_chain_logged = chain.chain_count;
+      if (chain.chain_count > 0)
+      {
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Checksum chain: {} checksums through frame {}: {:016x}; {} matched "
+                       "against the other side (frames {} to {}), {} of theirs waiting",
+                       chain.chain_count, chain.chain_frame, chain.chain_mark,
+                       chain.checksums_matched, chain.first_compared_frame,
+                       chain.last_compared_frame, chain.peer_checksums_waiting);
+      }
+    }
+    if (step.kind == Orca::Net::StepKind::Run && !match.session->Resimulating() &&
+        step.frame % 1800 == 0)
+    {
+      LogStats(fmt::format("at frame {}", step.frame).c_str());
+      NOTICE_LOG_FMT(ROLLBACK, "Local menus: fight {}: {}", lm.fight, match.session->Describe());
+    }
+    return step.kind == Orca::Net::StepKind::Rollback ? std::optional<int>(step.frame) :
+                                                         rewound_to;
+  }
+  if (step.kind != Orca::Net::StepKind::Ended)
+  {
+    ERROR_LOG_FMT(ROLLBACK, "Online: unexpected session step {} at frame {}",
+                  static_cast<int>(step.kind), step.frame);
+    return rewound_to;
+  }
+  if (Stopping(system))
+    return rewound_to;
+  // The session ended under the fight: the other player left or went silent, or it failed.
+  const std::string error = match.session->Error();
+  const bool desync = Orca::Online::IsDesync(error);
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Local menus: fight {}: the session ended at frame {}: {}; session state: {}",
+                 lm.fight, match.running + 1,
+                 !error.empty() ? error :
+                 peer_left      ? std::string("the other player left the room") :
+                 peer_silent    ? std::string("no word from the other player") :
+                                  std::string("no error"),
+                 match.session->Describe());
+  if (desync)
+  {
+    ++s_desyncs;
+    Orca::Online::ReportDesync();
+    ReportDesync(system, fmt::format("this game found the desync ({})", error));
+  }
+  else if (!error.empty() || peer_silent)
+  {
+    Orca::Online::ReportSessionEnd(error, match.session->ErrorFromPeer());
+  }
+  const std::string said = desync      ? "The two games no longer agree: this match is over" :
+                           peer_silent ? std::string(PEER_SILENT_SENTENCE) :
+                           peer_left   ? fmt::format("{} left", lm.peer_name) :
+                                         fmt::format("The match's connection ended: {}",
+                                                     error.empty() ? "stopped" : error);
+  if (desync || !LeaveIsSaid(said))
+    Core::DisplayMessage(said, 6000);
+  const std::string why = desync      ? "desync" :
+                          peer_left   ? "the other player left" :
+                          peer_silent ? "the other player went silent" :
+                                        "the session failed";
+  LmEndFight(match, why);
+  // The fight scene goes on here alone; its next start is a new fight.
+  lm.phase = LmPhase::Refused;
+  lm.why = why;
+  LmLogStream(match, "after the session's end");
+  RunSolo(match, local_pad);
+  return rewound_to;
 }
 
 static std::optional<int> SessionBoundary(
@@ -4494,6 +7833,82 @@ std::optional<int> Boundary(Core::System& system,
       match.replay_out = ReplayStream::Writer::ForMatch();
       match.replay_play = match.joining ? nullptr : ReplayStream::Player::FromEnv();
     }
+    {
+      // The menu mode in force, beside what the room and the launcher say it is. The room's kind
+      // arrives with the server's welcome, which a host may not have yet here ("private" until
+      // then), so a mismatch is only said, never acted on or waited for.
+      const bool local = LocalMenusOn();
+      const bool forced = Orca::LocalMenusForced();
+      const std::string queue = Orca::Online::RoomQueue();
+      const std::string kind = Orca::GetEnv("ORCA_REPLAY_KIND");
+      const std::string forced_text = Orca::GetEnv("ORCA_LOCAL_MENUS");
+      const bool loop_top = Rollback::GameplayLoopTop();
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Menus: {} in force for this match (chosen by {}; ORCA_LOCAL_MENUS={}, "
+                     "ORCA_REPLAY_KIND={}); the server's room kind reads '{}' (may be not yet "
+                     "known: it comes with the welcome and reads 'private' until then); this game "
+                     "is {} seat {}{}; gameplay-only loop top {}; settings '{}'",
+                     local ? "local" : "shared", forced ? "ORCA_LOCAL_MENUS" : "the room kind",
+                     forced_text.empty() ? "(unset)" : forced_text,
+                     kind.empty() ? "(unset)" : kind, queue,
+                     match.joining ? "the joiner," : "the host,", match.local_seat,
+                     match.replay_play ? ", playing a replay (no room)" : "",
+                     loop_top ? "installed" : "NOT installed", Orca::SettingsText());
+      if (!match.replay_play)
+      {
+        if (local && !forced && (queue == "private" || queue == "casual"))
+        {
+          NOTICE_LOG_FMT(ROLLBACK,
+                         "Menus: WARNING: local menus chosen by ORCA_REPLAY_KIND={} but the "
+                         "server's room kind reads '{}' (possibly not yet known at this point; if "
+                         "it still reads so later, the launcher and the server disagree and the "
+                         "other PC may be on shared menus); nothing changed",
+                         kind, queue);
+        }
+        else if (!local && queue == "ranked")
+        {
+          NOTICE_LOG_FMT(ROLLBACK,
+                         "Menus: WARNING: shared menus (chosen by {}; ORCA_LOCAL_MENUS={}, "
+                         "ORCA_REPLAY_KIND={}) in a room the server calls 'ranked', which should "
+                         "run local menus; the other PC may be on local menus; nothing changed",
+                         forced ? "ORCA_LOCAL_MENUS" : "the room kind",
+                         forced_text.empty() ? "(unset)" : forced_text,
+                         kind.empty() ? "(unset)" : kind);
+        }
+        if (local && !loop_top)
+        {
+          NOTICE_LOG_FMT(ROLLBACK,
+                         "Menus: WARNING: local menus without the gameplay-only loop top "
+                         "(ORCA_GAMEPLAY_ROLLBACK={}): the fight gate runs only from that hook, so "
+                         "no fight will be synced and no fight session will start; each PC plays "
+                         "its own game; nothing changed",
+                         Orca::GameplayRollback() ? "1, hook not installed" : "off");
+        }
+      }
+    }
+    if (LocalMenusOn() && !match.replay_play)
+    {
+      // Local menus: the joiner boots to its own main menu like a host (unthrottled, on the
+      // boot's fixed pads) and takes no keyframe. No replay is written: the menus are each PC's
+      // own and a fight's frames are renumbered at its start.
+      const bool recording = match.replay_out != nullptr;
+      match.replay_out.reset();
+      if (match.joining)
+      {
+        Orca::Status::State("playing");
+        // (Set above for the keyframe join; the fast boot below sets it again for the boot only.)
+        match.port->SetCatchingUp(false);
+      }
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: ON ({}): this game is {} seat {} on port {}; no "
+                     "session outside fights, no keyframe{}; room {}",
+                     Orca::LocalMenusForced() ? "ORCA_LOCAL_MENUS=1" :
+                                                "ORCA_REPLAY_KIND=ranked",
+                     match.joining ? "the joiner," : "the host,", match.local_seat,
+                     Orca::Online::SeatPort(match.local_seat) + 1,
+                     recording ? "; the match's replay is not written" : "",
+                     Orca::Online::StatusLine());
+    }
     if (match.replay_play)
       match.port->SetCatchingUp(true);
     system.GetJitInterface().ClearSafe();
@@ -4501,7 +7916,8 @@ std::optional<int> Boundary(Core::System& system,
     match.origin_rule = SelectOriginRule(mod ? &mod->manifest : nullptr,
                                         Orca::UX::Game().Read().FreshSupported(),
                                         Orca::Mod::GuardsFailed());
-    if (!match.joining && !match.replay_play && match.origin_rule != OriginRule::Frame0)
+    if ((!match.joining || LocalMenusOn()) && !match.replay_play &&
+        match.origin_rule != OriginRule::Frame0)
     {
       match.fast_boot = true;
       match.port->SetCatchingUp(true);
@@ -4652,12 +8068,29 @@ std::optional<int> Boundary(Core::System& system,
   if (match.finished || !match.port)
     return std::nullopt;
 
-  UpdateWanted(match);
+  // The room's header stays as it is while the results screen of its last game is played to.
+  const bool holds_header = HoldsQueueImage(match);
+  if (!holds_header)
+    UpdateWanted(match);
   DropStaleKeyframe(match);
+  // Local menus: a joiner's menus are its own too, so its header may be written whenever no
+  // fight session is on (SoloQuiet is never true for a joiner).
+  const bool lm_menus = LocalMenusOn() && match.joining && match.started && !match.finished &&
+                        !match.session && !match.port->CatchingUp();
+  {
+    static bool s_said = false;
+    if (lm_menus && !std::exchange(s_said, true))
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Local menus: this joiner's game writes the room's header itself "
+                               "from frame {}",
+                     match.running + 1);
+    }
+  }
   Orca::UX::Game().Header().SetHeaderFree(
-      !CanonicalBoot(match) &&
-      HeaderFreeAt(match.running + 1, SoloQuiet(match),
-                   match.keyframe ? std::optional(match.keyframe->frame) : std::nullopt));
+      !CanonicalBoot(match) && !holds_header &&
+      (lm_menus ||
+       HeaderFreeAt(match.running + 1, SoloQuiet(match),
+                    match.keyframe ? std::optional(match.keyframe->frame) : std::nullopt)));
 
   if (!replay_boundary)
   {
@@ -4692,6 +8125,29 @@ std::optional<int> Boundary(Core::System& system,
     }
   }
 
+  // Stage 3d-5: the idle limit's leave, done here and not by a leave request.
+  if (LocalMenusOn() && std::exchange(match.lm.idle_leave, false))
+  {
+    if (match.session || match.lm.peer_seat < 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Local menus: idle limit: the leave is dropped at frame {} ({})",
+                     match.running + 1, match.session ? "a fight began" : "nobody else is here");
+    }
+    else
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: idle limit: leaving room {} at frame {} (this game is seat {}, "
+                     "{}); the other player is told by the room",
+                     Orca::Online::Code(), match.running + 1, match.local_seat,
+                     match.joining ? "joined" : "hosting");
+      LmPeerGone(match, LM_IDLE_WHY);
+      Leave(match);
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Local menus: idle limit: left; this game is seat {} now, {}, room '{}'",
+                     match.local_seat, match.joining ? "still joining" : "on its own",
+                     Orca::Online::Code());
+    }
+  }
   TakeCommands(system, match);
   if (match.finished || !match.port)
     return std::nullopt;
@@ -4711,7 +8167,38 @@ std::optional<int> Boundary(Core::System& system,
   ComeHome(match);
   TellNoRoom(match);
 
-  if (match.joining && !match.session && match.join_in_play)
+  if (LocalMenusOn())
+  {
+    // Local menus: no keyframe, no join by replay, no drop-in host. Arrivals, leavings and the
+    // room's messages are read here on both PCs; with no fight session the game runs on RunSolo,
+    // which feeds the other player's port from their pad stream.
+    TakeLobbyDelay(match);
+    TakeLobbyRollback(match);
+    TakeLobbyVolume(system);
+    if (!match.joining)
+    {
+      Linger(match);
+      if (!Stopping(system))
+        KeepRoomOpen(match);
+    }
+    if (!Orca::Online::RoomEnded())
+    {
+      LmPeerEvents(match);
+      LmTakeMessages(match);
+    }
+    else if (match.lm.peer_seat >= 0)
+    {
+      LmPeerGone(match, "the room ended: " + Orca::Online::RoomErrorCode());
+    }
+    if (!match.session)
+    {
+      RunSolo(match, local_pad);
+      if (!InTail(match) && !Unseen(match))
+        PublishStats(match);
+      return rewound_to;
+    }
+  }
+  else if (match.joining && !match.session && match.join_in_play)
   {
     int frame = -1;
     switch (PumpJoin(match, &match.join_status))
@@ -4784,7 +8271,8 @@ std::optional<int> Boundary(Core::System& system,
   TakeLobbyRollback(match);
   TakeLobbyVolume(system);
 
-  if (!match.joining)
+  // (Local menus did all of this above and is here only with a fight's session.)
+  if (!match.joining && !LocalMenusOn())
   {
 
     Linger(match);
@@ -4827,6 +8315,11 @@ std::optional<int> Boundary(Core::System& system,
       match.session->OnLoadHitch();
   }
 
+  // Local menus: the fight's session has no host and no joiner (no roster, no history, no
+  // leaving by unplugging); its step is its own.
+  if (LocalMenusOn())
+    return LmSessionStep(system, match, local_pad, on_frame, local_pad_waiting, rewound_to);
+
   if (match.joining)
   {
     JoinerEvents(match);
@@ -4842,6 +8335,7 @@ std::optional<int> Boundary(Core::System& system,
       !match.leave_requested)
   {
     match.leave_requested = true;
+    match.leave_chosen = true;
     NOTICE_LOG_FMT(ROLLBACK, "Drop-in: leaving at frame {}", match.running);
     match.session->RequestLeave();
   }
@@ -4902,7 +8396,7 @@ static std::optional<int> SessionBoundary(
                 !Orca::Online::RoomRecovery())
             {
               stall_claimed = true;
-              WARN_LOG_FMT(ROLLBACK, "Matchmaking: the opponent's inputs stopped for {} s: "
+              NOTICE_LOG_FMT(ROLLBACK, "Matchmaking: the opponent's inputs stopped for {} s: "
                                      "claiming the set",
                            RANKED_STALL_LIMIT.count());
               Orca::Online::ReportStall();
@@ -4921,7 +8415,9 @@ static std::optional<int> SessionBoundary(
                  (WaitForFriendsRoster(*match.session, match.joining, doubles) ||
                   Orca::Online::HoldInputSilence(step_start, poll_time, missing));
         },
-        catching_up ? nullptr : &match.stall_budget,
+        // A copy that never guesses waits a little on every frame, and the other copy on it: the
+        // misprediction test runs without the stall budget (15 s in 60 would end the match).
+        catching_up || TestHooksOn() ? nullptr : &match.stall_budget,
         [&](Clock::time_point poll_time) {
           return WaitForFriendsRoster(*match.session, match.joining, doubles) ||
                  Orca::Online::RoomRecovering(poll_time);
@@ -4929,6 +8425,44 @@ static std::optional<int> SessionBoundary(
     perf_scope.reset();
     Orca::Perf::AddWait(waited);
     Rollback::NoteBoundaryWait(waited);
+    // Input-wait detail (cost profile): a wait of 4 ms or more for another seat's input, with
+    // what had arrived from each seat, so a slow link can be told from a slow peer.
+    if (match.session && !catching_up)
+    {
+      const double waited_ms = std::chrono::duration<double, std::milli>(waited).count();
+      Rollback::Diag::NoteInputWait(waited_ms);
+      static u64 s_wait_notes = 0;
+      if (waited_ms >= 4.0 && Rollback::Diag::CostProfile() &&
+          (++s_wait_notes <= 40 || s_wait_notes % 50 == 0))
+      {
+        // After the wait the inputs are in; what arrived is still worth seeing per remote seat.
+        std::string seats;
+        for (int seat = 0; seat < Orca::Net::MAX_SEATS; ++seat)
+        {
+          if (match.session->IsLocal(seat) || match.session->Plan()[seat].plug_from ==
+                                                  Orca::Net::NEVER)
+          {
+            continue;
+          }
+          seats += fmt::format("{}seat {} inputs through frame {}", seats.empty() ? "" : ", ",
+                               seat, match.session->InputsKnownThrough(seat));
+        }
+        const std::vector<int> still_missing = match.session->MissingInputSeats();
+        for (std::size_t i = 0; i < still_missing.size(); ++i)
+          seats += fmt::format("{}{}", i == 0 ? "; still missing seats " : ",", still_missing[i]);
+        const auto& stats = match.session->GetStats();
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "Input wait #{}: {:.1f} ms at frame {} ({}); {}; confirmed frame {}; frame "
+                       "advantage {:.2f}; round trip {} ms; {} stalls so far",
+                       s_wait_notes, waited_ms, running_before + 1,
+                       step.kind == Orca::Net::StepKind::Rollback ? "then a rollback" :
+                       step.kind == Orca::Net::StepKind::Run      ? "then ran" :
+                                                                    "no step",
+                       seats.empty() ? "no remote seats in play" : seats,
+                       match.session->ConfirmedFrame(), stats.frame_advantage,
+                       Orca::Online::RoundTripMs(), stats.stalls);
+      }
+    }
     match.last_return = Clock::now();
     if (stall_shown)
     {
@@ -4960,6 +8494,25 @@ static std::optional<int> SessionBoundary(
     {
       match.running = step.frame;
       PublishStats(match);
+      {
+        // Two-PC check: a running hash of this side's checksums. The same line on both PCs
+        // carries the same hash while they agree (and began the session together).
+        static int s_chain_logged = 0;
+        const auto& chain = match.session->GetStats();
+        if (chain.chain_count != s_chain_logged)
+        {
+          s_chain_logged = chain.chain_count;
+          if (chain.chain_count > 0)
+          {
+            NOTICE_LOG_FMT(ROLLBACK,
+                           "Checksum chain: {} checksums through frame {}: {:016x}; {} matched "
+                           "against the other side (frames {} to {}), {} of theirs waiting",
+                           chain.chain_count, chain.chain_frame, chain.chain_mark,
+                           chain.checksums_matched, chain.first_compared_frame,
+                           chain.last_compared_frame, chain.peer_checksums_waiting);
+          }
+        }
+      }
       if (step.kind == Orca::Net::StepKind::Run && !match.session->Resimulating() &&
           step.frame % 1800 == 0 && !match.port->CatchingUp())
       {
@@ -5033,6 +8586,10 @@ static std::optional<int> SessionBoundary(
         {
           if (++match.idle_frames >= IDLE_GRACE_FRAMES)
           {
+            // Partial replays: a normal teardown, except when the friends went in the middle of a
+            // counted game and CutOnSeatLoss has not run since (nothing is written when no
+            // game is open or the cut was already made; the bound stops at their unplug frame).
+            CutReplay(match, "no friends left in the session", "SessionBoundary (no friends left)");
             GoSolo(match, "no friends left", match.friend_left_told ? nullptr : "playing");
             AfterFriendsGone(match);
           }
@@ -5058,6 +8615,8 @@ static std::optional<int> SessionBoundary(
     if ((!match.joining || Soft()) && Orca::Online::RoomEnded() &&
         Orca::Online::RoomErrorCode() == "match-over" && !Orca::Online::IsDesync(error))
     {
+      // Partial replays: the room ended the match under a session; a cut if a game was in play.
+      CutReplay(match, "the room ended the match (match-over)", "SessionBoundary (match over)");
       if (match.joining)
         BecomeSolo(match, "match over", "host-left match-over", true);
       else
@@ -5091,7 +8650,7 @@ static std::optional<int> SessionBoundary(
         (attempt == 2 || !error.empty()))
     {
       const bool room_gone = Orca::Online::RoomEnded();
-      WARN_LOG_FMT(ROLLBACK, "Drop-in: unplugging every friend at frame {}: {}", match.running + 1,
+      NOTICE_LOG_FMT(ROLLBACK, "Drop-in: unplugging every friend at frame {}: {}", match.running + 1,
                    peer_silent ? "no word from them" : error);
       const bool ranked_stall = error.empty() && Orca::Online::RoomQueue() == "ranked" &&
                                 Orca::Online::MatchLive();
@@ -5109,9 +8668,11 @@ static std::optional<int> SessionBoundary(
               silent.push_back(SeatShownName(match, seat));
           }
         }
-        Core::DisplayMessage(peer_silent ? SilentSentence(silent) :
-                                           fmt::format("Your friend was disconnected: {}", error),
-                             6000);
+        const std::string said =
+            peer_silent ? SilentSentence(silent) :
+                          fmt::format("Your friend was disconnected: {}", error);
+        if (Orca::Online::IsDesync(error) || !LeaveIsSaid(said))
+          Core::DisplayMessage(said, 6000);
       }
       if (error.empty())
       {
@@ -5151,6 +8712,10 @@ static std::optional<int> SessionBoundary(
       {
         Orca::Online::ReportPeerFault();
       }
+      // Partial replays: the host's session failed (network, desync): a cut, before the seats
+      // are dropped.
+      CutReplay(match, fmt::format("the session failed ({})", error).c_str(),
+                "SessionBoundary (the session failed)");
       DropFriends(match, Orca::Online::IsDesync(error) ? "desync" : "network",
                   !room_gone && attempt == 2);
       GoSolo(match, "the session failed");
@@ -5167,9 +8732,16 @@ static std::optional<int> SessionBoundary(
       RunSolo(match, local_pad);
       return rewound_to;
     }
-    WARN_LOG_FMT(ROLLBACK, "Online: session ended at frame {}: {}", match.running + 1,
+    NOTICE_LOG_FMT(ROLLBACK, "Online: session ended at frame {}: {}", match.running + 1,
                  error.empty() ? (peer_silent ? "no word from the host" : "no error") : error);
     NOTICE_LOG_FMT(ROLLBACK, "Drop-in: session state at the end: {}", match.session->Describe());
+    // Partial replays: the session ended under this player (the host went silent or away, the
+    // connection or the session failed): a cut, while the session exists. Every path below ends
+    // it (BecomeSolo, or End, which asks again and finds the part already written).
+    CutReplay(match, fmt::format("the session ended ({})",
+                                 error.empty() ? (peer_silent ? "no word from the host" :
+                                                                "no error") : error).c_str(),
+              "SessionBoundary (session ended)");
     if (match.joining && (error.empty() || error == "Connection lost") && WaitForAwayHost(match))
     {
       RunSolo(match, local_pad);
@@ -5177,13 +8749,18 @@ static std::optional<int> SessionBoundary(
     }
     if (peer_silent)
     {
-      WARN_LOG_FMT(ROLLBACK, "Online: no word from the host for {} s at frame {}",
+      NOTICE_LOG_FMT(ROLLBACK, "Online: no word from the host for {} s at frame {}",
                    PEER_SILENCE_LIMIT.count(), match.running);
       Orca::Online::ReportPeerStalled(SilentSentence({HostShownName(match)}));
     }
     const bool survivable = Orca::Online::ReportSessionEnd(error, match.session->ErrorFromPeer());
     if (Orca::Online::IsDesync(error))
+    {
       ++s_desyncs;
+      // The side that found the mismatch writes its blocks too (two-PC session 2, game 5: only the
+      // host, told by this side, wrote a file, so the two PCs' sum and pads lines had no pair).
+      ReportDesync(Core::System::GetInstance(), fmt::format("this game found the desync ({})", error));
+    }
     if (Soft() && survivable && match.joining && Orca::Online::RoomQueue() == "ranked" &&
         Orca::Online::MatchLive() && !Orca::Online::RoomEnded())
     {
@@ -5208,9 +8785,11 @@ static std::optional<int> SessionBoundary(
     }
     if (Soft() && survivable && match.joining)
     {
-      Core::DisplayMessage(peer_silent ? SilentSentence({HostShownName(match)}) :
-                                         "The connection to your friend's game ended: you play on",
-                           6000);
+      const std::string said = peer_silent ?
+                                   SilentSentence({HostShownName(match)}) :
+                                   "The connection to your friend's game ended: you play on";
+      if (Orca::Online::IsDesync(error) || !LeaveIsSaid(said))
+        Core::DisplayMessage(said, 6000);
       BecomeSolo(match, "the session ended", "host-left");
       RunSolo(match, local_pad);
       return rewound_to;
@@ -5277,7 +8856,8 @@ void SetOverLeave(Match& match)
                                             SET_OVER_HOLD)) :
           0.0f;
   const char* why = nullptr;
-  if (final_scene && *final_scene != Scene::Results)
+  // After game set the game is still on its way there (the other player left, or a forfeit).
+  if (final_scene && *final_scene != Scene::Results && !PastGameSet(match))
     why = "the game is off the results screen";
   else if (match.set_over_hold_since && now - *match.set_over_hold_since >= SET_OVER_HOLD)
     why = "B held";
@@ -5408,6 +8988,405 @@ void OnScreenRefresh(const std::function<Orca::Net::Pad(int local_seat)>& local_
   match.session->SampleLate(pads, ms_after_boundary);
 }
 
+namespace
+{
+// Test switches for partial replays (off unless set; one process, one leave):
+//   ORCA_TEST_LEAVE_FIGHT=<n>    this game leaves the room n game frames after the fight's GO:
+//                                the first boundary of a fight in play at which the fight's own
+//                                frame counter is at or past 120 + n (120 is where the
+//                                countdown's fixed input ends and a local-menus session starts).
+//   ORCA_TEST_LEAVE_GAMESET=<n>  n boundaries after the first boundary that shows game set in a
+//                                fight that was in play.
+// A fight is in play on this PC when the scene is the fight, its frame counter is the fight's own
+// and at or past 120, and, with local menus, the fight's session runs (phase Running). The
+// counter is the fight's own only once the scene has reset it: g_GameFrame keeps the count the
+// menus left through the scene's first boundaries (run 071736: the switch fired at the scene's
+// entry, "game frame 1759" at match frame 1759, before any fight), so it counts only after it was
+// seen below 120 in this visit of the scene.
+// The leave is Leave(match), the call the leave button's request and the idle limit end in (not
+// a process exit); it runs after the boundary's step, in a local-menus fight and a shared-menus
+// one alike, and waits for a boundary where the session is not re-running. The game keeps
+// running afterwards. Reads guest memory only; writes none.
+struct LeaveGate
+{
+  enum class Wait
+  {
+    NotFightScene,
+    MenuCount,
+    Countdown,
+    NoSession,
+    Counting,
+    SetCounting,
+    SetFirst,
+    SuddenCounting,
+  };
+  struct In
+  {
+    bool scene = false;       // the current scene is the fight
+    u32 frame = 0;            // g_GameFrame's counter (read in the fight scene only)
+    bool game_set = false;
+    bool local_menus = false;
+    bool lm_session = false;  // local menus: phase Running with a session
+  };
+  static constexpr u32 GO = Rollback::Region::COUNTDOWN_LOADS_DONE;
+  bool counter_own = false;  // this visit of the fight scene: the counter was seen below GO
+  bool play_seen = false;    // this visit: a fight was in play
+  int set_boundaries = -1;   // boundaries since game set showed in a fight in play
+  int set_shown = 0;         // of those, how many in a row still showed it, in this visit
+  int sudden_boundaries = -1;  // boundaries since a sudden death took it back
+  // Shorter than this game set was a wrong guess that a rollback took back, not a tie's "TIME!".
+  static constexpr int SET_SHOWN_MIN = 30;
+  Wait wait = Wait::NotFightScene;
+
+  // One boundary. 0: nothing fires; 1: ORCA_TEST_LEAVE_FIGHT; 2: ORCA_TEST_LEAVE_GAMESET;
+  // 3: ORCA_TEST_CLOSE_GAMESET; 4: ORCA_TEST_LEAVE_SUDDEN.
+  constexpr int Step(const In& in, int fight_n, int set_n, int close_n = -1, int sudden_n = -1)
+  {
+    if (!in.scene)
+    {
+      counter_own = play_seen = false;
+      set_shown = 0;
+    }
+    else if (in.frame < GO)
+      counter_own = true;
+    const bool session_ok = !in.local_menus || in.lm_session;
+    const bool in_play = in.scene && counter_own && in.frame >= GO && session_ok;
+    if (in_play)
+      play_seen = true;
+    // Game set, once seen, is counted on past the fight scene's end (n may be longer than the
+    // end sequence).
+    if (set_boundaries >= 0)
+      ++set_boundaries;
+    else if (in.scene && in.game_set && play_seen)
+      set_boundaries = 0;
+    if (sudden_boundaries >= 0)
+      ++sudden_boundaries;
+    else if (in.scene && play_seen && set_boundaries >= 0)
+    {
+      if (in.game_set)
+        ++set_shown;
+      else if (set_shown >= SET_SHOWN_MIN)
+        sudden_boundaries = 0;
+      else
+        set_shown = 0;
+    }
+    if (set_n >= 0 && set_boundaries >= set_n)
+      return 2;
+    if (close_n >= 0 && set_boundaries >= close_n)
+      return 3;
+    if (sudden_n >= 0 && sudden_boundaries >= sudden_n)
+      return 4;
+    if (fight_n >= 0 && set_boundaries < 0 && in_play && in.frame >= GO + static_cast<u32>(fight_n))
+      return 1;
+    if (sudden_n >= 0 && sudden_boundaries >= 0)
+      wait = Wait::SuddenCounting;
+    else if (set_boundaries >= 0)
+      wait = set_n >= 0 || close_n >= 0 || sudden_n >= 0 ? Wait::SetCounting : Wait::SetFirst;
+    else if (!in.scene)
+      wait = Wait::NotFightScene;
+    else if (!counter_own)
+      wait = Wait::MenuCount;
+    else if (in.frame < GO)
+      wait = Wait::Countdown;
+    else if (!session_ok)
+      wait = Wait::NoSession;
+    else
+      wait = Wait::Counting;
+    return 0;
+  }
+};
+
+// The gate against run 071736 and the cases around it (compile-time checks).
+constexpr int LeaveGateCase(int which)
+{
+  using In = LeaveGate::In;
+  LeaveGate g;
+  switch (which)
+  {
+  case 0:
+  {
+    // Run 071736, dc-mid-leave: local menus, the scene's entry with the menus' count 1759.
+    if (g.Step(In{false, 0, false, true, false}, 1200, -1) != 0)
+      return -1;
+    if (g.Step(In{true, 1759, false, true, false}, 1200, -1) != 0)
+      return -2;
+    if (g.wait != LeaveGate::Wait::MenuCount)
+      return -3;
+    // The black screen and the countdown: 0..119, no session.
+    for (u32 f = 0; f < 120; ++f)
+    {
+      if (g.Step(In{true, f, false, true, false}, 1200, -1) != 0)
+        return -4;
+    }
+    if (g.wait != LeaveGate::Wait::Countdown)
+      return -5;
+    // Past GO with no session yet (the start barrier): never.
+    if (g.Step(In{true, 2000, false, true, false}, 1200, -1) != 0 ||
+        g.wait != LeaveGate::Wait::NoSession)
+    {
+      return -6;
+    }
+    // The session runs: 120 + 1200 exactly.
+    for (u32 f = 120; f < 1320; ++f)
+    {
+      if (g.Step(In{true, f, false, true, true}, 1200, -1) != 0)
+        return -7;
+    }
+    if (g.wait != LeaveGate::Wait::Counting)
+      return -8;
+    return g.Step(In{true, 1320, false, true, true}, 1200, -1);
+  }
+  case 1:
+  {
+    // Shared menus: the scene and its own counter are enough; the menus' count is not.
+    if (g.Step(In{true, 5000, false, false, false}, 0, -1) != 0)
+      return -1;
+    if (g.Step(In{true, 0, false, false, false}, 0, -1) != 0)
+      return -2;
+    if (g.Step(In{true, 119, false, false, false}, 0, -1) != 0)
+      return -3;
+    return g.Step(In{true, 120, false, false, false}, 0, -1);
+  }
+  case 2:
+  {
+    // Run 071736, dc-end-leave: game set at game frame 4030 with the session running, 60
+    // boundaries later the scene may be over; it still fires.
+    g.Step(In{true, 0, false, true, false}, -1, 60);
+    g.Step(In{true, 4029, false, true, true}, -1, 60);
+    if (g.Step(In{true, 4030, true, true, true}, -1, 60) != 0 ||
+        g.wait != LeaveGate::Wait::SetCounting)
+    {
+      return -1;
+    }
+    for (int i = 1; i < 60; ++i)
+    {
+      if (g.Step(In{i < 30, 4030u + static_cast<u32>(i), i < 30, true, false}, -1, 60) != 0)
+        return -2;
+    }
+    return g.Step(In{false, 0, false, true, false}, -1, 60);
+  }
+  case 3:
+  {
+    // Game set shown in a fight scene that was never in play (no session; the menus' count):
+    // not counted. The next visit starts clean.
+    for (int i = 0; i < 200; ++i)
+    {
+      if (g.Step(In{true, 3000u + static_cast<u32>(i), true, true, false}, 100, 0) != 0)
+        return -1;
+    }
+    g.Step(In{false, 0, false, true, false}, 100, 0);
+    if (g.counter_own || g.play_seen || g.set_boundaries != -1)
+      return -2;
+    // A second fight whose scene opens on the first one's count: still waits for the reset.
+    if (g.Step(In{true, 4000, false, true, true}, 100, 0) != 0)
+      return -3;
+    return 0;
+  }
+  case 4:
+  {
+    // Both set: game set before 120 + n takes the fight switch out; the game set one fires.
+    g.Step(In{true, 0, false, false, false}, 5000, 2);
+    g.Step(In{true, 300, false, false, false}, 5000, 2);
+    if (g.Step(In{true, 301, true, false, false}, 5000, 2) != 0)
+      return -1;
+    if (g.Step(In{true, 302, true, false, false}, 5000, 2) != 0)
+      return -2;
+    return g.Step(In{true, 303, true, false, false}, 5000, 2);
+  }
+  case 5:
+  {
+    // A tie: game set shows for 200 boundaries, the sudden death takes it back, 60 later it fires.
+    g.Step(In{true, 0, false, true, false}, -1, -1, -1, 60);
+    g.Step(In{true, 300, false, true, true}, -1, -1, -1, 60);
+    for (int i = 0; i < 200; ++i)
+    {
+      if (g.Step(In{true, 301, true, true, true}, -1, -1, -1, 60) != 0)
+        return -1;
+    }
+    if (g.wait != LeaveGate::Wait::SetCounting)
+      return -2;
+    for (int i = 0; i < 60; ++i)
+    {
+      if (g.Step(In{true, 302, false, true, true}, -1, -1, -1, 60) != 0)
+        return -3;
+    }
+    if (g.wait != LeaveGate::Wait::SuddenCounting)
+      return -4;
+    return g.Step(In{true, 302, false, true, true}, -1, -1, -1, 60);
+  }
+  case 6:
+  {
+    // Game set guessed for two boundaries and taken back: no sudden death. The next fight of a
+    // rematch isn't one either.
+    g.Step(In{true, 0, false, true, false}, -1, -1, -1, 0);
+    g.Step(In{true, 300, false, true, true}, -1, -1, -1, 0);
+    g.Step(In{true, 301, true, true, true}, -1, -1, -1, 0);
+    g.Step(In{true, 302, true, true, true}, -1, -1, -1, 0);
+    if (g.Step(In{true, 303, false, true, true}, -1, -1, -1, 0) != 0)
+      return -1;
+    for (int i = 0; i < 100; ++i)
+      g.Step(In{true, 304, true, true, true}, -1, -1, -1, 0);
+    g.Step(In{false, 0, false, true, false}, -1, -1, -1, 0);
+    g.Step(In{true, 0, false, true, false}, -1, -1, -1, 0);
+    return g.Step(In{true, 300, false, true, true}, -1, -1, -1, 0);
+  }
+  case 7:
+  {
+    // The close switch counts as the game set one does.
+    g.Step(In{true, 0, false, true, false}, -1, -1, 1);
+    g.Step(In{true, 300, false, true, true}, -1, -1, 1);
+    if (g.Step(In{true, 301, true, true, true}, -1, -1, 1) != 0)
+      return -1;
+    return g.Step(In{true, 302, true, true, true}, -1, -1, 1);
+  }
+  default:
+    return -100;
+  }
+}
+static_assert(LeaveGateCase(0) == 1, "ORCA_TEST_LEAVE_FIGHT: local menus, only in the session");
+static_assert(LeaveGateCase(1) == 1, "ORCA_TEST_LEAVE_FIGHT: shared menus, the fight's own count");
+static_assert(LeaveGateCase(2) == 2, "ORCA_TEST_LEAVE_GAMESET: counts on past the scene's end");
+static_assert(LeaveGateCase(3) == 0, "no switch fires in a fight scene that was never in play");
+static_assert(LeaveGateCase(4) == 2, "game set before 120 + n: the game set switch fires");
+static_assert(LeaveGateCase(5) == 4, "ORCA_TEST_LEAVE_SUDDEN: counts from the sudden death's start");
+static_assert(LeaveGateCase(6) == 0, "a guessed game set or a rematch is no sudden death");
+static_assert(LeaveGateCase(7) == 3, "ORCA_TEST_CLOSE_GAMESET: counts from game set");
+
+void TestLeaveSwitches(Core::System& system, Match& match)
+{
+  struct Switches
+  {
+    int fight = -1, game_set = -1, close = -1, sudden = -1;
+    bool Any() const { return fight >= 0 || game_set >= 0 || close >= 0 || sudden >= 0; }
+  };
+  static const Switches s_switches = [] {
+    Switches s;
+    if (const std::string v = Orca::GetEnv("ORCA_TEST_LEAVE_FIGHT"); !v.empty())
+      s.fight = std::max(0, std::atoi(v.c_str()));
+    if (const std::string v = Orca::GetEnv("ORCA_TEST_LEAVE_GAMESET"); !v.empty())
+      s.game_set = std::max(0, std::atoi(v.c_str()));
+    if (const std::string v = Orca::GetEnv("ORCA_TEST_CLOSE_GAMESET"); !v.empty())
+      s.close = std::max(0, std::atoi(v.c_str()));
+    if (const std::string v = Orca::GetEnv("ORCA_TEST_LEAVE_SUDDEN"); !v.empty())
+      s.sudden = std::max(0, std::atoi(v.c_str()));
+    if (s.close >= 0 || s.sudden >= 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Test switch armed: ORCA_TEST_CLOSE_GAMESET={} (end this game {} boundaries "
+                     "after game set shows), ORCA_TEST_LEAVE_SUDDEN={} (leave the room {} boundaries "
+                     "after a sudden death began); -1 = not set",
+                     s.close, s.close, s.sudden, s.sudden);
+    }
+    if (s.fight >= 0 || s.game_set >= 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Test switch armed: ORCA_TEST_LEAVE_FIGHT={} (leave the room at the fight's "
+                     "own game frame {} = GO {} + {}), ORCA_TEST_LEAVE_GAMESET={} (leave {} "
+                     "boundaries after game set shows); -1 = not set; the first to come fires, "
+                     "once; only in a fight in play on this PC: the fight scene current, its "
+                     "frame counter reset by the scene (not the count the menus left) and at or "
+                     "past GO, and with local menus the fight's session running; why it waits is "
+                     "logged at each change and once a second for 10 lines",
+                     s.fight, s.fight >= 0 ? static_cast<int>(LeaveGate::GO) + s.fight : -1,
+                     LeaveGate::GO, s.fight, s.game_set, s.game_set);
+    }
+    return s;
+  }();
+  static bool s_fired = false;
+  static LeaveGate s_gate;
+  static int s_waited = 0, s_second_lines = 0, s_change_lines = 0;
+  static int s_last_wait = -1;
+  if (s_fired || !s_switches.Any() || !match.started || match.finished || !match.port)
+  {
+    return;
+  }
+  const Rollback::Region::MatchEndSignals now = Rollback::Region::ReadMatchEnd(system.GetMemory());
+  const bool lm = LocalMenusOn();
+  LeaveGate::In in;
+  in.scene = now.in_fight_scene;
+  in.frame = now.game_frame;
+  in.game_set = now.game_set;
+  in.local_menus = lm;
+  in.lm_session = match.lm.phase == LmPhase::Running && match.session != nullptr;
+  const int fires = s_gate.Step(in, s_switches.fight, s_switches.game_set, s_switches.close,
+                                s_switches.sudden);
+  static constexpr std::array<const char*, 5> PHASES{"menus", "fight loading", "countdown",
+                                                     "running", "refused"};
+  const std::size_t phase_index = static_cast<std::size_t>(match.lm.phase);
+  const char* const phase = phase_index < PHASES.size() ? PHASES[phase_index] : "?";
+  if (fires == 0)
+  {
+    static constexpr std::array<const char*, 8> WHY{
+        "the fight scene is not current (the menus)",
+        "the fight scene is current but its frame counter still holds the count the menus left "
+        "(not seen below GO in this visit)",
+        "the countdown (the fight's frame is below GO)",
+        "local menus and the fight's session does not run (phase is not running, or no session)",
+        "a fight is in play: counting to the leave frame (or, for the game set switch, waiting "
+        "for game set)",
+        "game set showed in a fight in play: counting boundaries",
+        "game set showed before the fight switch's frame and no game set switch is set: nothing "
+        "will fire in this run",
+        "a sudden death is on: counting boundaries"};
+    const int wait = static_cast<int>(s_gate.wait);
+    const bool changed = wait != s_last_wait;
+    ++s_waited;
+    const bool second = s_waited % 60 == 0 && s_second_lines < 10;
+    if ((changed && s_change_lines < 12) || second)
+    {
+      if (changed)
+        ++s_change_lines;
+      else
+        ++s_second_lines;
+      s_last_wait = wait;
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Test switch waiting ({}, {} of 10 once-a-second lines, {} of 12 change "
+                     "lines): {}; match frame {}, fight scene {}, fight frame {} ({}; GO {}, "
+                     "leave at {}), game set {} ({} boundaries counted, leave at {}), local menus "
+                     "{} (phase {} = {}, fight {}), session {}, armed for {} boundaries",
+                     changed ? "state changed" : "once a second", s_second_lines, s_change_lines,
+                     WHY[static_cast<std::size_t>(wait)], match.running, in.scene ? 1 : 0, in.frame,
+                     !in.scene ? "not read: 0 outside the fight scene" :
+                     s_gate.counter_own ? "the fight's own count" : "the menus' count, not used",
+                     LeaveGate::GO,
+                     s_switches.fight >= 0 ? static_cast<int>(LeaveGate::GO) + s_switches.fight : -1,
+                     now.game_set ? 1 : 0, s_gate.set_boundaries, s_switches.game_set, lm ? 1 : 0,
+                     static_cast<int>(match.lm.phase), phase, match.lm.fight,
+                     match.session ? "exists" : "none", s_waited);
+    }
+    return;
+  }
+  const char* const which = fires == 2 ? "ORCA_TEST_LEAVE_GAMESET" :
+                            fires == 3 ? "ORCA_TEST_CLOSE_GAMESET" :
+                            fires == 4 ? "ORCA_TEST_LEAVE_SUDDEN" :
+                                         "ORCA_TEST_LEAVE_FIGHT";
+  if (match.session &&
+      (match.session->Resimulating() || match.session->CurrentFrame() != match.running + 1))
+  {
+    return;
+  }
+  s_fired = true;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Test switch fired: {} at match frame {}, fight frame {} (the fight's own count "
+                 "{}; GO at {}), game set {} ({} boundaries since it showed in a fight in play), "
+                 "fight scene {}, session {}, local menus {} (phase {} = {}, fight {}), joining "
+                 "{}, seat {}, room '{}': {}",
+                 which, match.running, now.game_frame, s_gate.counter_own ? 1 : 0, LeaveGate::GO,
+                 now.game_set ? 1 : 0, s_gate.set_boundaries, in.scene ? 1 : 0,
+                 match.session ? "exists" : "none", lm ? 1 : 0, static_cast<int>(match.lm.phase),
+                 phase, match.lm.fight, match.joining ? 1 : 0, match.local_seat,
+                 Orca::Online::Code(),
+                 fires == 3 ? "ending this game" : "calling Leave(match); the game keeps running");
+  if (fires == 3)
+  {
+    StopEmulation(system, "Test: closed after game set");
+    End("test: closed after game set");
+    return;
+  }
+  Leave(match);
+}
+}  // namespace
+
 std::optional<int> OnBoundary(Core::System& system,
                               const std::function<Orca::Net::Pad(int local_seat)>& local_pad,
                               const FrameHook& on_frame,
@@ -5432,6 +9411,9 @@ std::optional<int> OnBoundary(Core::System& system,
     s_solo_idle = SoloIdle(TheMatch());
     return rewound_to;
   }
+  // Partial replays: a seat unplugged under a game in play cuts it; then the test switches.
+  CutOnSeatLoss(TheMatch());
+  TestLeaveSwitches(system, TheMatch());
   ConfirmResults(TheMatch());
   NoteRankedFight(TheMatch());
   SetOverLeave(TheMatch());
@@ -5439,6 +9421,116 @@ std::optional<int> OnBoundary(Core::System& system,
   Orca::UX::Game().SetLocalPort(Orca::Online::SeatPort(TheMatch().local_seat));
   s_solo_idle = SoloIdle(TheMatch());
   return rewound_to;
+}
+
+// A fight has just ended (Rollback.cpp, where region mode ends; the CPU thread, emulation running):
+// with no desync reported, the rollback set's blocks go to the blocks file now, so the two PCs'
+// sets can be compared even when the checksum's fields never differed.
+// A fight has begun (region mode on): the last fight's end-of-fight file no longer stands in for
+// this one's. Without this the flag stayed set from fight 1, and a later fight cut short wrote
+// nothing at the match's end.
+void FightBegan()
+{
+  s_fight_end_blocks = false;
+}
+
+bool LocalMenus()
+{
+  return LocalMenusOn();
+}
+
+void LocalFightGate(const Core::CPUThreadGuard& guard, bool in_match)
+{
+  Match& match = TheMatch();
+  if (!LocalMenusOn() || !match.started || match.finished || !match.port || CanonicalBoot(match))
+    return;
+  auto& lm = match.lm;
+  auto& memory = guard.GetSystem().GetMemory();
+  const bool pending = !in_match && MatchSync::NextSceneIsMelee(memory);
+  const bool fight_scene = in_match || pending;
+  // The fight scene has just ended (the next one may be queued already, a straight rematch), or
+  // was never reached: whatever was left of the fight ends here. A session normally ended a
+  // moment ago in LocalFightOver.
+  const bool left = std::exchange(match.lm_in_match, in_match) && !in_match;
+  if ((left || !fight_scene) && lm.phase != LmPhase::Menus)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: fight {}: the fight scene ended at frame {} in phase {}{}{}{}",
+                   lm.fight, match.running + 1, LmPhaseName(lm.phase), lm.why.empty() ? "" : " (",
+                   lm.why, lm.why.empty() ? "" : ")");
+    lm.why.clear();
+    LmEndFight(match, "the fight scene ended", true);
+  }
+  if (left)
+  {
+    match.lm_fight_scene = false;
+    Orca::UX::RankedSet::SetFightId(0);
+    lm.fight_id = 0;
+    // Stage 3d: what the fight borrowed goes back. The controller layouts are logged for the
+    // two PCs' lines to be compared (do they stay the same through a fight?).
+    const std::vector<u8> layouts = MatchSync::PadLayouts(memory);
+    const std::string rules = match.lm_own_rule.empty() ?
+                                  std::string("this PC's own all along") :
+                                  "this PC's own put back: " +
+                                      MatchSync::WriteRuleBlock(guard, match.lm_own_rule);
+    match.lm_own_rule.clear();
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: the fight scene left at frame {} (fight {}): controller layouts "
+                   "{:016x}; rules {}; {} lent name tag(s) emptied",
+                   match.running + 1, lm.fight,
+                   layouts.empty() ? 0 : XXH3_64bits(layouts.data(), layouts.size()), rules,
+                   Orca::UX::ReturnLentTags(guard));
+  }
+  const bool entering = fight_scene && !std::exchange(match.lm_fight_scene, fight_scene);
+  if (!fight_scene)
+  {
+    LmFollow(guard, match);
+    return;
+  }
+  if (lm.peer_seat < 0)
+    return;
+  // A fight starts only at its scene's entry: a player who arrives in the middle of this PC's
+  // own fight plays the next one.
+  if (entering && lm.phase == LmPhase::Menus)
+    LmEnterFight(guard, match, pending);
+  else if (entering)
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Local menus: WARNING: the fight scene entered at frame {} in phase {} (fight "
+                   "{}); no new fight started",
+                   match.running + 1, LmPhaseName(lm.phase), lm.fight);
+  }
+  if (lm.peer_seat < 0 || !in_match)
+    return;
+  if (lm.phase == LmPhase::Entered && MatchSync::IsSimStart(memory))
+    LmBarrier(guard, match);
+  if (lm.peer_seat >= 0 && lm.phase == LmPhase::Countdown &&
+      MatchSync::GameFrame(memory) + 1 >= MatchSync::DEFAULT_START_FRAME)
+  {
+    LmStartBarrier(guard, match);
+  }
+}
+
+void LocalFightOver()
+{
+  Match& match = TheMatch();
+  if (!LocalMenusOn() || !match.started || match.finished || !match.session ||
+      match.lm.phase != LmPhase::Running)
+  {
+    return;
+  }
+  LmEndFight(match, "the fight scene ended", true);
+  LmLogStream(match, "after a fight");
+}
+
+void FightEndBlocks(Core::System& system)
+{
+  if (DesyncBlocksPath().empty() || Rollback::SetBlockFrames() <= 0 || s_desync_reported)
+    return;
+  ReportDesync(system, "match end, no desync reported (fight ended)");
+  // A desync reported later (in the menus) still writes.
+  s_desync_reported = false;
+  s_fight_end_blocks = true;
 }
 
 void LogStats(const char* when)
@@ -5473,7 +9565,82 @@ void LogStats(const char* when)
       stats.early_samples > 0 ? stats.early_sample_ms / stats.early_samples : 0.0,
       stats.checksums_made > 0 ? stats.checksum_ms / stats.checksums_made : 0.0,
       stats.checksum_max_ms, match.session->Error().empty() ? "" : "; ", match.session->Error());
+  NOTICE_LOG_FMT(
+      ROLLBACK,
+      "Online match {}: checks: seat {} of the session; checksums made {}, matched {} (frames {} "
+      "to {}), {} of theirs waiting, chain {:016x} at {} checksums (frame {}); mismatch {}; time "
+      "sync: speed least {:.4f} most {:.4f}, off 1.000 in {} of {} steps; pictures presented "
+      "this boot {}; shaders made this boot: {} vertex, {} pixel",
+      when, match.local_seat + 1, stats.checksums_made, stats.checksums_matched,
+      stats.first_compared_frame, stats.last_compared_frame, stats.peer_checksums_waiting,
+      stats.chain_mark, stats.chain_count, stats.chain_frame,
+      stats.desync_frame < 0 ? std::string("none") :
+                               fmt::format("at frame {}: {:016x} here, {:016x} there",
+                                           stats.desync_frame, stats.desync_here,
+                                           stats.desync_there),
+      stats.speed_least, stats.speed_most, stats.speed_steered, stats.speed_steps,
+      g_presenter ? g_presenter->FrameCount() : -1, g_stats.num_vertex_shaders_created,
+      g_stats.num_pixel_shaders_created);
+  // Dropped inputs (Stats::local_stored and on). "lost presses" must be 0 outside the frames after
+  // a guard window (countdown, match end), where the drop is by design.
+  NOTICE_LOG_FMT(
+      ROLLBACK,
+      "Online match {}: local input: seat {}; pads stored {}, read again for the same frame {}, "
+      "refused {} (their frames were sent already); {} of those two differed from the pad kept, "
+      "{} frames given the held pad by a delay rise, {} button "
+      "presses the game never saw (last near frame {}); time from one stored pad to the next, in "
+      "frames, under 0.5 / 0.5-1.5 / 1.5-2.5 / over 2.5: {}/{}/{}/{}; input delay {}, guard delay {}",
+      when, match.session->LocalSeat() + 1, stats.local_stored, stats.local_repolls,
+      stats.local_refused, stats.local_refused_changed, stats.local_held_frames, stats.local_lost_presses,
+      stats.local_lost_last_frame, stats.local_sample_gaps[0], stats.local_sample_gaps[1],
+      stats.local_sample_gaps[2], stats.local_sample_gaps[3], stats.delay, stats.guard_delay);
+  if (TestHooksOn())
+  {
+    const int test_seat = match.session->LocalSeat();
+    const bool truth = ((s_test_hooks.no_prediction_seats >> test_seat) & 1u) != 0;
+    const bool forced = s_test_hooks.mispredict_frames > 0 &&
+                        ((s_test_hooks.mispredict_seats >> test_seat) & 1u) != 0;
+    std::string depths;
+    for (const int count : stats.rollback_depths)
+      depths += fmt::format("{}{}", depths.empty() ? "" : "/", count);
+    NOTICE_LOG_FMT(
+        ROLLBACK,
+        "Online match {}: MISPREDICTION TEST: seat {} is {}; no-prediction seats mask {:x}, guesses "
+        "from {} frames back on seats mask {:x}; {} forced guesses so far; {} rollbacks, {} re-run "
+        "frames, deepest {}, by depth 1-7 and 8+: {}; {} stalls, {} waits; stall budget off",
+        when, test_seat + 1,
+        truth ? "the ground truth (never guesses, never rolls back)" :
+        forced ? "guessing from older input" : "playing as usual",
+        s_test_hooks.no_prediction_seats, s_test_hooks.mispredict_frames,
+        s_test_hooks.mispredict_seats, Orca::Net::TestForcedGuesses(), stats.rollbacks,
+        stats.resimulated_frames, stats.deepest_rollback,
+        depths, stats.stalls, stats.waits);
+    if (truth && stats.rollbacks > 0)
+    {
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "Online match {}: MISPREDICTION TEST: WARNING: the ground-truth copy rolled "
+                     "back {} times; it is not a ground truth",
+                     when, stats.rollbacks);
+    }
+  }
   NOTICE_LOG_FMT(ROLLBACK, "Online match {}: {}", when, Rollback::DescribeFrameWork());
+  Rollback::Diag::CostLog(fmt::format("online match, {}", when).c_str());
+  // Leaving or the match ending (not the every-1800-frames line): one report file per match.
+  if (!std::string_view(when).starts_with("at frame"))
+  {
+    Rollback::Diag::CostReport(when);
+    // No desync reported: the set blocks still go to the file (does nothing after a report).
+    // A desync reported later (in the menus) still writes: the flag goes back.
+    // Normally FightEndBlocks has written them already, with the game's memory still there; this
+    // is for a fight cut short, and reads none of the game's memory (it may be gone).
+    if (Rollback::SetBlockFrames() > 0 && !s_desync_reported && !s_fight_end_blocks)
+    {
+      ReportDesync(Core::System::GetInstance(),
+                   fmt::format("match end, no desync reported ({}; fight cut short)", when), false);
+      s_desync_reported = false;
+    }
+    s_fight_end_blocks = false;
+  }
 }
 
 void ReportJoinFailure(std::string_view code, std::string_view sentence)
@@ -5515,11 +9682,99 @@ bool Active()
   return match.started && !match.finished;
 }
 
+bool PastOrigin()
+{
+  return OriginReady(TheMatch());
+}
+
+u32 HistorySeed()
+{
+  const Match& match = TheMatch();
+  return match.replay.frames.empty() ? 0 : match.replay.frames[0].seed;
+}
+
+bool SetConfirmedOnly(bool on)
+{
+  Match& match = TheMatch();
+  if (!match.session || match.session->ConfirmedOnly() == on)
+    return false;
+  match.session->SetConfirmedOnly(on);
+  return true;
+}
+
+bool SetGuardDelay(std::optional<int> frames)
+{
+  Match& match = TheMatch();
+  if (!match.session || match.session->GuardDelay() == frames)
+    return false;
+  match.session->SetGuardDelay(frames);
+  return true;
+}
+
+int CurrentDelay()
+{
+  const Match& match = TheMatch();
+  return match.session ? match.session->Delay() : 0;
+}
+
+const Orca::Net::Stats* SessionStats()
+{
+  const Match& match = TheMatch();
+  return match.session ? &match.session->GetStats() : nullptr;
+}
+
+const Orca::Net::Step5Counts* SessionStep5()
+{
+  const Match& match = TheMatch();
+  return match.session ? &match.session->GetStep5() : nullptr;
+}
+
+const char* DelaySource()
+{
+  const Match& match = TheMatch();
+  if (!match.session)
+    return "no session";
+  if (!match.session->FixedDelay())
+    return "adaptive delay";
+  if (ChosenDelayIsAutomatic())
+    return s_auto_decided ? "automatic buffer" : "automatic buffer, not decided yet";
+  if (Orca::Online::ChosenDelay())
+    return "My Buffer";
+  return "default buffer";
+}
+
 void End(const char* reason)
 {
   Match& match = TheMatch();
   if (!match.started || match.finished)
     return;
+  // Partial replays: before the match is marked finished (ConfirmResults does nothing after
+  // that) and before the session and the room go, a game still open is cut and its part
+  // written on this thread: the detached writer can lose the race with the process's exit, and
+  // ShutdownUploads below gives its upload the usual 2 s. A game that had finished, a replay, a
+  // failed join or solo play leave nothing (CutReplay and WritePartial say why).
+  {
+    const bool finished_before = match.finished;
+    const bool had_session = match.session != nullptr;
+    const u64 results_before = s_results_confirmed;
+    const auto began = Clock::now();
+    CutReplay(match, fmt::format("the match ends ({})", reason).c_str(), "End", true);
+    // The first version of a game decided at game set is on disk before the process goes.
+    Orca::UX::ReplayCapture::FlushDecided(match.session && match.port ? ReplayBound(match) : -1,
+                                          "the match ends", true);
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Replay partial: End(): caller reason '{}', thread {}, match.finished before {} "
+                   "/ after the cut {} (set to 1 next), session existed {}, ConfirmResults "
+                   "produced a result {} ({} in all), the cut took {:.1f} ms, in a room {}, room "
+                   "'{}'",
+                   reason, std::hash<std::thread::id>{}(std::this_thread::get_id()),
+                   finished_before ? 1 : 0, match.finished ? 1 : 0, had_session ? 1 : 0,
+                   s_results_confirmed != results_before ? 1 : 0, s_results_confirmed,
+                   MsSince(began), Orca::Online::InRoom() ? 1 : 0, Orca::Online::Code());
+  }
+  // No frame is run again after this: a press in a frame that ran counts.
+  if (match.started && !match.finished)
+    Orca::UX::ResultsSave::Settle(match.running + 1);
   match.finished = true;
   Orca::UX::SetLocalPadCount(1);
   s_solo_idle = false;
@@ -5538,6 +9793,8 @@ void End(const char* reason)
     DeleteStored(match, *match.keyframe);
   for (const auto& shared : match.shared_keyframes)
     DeleteStored(match, shared);
+  // Before the room goes: the replay upload's worker uses the room's ticket.
+  Orca::UX::ReplayCapture::ShutdownUploads();
   Orca::Online::Shutdown();
 }
 

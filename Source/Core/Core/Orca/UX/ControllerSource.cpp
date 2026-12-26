@@ -458,7 +458,7 @@ private:
       {
         ERROR_LOG_FMT(CONTROLLERINTERFACE,
                       "Orca: the desktop app refused its controller stream (HTTP {}); using "
-                      "Dolphin's controller mapping",
+                      "Subspace's controller mapping",
                       status);
         return;
       }
@@ -473,7 +473,7 @@ private:
         wait_ms = backoff_ms = std::min(backoff_ms * 2, 5000);
       if (status != m_last_status || result != m_last_result)
       {
-        WARN_LOG_FMT(CONTROLLERINTERFACE, "Orca: controller stream ended ({}, HTTP {})",
+        NOTICE_LOG_FMT(CONTROLLERINTERFACE, "Orca: controller stream ended ({}, HTTP {})",
                      curl_easy_strerror(result), status);
         m_last_status = status;
         m_last_result = result;

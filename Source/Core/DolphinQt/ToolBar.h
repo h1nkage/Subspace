@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <QList>
 #include <QToolBar>
 
 class QAction;
@@ -20,16 +21,20 @@ public:
   explicit ToolBar(QWidget* parent = nullptr);
 
   void closeEvent(QCloseEvent*) override;
+
+  // The home screen's buttons, in the order of the places in ButtonGrid.cpp.
+  QList<QAction*> GridActions() const;
+  // Without a Brawl disc nothing can be played, watched or replayed: those buttons are off.
+  void SetDisc(bool found);
 signals:
   void OpenPressed();
   void ReplaysPressed();
   void NetPlayPressed();
   void FindMatchPressed();
+  void WatchPressed();
   void PlayPressed();
   void PausePressed();
   void StopPressed();
-  void FullScreenPressed();
-  void ScreenShotPressed();
 
   void SettingsPressed();
   void ControllersPressed();
@@ -56,10 +61,10 @@ private:
   QAction* m_netplay_action;
   QAction* m_match_action;
   QAction* m_ladder_action;
+  QAction* m_friends_list_action = nullptr;
+  QAction* m_watch_action;
   QAction* m_pause_play_action;
   QAction* m_stop_action;
-  QAction* m_fullscreen_action;
-  QAction* m_screenshot_action;
   QAction* m_config_action;
   QAction* m_controllers_action;
   QAction* m_graphics_action;

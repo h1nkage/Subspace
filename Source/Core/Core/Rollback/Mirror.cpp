@@ -205,6 +205,8 @@ bool Arm(Core::System& system, const void* owner)
   auto& memory = system.GetMemory();
   if (!WriteMarks::Table() || memory.HasPageTableMappings() || !memory.LogicalRamMirrorsPhysical())
     return false;
+  if (WriteMarks::Shift() != WriteMarks::PAGE_SHIFT)  // TEST unit size: UNIT here is fixed
+    return false;
   u8* const mem1 = memory.GetRollbackAlias(false);
   if (!mem1)
     return false;

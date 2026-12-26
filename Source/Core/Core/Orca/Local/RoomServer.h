@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -25,9 +26,14 @@
 // first and the others once it is in the room, as the fixture does, so the host always holds the
 // game when friends arrive.
 //
+// With a public match server (SetPublic), a FeedBridge registers every room there: its games are
+// uploaded, and listed for watching unless the room is private.
+//
 // Thread-safe. Sink calls are made with the room's lock held and must not call back in.
 namespace Orca::Local
 {
+class FeedBridge;
+
 class RoomServer
 {
 public:
@@ -37,9 +43,16 @@ public:
     virtual void OpenResult(u8 pid, u32 conn, u16 status, const std::string& body) = 0;
     virtual void Text(u8 pid, u32 conn, const std::string& text) = 0;
     virtual void Closed(u8 pid, u32 conn) = 0;
+  // The room is over for good: no use in connecting again.
+  virtual void RoomOver(u8 pid, u32 conn) { Closed(pid, conn); }
     virtual void KfResult(u8 pid, u32 req, u16 status, std::vector<u8> body) = 0;
     virtual void Launch(u8 pid, const LaunchInfo& launch) = 0;
     virtual void StreamStarted(const LaunchInfo& watch) {}
+    // The player's upload ticket at the public match server `site`. Never logged.
+    virtual void Public(u8 pid, const std::string& room, const std::string& site,
+                        const std::string& ticket)
+    {
+    }
   };
 
   struct Player
@@ -51,6 +64,10 @@ public:
   };
 
   explicit RoomServer(Sink& sink);
+  ~RoomServer();
+
+  // The public match server for the rooms opened from now on; an empty site: none.
+  void SetPublic(const std::string& site, bool is_private, int tournament);
 
   // Opens a room for `players` (the lobby host first, at most four, each with the seat its port
   // gives it) and launches the host's engine; the host plays on `host_port`. While a room is open,
@@ -99,10 +116,23 @@ private:
   void OpenWatcherLocked(u8 pid, u32 conn);
   void StreamFromHostLocked(const std::string& text, const std::string& encoded);
   void ClearStreamLocked();
+  void OpenBridgeLocked();
+  void ClearPublicLocked();
+  void BridgeSeatsLocked();
+  void SendPublicLocked(u8 pid);
+  // From the bridge's thread.
+  struct Door;
+  class BridgeEvents;
+  void OnPublicReplayLocked(const std::string& id, const std::string& link);
+  void OnPublicFeedLocked(const std::string& feed);
+  void OnPublicTicketsLocked(const std::map<int, std::string>& tickets);
+  void OnPublicToLocked(int seat, const std::string& text);
   bool StoreRoomOk(const std::string& room) const { return m_running && room == m_code; }
 
   Sink& m_sink;
-  mutable std::mutex m_mutex;
+  // The room's lock, shared with the bridge's thread, which may outlive this object.
+  const std::shared_ptr<Door> m_door;
+  std::mutex& m_mutex;
   bool m_running = false;
   std::string m_code;
   bool m_doubles = false;
@@ -126,5 +156,16 @@ private:
   size_t m_stream_bytes = 0;
   bool m_stream_over = false;
   bool m_stream_announced = false;
+
+  std::string m_public_site;
+  bool m_public_private = false;
+  int m_public_tournament = 0;
+  std::unique_ptr<FeedBridge> m_bridge;
+  // Counts the bridges, so that a closed one's last words are not taken for the next one's.
+  u32 m_bridge_run = 0;
+  // What the bridge brought, as JSON; m_public_feed is empty while the bridge is down.
+  std::string m_public_replay, m_public_feed;
+  // Upload tickets by seat.
+  std::map<int, std::string> m_public_tickets;
 };
 }  // namespace Orca::Local

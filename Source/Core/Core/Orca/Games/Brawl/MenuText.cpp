@@ -271,7 +271,7 @@ void WriteMenuText(const Core::CPUThreadGuard& guard)
   int in_box = 0;
   if (const int n = ApplyMenuText(memory, MenuTextEdits(), &in_box))
   {
-    INFO_LOG_FMT(ROLLBACK, "Orca: {} main menu text(s) rewritten, {} of them the description box's",
+    NOTICE_LOG_FMT(ROLLBACK, "Orca: {} main menu text(s) rewritten, {} of them the description box's",
                  n, in_box);
   }
 }

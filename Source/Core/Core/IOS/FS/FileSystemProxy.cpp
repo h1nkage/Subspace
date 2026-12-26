@@ -17,6 +17,7 @@
 #include "Core/HW/SystemTimers.h"
 #include "Core/IOS/FS/FileSystem.h"
 #include "Core/IOS/Uids.h"
+#include "Core/Rollback/GameplayRegion.h"
 #include "Core/System.h"
 
 namespace IOS::HLE
@@ -334,6 +335,9 @@ std::optional<IPCReply> FSDevice::Read(const ReadWriteRequest& request)
 s32 FSCore::Read(u64 fd, u8* data, u32 size, std::optional<u32> ipc_buffer_addr, Ticks ticks)
 {
   ticks.Add(IPC_OVERHEAD_TICKS);
+  // TEST ONLY, 0 unless ORCA_TEST_SLOW_NAND is set: a copy whose stage select reads are slower.
+  if (const u32 slow_us = Rollback::Region::TestSlowNandUs(); slow_us != 0)
+    ticks.Add(SystemTimers::TimeBaseTick(slow_us * 60.75));
 
   const Handle& handle = m_fd_map[fd];
   if (handle.fs_fd == INVALID_FD)

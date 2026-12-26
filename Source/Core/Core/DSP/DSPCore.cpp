@@ -86,7 +86,7 @@ static bool VerifyRoms(const SDSP& dsp)
   if (rom_idx >= 1 && rom_idx <= 5)
   {
     if (AskYesNoFmtT(
-            "You are using an old free DSP ROM made by the Dolphin Team.\n"
+            "You are using an old free DSP ROM.\n"
             "Due to emulation accuracy improvements, this ROM no longer works correctly.\n\n"
             "Delete the dsp_rom.bin and dsp_coef.bin files in the GC folder in the User folder "
             "to use the most recent free DSP ROM, or replace them with good dumps from a real "

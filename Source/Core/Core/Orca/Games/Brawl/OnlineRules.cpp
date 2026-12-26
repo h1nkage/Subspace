@@ -521,10 +521,10 @@ Rollback::InputGate::Masks GateMasks(const GuestMemory& m)
   return masks;
 }
 
-Rollback::InputGate::Masks SessionMasks(const GuestMemory& m)
+Rollback::InputGate::Masks SessionMasks(const GuestMemory& m, bool z_saves)
 {
   Rollback::InputGate::Masks masks{};
-  if (ReadSceneName(m) == SCENE_RESULTS)
+  if (!z_saves && ReadSceneName(m) == SCENE_RESULTS)
   {
     for (Rollback::InputGate::Mask& mask : masks)
       mask.buttons = PAD_TRIGGER_Z;
@@ -997,7 +997,7 @@ void OnFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating, bo
           test || expect.mode != Mode::Ranked || SetFitsJoin(set, expect.known_games);
       if (ok && !set_ok)
       {
-        WARN_LOG_FMT(ROLLBACK,
+        NOTICE_LOG_FMT(ROLLBACK,
                      "Online rules: the host's game holds a set at {} games ({}-{}, done {}), this "
                      "player knows of {} in the room: mismatch",
                      set.games, set.wins[0], set.wins[1], set.done, expect.known_games);
@@ -1008,7 +1008,7 @@ void OnFrame(const Core::CPUThreadGuard& guard, int frame, bool resimulating, bo
         const std::string room =
             test ? std::string("the test knob's mode") :
                    Describe(HeaderFor(expect.mode, ruleset, expect.code, expect.flags));
-        WARN_LOG_FMT(ROLLBACK,
+        NOTICE_LOG_FMT(ROLLBACK,
                      "Online rules: the host's game says {}, this room wants {}{}: mismatch",
                      Describe(h), room,
                      h.Solo() ? " (the host's header is its own character select's)" : "");

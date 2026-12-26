@@ -173,6 +173,10 @@ public:
   void Throttle(const s64 target_cycle);
   void ThrottleForBoundary(const s64 target_cycle);
   double ThrottleSleptMs() const { return m_throttle_slept_ms; }
+  // Pacing sleeps of 1 ms or more: how many so far, and when the last one ended (for the log of
+  // where the frame's sleep falls against the gameplay loop top).
+  u64 LongSleeps() const { return m_long_sleeps; }
+  TimePoint LastLongSleepEnd() const { return m_last_long_sleep_end; }
   bool BoundaryPacing(TimePoint now) const;
 
   // May be used from CPU or GPU thread.
@@ -255,6 +259,8 @@ private:
   std::atomic_bool m_throttled_after_presentation = false;
   DT m_max_throttle_skip_time{};
   double m_throttle_slept_ms = 0;
+  u64 m_long_sleeps = 0;
+  TimePoint m_last_long_sleep_end{};
   s64 m_last_boundary_throttle_ns = 0;
   bool m_in_boundary_throttle = false;
   u64 m_boundary_throttles = 0;

@@ -13,6 +13,9 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -121,6 +124,106 @@ struct PortState
 
 // Only access with s_mutex held!
 static std::array<PortState, SerialInterface::MAX_SI_CHANNELS> s_port_states;
+
+// Press watch (Orca's input check, log only; see GCAdapter.h). Kept apart from s_port_states so
+// that a reset of the adapter does not run its counts backwards.
+// Only access with s_read_mutex held!
+static std::array<PressWatch, SerialInterface::MAX_SI_CHANNELS> s_press_watch;
+constexpr u16 PRESS_WATCH_BUTTONS = 0x1F7F;
+
+// The read thread, for each report: button changes of one port against the report before.
+static void NotePressWatchReport(int chan, u16 buttons, s64 now_ns)
+{
+  PressWatch& watch = s_press_watch[chan];
+  buttons &= PRESS_WATCH_BUTTONS;
+  ++watch.updates;
+  watch.last_update_ns = now_ns;
+  const u16 changed = static_cast<u16>(buttons ^ watch.source_buttons);
+  if (changed == 0)
+    return;
+  for (int bit = 0; bit < 16; ++bit)
+  {
+    const u16 mask = static_cast<u16>(1u << bit);
+    if (!(changed & mask))
+      continue;
+    if (buttons & mask)
+    {
+      ++watch.presses[bit];
+      watch.last_press_ns[bit] = now_ns;
+    }
+    else
+    {
+      watch.last_release_ns[bit] = now_ns;
+      if (watch.last_press_ns[bit] != 0)
+        watch.last_held_ns[bit] = now_ns - watch.last_press_ns[bit];
+    }
+  }
+  watch.source_buttons = buttons;
+}
+
+// Step 5 measurement logging (log only): on unless ORCA_S5_LOG is "0". -1: not read yet.
+// Only access with s_read_mutex held!
+static int s_press_watch_step5 = -1;
+static int s_press_watch_step5_forced = -1;  // the unit tests' override, -1: none
+
+static bool PressWatchStep5()
+{
+  if (s_press_watch_step5_forced >= 0)
+    return s_press_watch_step5_forced != 0;
+  if (s_press_watch_step5 < 0)
+  {
+    const char* const env = std::getenv("ORCA_S5_LOG");
+    s_press_watch_step5 = env && std::strcmp(env, "0") == 0 ? 0 : 1;
+  }
+  return s_press_watch_step5 != 0;
+}
+
+// The read thread, for each report, BEFORE NotePressWatchReport (it reads the watch as the report
+// before left it): the presses this report ends, a change of the raw main stick X, the time since
+// the report before. Step 5 only.
+static void NotePressWatchStep5Report(int chan, u16 buttons, u8 stick_x, s64 now_ns)
+{
+  PressWatch& watch = s_press_watch[chan];
+  buttons &= PRESS_WATCH_BUTTONS;
+  if (watch.last_update_ns != 0 && now_ns - watch.last_update_ns > watch.longest_report_gap_ns)
+    watch.longest_report_gap_ns = now_ns - watch.last_update_ns;
+  if (stick_x != watch.trace_last_x || watch.trace_serial == 0)
+  {
+    const std::size_t at = watch.trace_serial % watch.trace_ns.size();
+    watch.trace_ns[at] = now_ns;
+    watch.trace_x[at] = stick_x;
+    ++watch.trace_serial;
+    watch.trace_last_x = stick_x;
+  }
+  const u16 released = static_cast<u16>(watch.source_buttons & ~buttons);
+  if (released == 0)
+    return;
+  for (int bit = 0; bit < 16; ++bit)
+  {
+    if (!(released & (1u << bit)) || watch.last_press_ns[bit] == 0)
+      continue;
+    PressWatch::Finished& entry = watch.finished[watch.finished_serial % watch.finished.size()];
+    entry.down_ns = watch.last_press_ns[bit];
+    entry.up_ns = now_ns;
+    entry.serial = watch.presses[bit];
+    entry.bit = static_cast<u8>(bit);
+    ++watch.finished_serial;
+  }
+}
+
+// Input(), for each call: the pad it is about to return.
+static void NotePressWatchRead(int chan, const GCPadStatus& pad)
+{
+  PressWatch& watch = s_press_watch[chan];
+  ++watch.reads;
+  watch.read_buttons = static_cast<u16>(pad.button & PRESS_WATCH_BUTTONS);
+  if (!PressWatchStep5())
+    return;
+  watch.read_presses = watch.presses;
+  watch.read_stick_x = pad.stickX;
+  watch.read_trace_serial = watch.trace_serial;
+  watch.read_origin = (pad.button & PAD_GET_ORIGIN) != 0;
+}
 
 static std::array<u8, CONTROLLER_OUTPUT_RUMBLE_PAYLOAD_SIZE> s_controller_write_payload;
 static std::atomic<int> s_controller_write_payload_size{0};
@@ -871,10 +974,55 @@ GCPadStatus Input(int chan)
   if (pad_state.is_new_connection)
   {
     pad_state.is_new_connection = false;
+    NotePressWatchRead(chan, pad_state.origin);
     return pad_state.origin;
   }
 
+  NotePressWatchRead(chan, pad_state.status);
   return pad_state.status;
+}
+
+PressWatch GetPressWatch(int chan)
+{
+  if (chan < 0 || chan >= SerialInterface::MAX_SI_CHANNELS)
+    return {};
+  std::lock_guard lk(s_read_mutex);
+  const PressWatch copy = s_press_watch[chan];
+  // Step 5 (log only): the longest report gap is per GetPressWatch call.
+  s_press_watch[chan].longest_report_gap_ns = 0;
+  return copy;
+}
+
+void SetPressWatchStep5ForTests(int step5)
+{
+  std::lock_guard lk(s_read_mutex);
+  s_press_watch_step5_forced = step5 < 0 ? -1 : (step5 != 0 ? 1 : 0);
+}
+
+void ResetPressWatchForTests(int chan)
+{
+  if (chan < 0 || chan >= SerialInterface::MAX_SI_CHANNELS)
+    return;
+  std::lock_guard lk(s_read_mutex);
+  s_press_watch[chan] = PressWatch{};
+}
+
+void NotePressWatchReportForTests(int chan, u16 buttons, u8 stick_x, s64 now_ns)
+{
+  if (chan < 0 || chan >= SerialInterface::MAX_SI_CHANNELS)
+    return;
+  std::lock_guard lk(s_read_mutex);
+  if (PressWatchStep5())
+    NotePressWatchStep5Report(chan, buttons, stick_x, now_ns);
+  NotePressWatchReport(chan, buttons, now_ns);
+}
+
+void NotePressWatchReadForTests(int chan, const GCPadStatus& pad)
+{
+  if (chan < 0 || chan >= SerialInterface::MAX_SI_CHANNELS)
+    return;
+  std::lock_guard lk(s_read_mutex);
+  NotePressWatchRead(chan, pad);
 }
 
 // Get ControllerType from first byte in input payload.
@@ -948,7 +1096,14 @@ void ProcessInputPayload(const u8* data, std::size_t size)
   }
   else
   {
+    // For the press watch only: when this report arrived, taken before the lock.
+    const s64 watch_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
     std::lock_guard lk(s_read_mutex);
+    // Step 5 (log only): its additions. No clock read is added on this thread (plan rule), so
+    // their cost is not measured: "S5 cost" prints adapter_ns_avg=not_measured.
+    const bool step5 = PressWatchStep5();
 
     for (int chan = 0; chan != SerialInterface::MAX_SI_CHANNELS; ++chan)
     {
@@ -982,6 +1137,9 @@ void ProcessInputPayload(const u8* data, std::size_t size)
 
       pad_state.controller_type = type;
       pad_state.status = pad;
+      if (step5)
+        NotePressWatchStep5Report(chan, pad.button, pad.stickX, watch_now_ns);
+      NotePressWatchReport(chan, pad.button, watch_now_ns);
     }
   }
 }

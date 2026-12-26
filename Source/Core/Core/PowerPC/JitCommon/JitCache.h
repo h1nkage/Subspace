@@ -186,6 +186,19 @@ public:
 
   void InvalidateICache(u32 address, u32 length, bool forced);
   void InvalidateICacheLine(u32 address);
+
+  // Orca: for RAM that was overwritten wholesale (a rollback or snapshot load), not for guest
+  // icbi. Erases only the blocks overlapping [address, address + length) whose code bytes no
+  // longer hash to orca_code_hash, the hash taken when they were compiled, and keeps the rest:
+  // most changed bytes on a code page are data, and the kept blocks are exactly what the guest
+  // would run. Blocks with no hash (0) are erased. Counts are per overlapping block per call.
+  struct RestoreResult
+  {
+    u32 kept = 0;
+    u32 erased = 0;
+  };
+  RestoreResult InvalidateRestoredCode(u32 address, u32 length);
+
   void ErasePhysicalRange(u32 address, u32 length);
   void EraseSingleBlock(const JitBlock& block);
   void DiscardUnfinalizedBlock(const JitBlock& block);
@@ -205,6 +218,8 @@ private:
   void LinkBlock(JitBlock& block);
   void UnlinkBlock(const JitBlock& block);
   void InvalidateICacheInternal(u32 physical_address, u32 address, u32 length, bool forced);
+  void EraseChangedCode(u32 physical_address, u32 address, u32 length, RestoreResult* result,
+                        bool log = true);
 
   JitBlock* MoveBlockIntoFastCache(u32 em_address, CPUEmuFeatureFlags feature_flags);
 

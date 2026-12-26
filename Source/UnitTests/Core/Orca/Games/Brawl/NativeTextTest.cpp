@@ -336,25 +336,28 @@ TEST(OrcaNativeText, TextTheFontCanDraw)
   EXPECT_EQ(NT::Clock(45 * 60), "0:45");
 }
 
-TEST(OrcaNativeText, AFriendsRoomNamesItsPlayersOnTheirPlates)
+TEST(OrcaNativeText, AFriendsRoomLeavesThePlatesAsTheGameWroteThem)
 {
+  // The overlay draws the players' names under the panels.
   FakeMemory m = Css(0b0011);
   const std::vector<Orca::Events::PortInfo> ports{Port(0, "ada"), Port(1, "bo", -1, true),
                                                   Port(2, "cy")};
-  u8 shown = 0;
-  EXPECT_EQ(NT::Apply(m, ports, &shown), 2);
-  EXPECT_EQ(shown, 0b0011);
-  EXPECT_EQ(WordsOf(m, 0), "ADA");
-  EXPECT_EQ(WordsOf(m, 1), "BO");
+  const auto before = m.bytes;
+  const int writes = m.writes;
+  u8 shown = 0xFF;
+  EXPECT_EQ(NT::Apply(m, ports, &shown), 0);
+  EXPECT_EQ(shown, 0);
+  EXPECT_EQ(m.writes, writes);
+  EXPECT_EQ(m.bytes, before);
+  EXPECT_EQ(WordsOf(m, 0), "PLAYER 1");
+  EXPECT_EQ(WordsOf(m, 1), "PLAYER 2");
   EXPECT_EQ(WordsOf(m, 2), "  NONE");
   EXPECT_EQ(WordsOf(m, RULES_BOX), "-man survival test!");
-  const int writes = m.writes;
-  EXPECT_EQ(NT::Apply(m, ports, &shown), 0);
-  EXPECT_EQ(m.writes, writes);
-  EXPECT_EQ(shown, 0b0011);
   PutBox(m, 0, Concat({kPlateSetup, Bytes("PLAYER 1")}));
-  EXPECT_EQ(NT::Apply(m, ports, &shown), 1);
-  EXPECT_EQ(WordsOf(m, 0), "ADA");
+  EXPECT_EQ(NT::Apply(m, ports, &shown), 0);
+  EXPECT_EQ(shown, 0);
+  EXPECT_EQ(m.writes, writes);
+  EXPECT_EQ(WordsOf(m, 0), "PLAYER 1");
 }
 
 TEST(OrcaNativeText, NothingOffTheCharacterSelect)
@@ -382,8 +385,8 @@ TEST(OrcaNativeText, TheSameWordsOnBothMachines)
   const FakeMemory a = room(true);
   const FakeMemory b = room(false);
   EXPECT_EQ(a.bytes, b.bytes);
-  EXPECT_EQ(WordsOf(a, 0), "ADA");
-  EXPECT_EQ(WordsOf(a, 1), "BO");
+  EXPECT_EQ(WordsOf(a, 0), "PLAYER 1");
+  EXPECT_EQ(WordsOf(a, 1), "PLAYER 2");
   EXPECT_EQ(WordsOf(a, RULES_BOX), "Game 1: ADA locked in, BO to press Start  0:24");
 }
 
@@ -461,7 +464,7 @@ TEST(OrcaNativeText, TheRulesBarFollowsTheQueue)
   FakeMemory m = Css(0b0011);
   PutHeader(m, MB::FLAG_QUEUE2, false);
   NT::Apply(m, ports);
-  EXPECT_EQ(WordsOf(m, 0), "ADA");
+  EXPECT_EQ(WordsOf(m, 0), "PLAYER 1");
 }
 
 TEST(OrcaNativeText, TheQueuesOwnCharacterSelect)
@@ -472,22 +475,22 @@ TEST(OrcaNativeText, TheQueuesOwnCharacterSelect)
   u8 shown = 0;
   NT::Apply(m, ports, &shown);
   EXPECT_EQ(WordsOf(m, RULES_BOX), "Ranked: pick, then press Start to search");
-  EXPECT_EQ(WordsOf(m, 0), "ADA");
+  EXPECT_EQ(WordsOf(m, 0), "PLAYER 1");
   EXPECT_EQ(WordsOf(m, 1), "  NONE");
-  EXPECT_EQ(shown, 0x01 | NT::SHOWN_RULES);
+  EXPECT_EQ(shown, NT::SHOWN_RULES);
   m.Write8(Queue::READY, 1);
   NT::Apply(m, ports, &shown);
   EXPECT_EQ(WordsOf(m, RULES_BOX), "Ranked: searching for an opponent...  B to cancel");
   EXPECT_EQ(WordsOf(m, 1), "SEARCHING");
   EXPECT_EQ(WordsOf(m, 2), "  NONE");
-  EXPECT_EQ(shown, 0x03 | NT::SHOWN_RULES);
+  EXPECT_EQ(shown, 0x02 | NT::SHOWN_RULES);
   const int writes = m.writes;
   EXPECT_EQ(NT::Apply(m, ports, &shown), 0);
   EXPECT_EQ(m.writes, writes);
   m.Write8(Queue::READY, 0);
   NT::Apply(m, ports, &shown);
   EXPECT_EQ(WordsOf(m, 1), "  NONE");
-  EXPECT_EQ(shown, 0x01 | NT::SHOWN_RULES);
+  EXPECT_EQ(shown, NT::SHOWN_RULES);
   EXPECT_EQ(NT::Apply(m, ports, &shown), 0);
 }
 
@@ -540,23 +543,25 @@ TEST(OrcaNativeText, TheCharacterOrderAndTheSetInTheThirdPerson)
 
 TEST(OrcaNativeText, RecordingLabelsReplaceRealNames)
 {
-  auto live = Css(15);
+  // The rules bar is the native text that carries names.
+  auto live = Css(0b0011);
+  PutHeader(live, MB::FLAG_QUEUE2, false);
+  live.Write8(MB::PLUGGED, 3);
+  live.Write8(Queue::READY, 2);
   auto played = live;
-  const std::vector<Orca::Events::PortInfo> ports{{0, "Alice", false}, {1, "Bob", true},
-                                                {2, "Carol", true}, {3, "Dan", true}};
+  const std::vector<Orca::Events::PortInfo> ports{{0, "Alice", false}, {1, "Bob", true}};
   const auto stored = Orca::Net::RecordingPorts(ports);
   for (int frame = 0; frame < 60; ++frame)
   {
     u8 live_shown = 0, replay_shown = 0;
     NT::Apply(live, ports, &live_shown);
     NT::Apply(played, stored, &replay_shown);
+    EXPECT_EQ(live_shown, NT::SHOWN_RULES);
     EXPECT_EQ(live_shown, replay_shown);
   }
-  const auto words = NT::Wanted(played, stored);
-  EXPECT_EQ(words.plates[0], "P1");
-  EXPECT_EQ(words.plates[3], "P4");
-  EXPECT_EQ(WordsOf(live, 0), "ALICE");
+  EXPECT_EQ(WordsOf(live, RULES_BOX), "BOB locked in, ALICE to press Start  0:30");
+  EXPECT_EQ(WordsOf(played, RULES_BOX), "P2 locked in, P1 to press Start  0:30");
   EXPECT_NE(live.bytes, played.bytes);
   NT::Apply(played, ports);
-  EXPECT_EQ(WordsOf(played, 0), "ALICE");
+  EXPECT_EQ(WordsOf(played, RULES_BOX), "BOB locked in, ALICE to press Start  0:30");
 }

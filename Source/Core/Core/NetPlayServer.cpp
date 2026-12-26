@@ -630,10 +630,26 @@ PadMappingArray NetPlayServer::GetWiimoteMapping() const
   return m_wiimote_map;
 }
 
+// Frees the ports of players who are not in the lobby any more.
+template <typename Players>
+static void FreePortsOfGone(PadMappingArray* ports, const Players& players)
+{
+  for (PlayerId& mapping : *ports)
+  {
+    if (!players.contains(mapping))
+      mapping = 0;
+  }
+}
+
 // called from ---GUI--- thread
 void NetPlayServer::SetPadMapping(const PadMappingArray& mappings)
 {
-  m_pad_map = mappings;
+  {
+    std::lock_guard lkp(m_crit.players);
+    m_pad_map = mappings;
+    // Somebody may have left while the ports were being chosen.
+    FreePortsOfGone(&m_pad_map, m_players);
+  }
   UpdatePadMapping();
 }
 
@@ -1347,6 +1363,13 @@ public:
     m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
   }
 
+  void RoomOver(u8 pid, u32 conn) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Closed << conn << true;
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
   void KfResult(u8 pid, u32 req, u16 status, std::vector<u8> body) override
   {
     // In parts on the chunked-data channel, so a big keyframe never delays room messages.
@@ -1394,6 +1417,14 @@ public:
     m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
   }
 
+  void Public(u8 pid, const std::string& room, const std::string& site,
+              const std::string& ticket) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Public << room << site << ticket;
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
 private:
   NetPlayServer& m_server;
 };
@@ -1421,6 +1452,15 @@ void NetPlayServer::SetOrcaTournament(u8 best_of)
 u8 NetPlayServer::OrcaTournament() const
 {
   return m_orca_tournament.load();
+}
+
+// called from ---GUI--- thread
+void NetPlayServer::SetOrcaPublic(std::string site, bool is_private)
+{
+  NOTICE_LOG_FMT(NETPLAY, "Orca local rooms: the match server is {}, private {}, tournament {}",
+                 site.empty() ? "not set" : "set", is_private ? 1 : 0, m_orca_tournament.load());
+  m_orca_public_site = std::move(site);
+  m_orca_private = is_private;
 }
 
 bool NetPlayServer::StartOrcaRoom(std::string* error)
@@ -1487,6 +1527,7 @@ bool NetPlayServer::StartOrcaRoom(std::string* error)
              "Ports,\" then press Start.";
     return false;
   }
+  m_orca_room->SetPublic(m_orca_public_site, m_orca_private, m_orca_tournament.load());
   const int started = m_orca_room->Start(players, host_port);
   if (started == Orca::Local::RoomServer::PORTS_CHANGED)
   {
@@ -2698,6 +2739,10 @@ bool NetPlayServer::PlayerHasControllerMapped(const PlayerId pid) const
 
 void NetPlayServer::AssignNewUserAPad(const Client& player)
 {
+  std::lock_guard lkp(m_crit.players);
+  // Numbers are used again: a port left behind would give this player two. The new player is not
+  // in m_players yet.
+  FreePortsOfGone(&m_pad_map, m_players);
   for (PlayerId& mapping : m_pad_map)
   {
     // 0 means unmapped

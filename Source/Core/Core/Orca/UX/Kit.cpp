@@ -367,7 +367,7 @@ void ReadFonts(std::string path)
   std::vector<std::optional<GameFont::Rfnt>> fonts =
       GameFont::ReadFromDisc(path, FONT_FILES, GAME_ID, &error);
   if (!error.empty())
-    WARN_LOG_FMT(ROLLBACK, "Orca kit: the game's fonts: {}", error);
+    NOTICE_LOG_FMT(ROLLBACK, "Orca kit: the game's fonts: {}", error);
   const std::vector<char32_t> codes = GameFont::OverlayCodePoints();
   for (int face = 0; face < FACES; ++face)
   {
@@ -381,15 +381,15 @@ void ReadFonts(std::string path)
   std::string signal_error;
   std::array<std::optional<SignalImage>, SIGNALS> signals = ReadSignals(path, &signal_error);
   if (!signal_error.empty())
-    WARN_LOG_FMT(ROLLBACK, "Orca kit: the signal lamps: {}", signal_error);
+    NOTICE_LOG_FMT(ROLLBACK, "Orca kit: the signal lamps: {}", signal_error);
   std::string stroke_error;
   std::optional<SignalImage> stroke = ReadStroke(path, &stroke_error);
   if (!stroke_error.empty())
-    WARN_LOG_FMT(ROLLBACK, "Orca kit: the name stroke: {}", stroke_error);
+    NOTICE_LOG_FMT(ROLLBACK, "Orca kit: the name stroke: {}", stroke_error);
   std::string logo_error;
   std::optional<SignalImage> logo = ReadLogo(path, &logo_error);
   if (!logo_error.empty())
-    WARN_LOG_FMT(ROLLBACK, "Orca kit: the loading logo: {}", logo_error);
+    NOTICE_LOG_FMT(ROLLBACK, "Orca kit: the loading logo: {}", logo_error);
   {
     std::lock_guard lk(s_lock);
     s_read_atlases = std::move(atlases);

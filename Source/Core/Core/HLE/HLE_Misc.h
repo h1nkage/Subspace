@@ -29,4 +29,13 @@ void OrcaTraceMark(const Core::CPUThreadGuard& guard);
 void OrcaLoopTop(const Core::CPUThreadGuard& guard);
 void OrcaPadPass(const Core::CPUThreadGuard& guard);
 void OrcaLogicStep(const Core::CPUThreadGuard& guard);
+void OrcaGameplayLoopTop(const Core::CPUThreadGuard& guard);
+void OrcaPacingElapsed(const Core::CPUThreadGuard& guard);
+void OrcaPacingSteps(const Core::CPUThreadGuard& guard);
+void OrcaMemcpy(const Core::CPUThreadGuard& guard);
+void OrcaFillMem(const Core::CPUThreadGuard& guard);
+void OrcaModuleEvent(const Core::CPUThreadGuard& guard);
+void OrcaHostMusic(const Core::CPUThreadGuard& guard);
+void OrcaResultsPrompt(const Core::CPUThreadGuard& guard);
+void OrcaResultsSaveKey(const Core::CPUThreadGuard& guard);
 }  // namespace HLE_Misc

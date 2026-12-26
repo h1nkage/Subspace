@@ -4,18 +4,23 @@
 #include "Core/Orca/UX/SetEnd.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <numbers>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
 #include <imgui.h>
+#include <picojson.h>
 
 #include "Common/Logging/Log.h"
+#include "Core/Orca/Account/RegisterHint.h"
+#include "Core/Orca/Status.h"
 #include "Core/Orca/UX/Probe.h"
 #include "Core/Orca/UX/Widgets.h"
 #include "Core/Rollback/Harness.h"
@@ -37,6 +42,39 @@ const char* OutcomeName(Outcome out)
   default:
     return "void";
   }
+}
+
+const char* RoomName(LeaveRoom room)
+{
+  return room == LeaveRoom::Ranked ? "ranked" : room == LeaveRoom::Casual ? "casual" : "friends";
+}
+
+bool HasWinner(std::optional<Outcome> out)
+{
+  return out == Outcome::Won || out == Outcome::Lost;
+}
+
+std::atomic<bool> s_leave_in_chat{false};
+std::atomic<LeaveChatSink> s_leave_chat_sink{nullptr};
+
+// 1 registered, 0 a guest, -1 not known, -2 the start's variable was not looked at yet.
+std::atomic<int> s_registered{-2};
+
+// The register line goes with a rating that is this player's new one.
+bool RegisterHintFor(int new_rating)
+{
+  const std::optional<bool> registered = Registered();
+  return new_rating >= 0 && Orca::Account::ShowRegisterHint(new_rating, registered.value_or(true),
+                                                            registered.has_value());
+}
+
+// True when a launcher took the line.
+bool SendLeaveChat(const std::string& text)
+{
+  if (const LeaveChatSink sink = s_leave_chat_sink.load(std::memory_order_relaxed))
+    return sink(text);
+  return Orca::Status::Ui(
+      "notice", picojson::value(picojson::object{{"text", picojson::value(text)}}).serialize());
 }
 
 double Progress(double now, double from, double length)
@@ -201,6 +239,11 @@ void Model::ResetLocked()
   m_hint = false;
   m_hint_alone = false;
   m_hint_progress = 0;
+  m_leave.reset();
+  m_verdict.reset();
+  m_unrated = false;
+  m_friends_game = false;
+  m_leave_said.clear();
 }
 
 void Model::MatchBegan(bool ranked, std::string opponent, double now)
@@ -243,6 +286,14 @@ void Model::BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_bef
   m_left_at.reset();
   m_stall_at.reset();
   m_dropped = false;
+  m_unrated = !rated;
+  if (m_leave && !m_leave->stopped)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: {} {}–{} against {} (the match block): no panel, the "
+                   "messages after the leave say the result",
+                   won ? "VICTORY" : "DEFEAT", mine, theirs, Name());
+    return;
+  }
   if (m_panel && m_panel_ranked)
     return;
   OpenPanel(true, won ? Outcome::Won : Outcome::Lost, mine, theirs, false, rating_before, now);
@@ -259,10 +310,12 @@ void Model::BlockSetOver(u32 key, bool won, int mine, int theirs, int rating_bef
 }
 
 void Model::SetVerdict(Outcome out, bool forfeit, int mine, int theirs, int before, int after,
-                       int rating_before, double now)
+                       int rating_before, double now, int their_before, int their_after)
 {
   std::lock_guard lk(m_lock);
-  const bool was_gone = m_left_at || m_stall_at;
+  const bool was_gone = m_left_at || m_stall_at || m_leave;
+  m_verdict = Verdict{LeaveRoom::Ranked, out,   m_verdict ? m_verdict->at : now, before, after,
+                      their_before,      their_after};
   m_room_hold.reset();
   m_ranked_live = false;
   m_left_at.reset();
@@ -271,7 +324,9 @@ void Model::SetVerdict(Outcome out, bool forfeit, int mine, int theirs, int befo
   NOTICE_LOG_FMT(ROLLBACK, "Set end: the room's verdict: {}{} {}{}{}", OutcomeName(out),
                  forfeit ? " by forfeit" : "",
                  mine < 0 || theirs < 0 ? "score pending" : fmt::format("{}–{}", mine, theirs),
-                 after >= 0 ? fmt::format(", rating {} -> {}", before, after) : std::string(),
+                 after >= 0 ? fmt::format(", rating {} -> {} (theirs {} -> {})", before, after,
+                                          their_before, their_after) :
+                              std::string(),
                  was_gone ? " (the opponent was gone)" : "");
   if (out == Outcome::Void || out == Outcome::Draw)
   {
@@ -279,10 +334,13 @@ void Model::SetVerdict(Outcome out, bool forfeit, int mine, int theirs, int befo
     m_note_title = "No contest";
     m_note_line = "This set doesn't count";
     m_note_tone = Widgets::Tone::Neutral;
-    m_note_at = now;
+    m_note_at = m_leave ? LeaveResultAt().value_or(now) : now;
     m_note_after_set = false;
     return;
   }
+  // The message after the leave says it, in place of the forfeit's notice and panel.
+  if (m_leave)
+    return;
   if (forfeit && out == Outcome::Won)
   {
     m_forfeited_at = now;
@@ -313,15 +371,24 @@ void Model::CasualGame(Outcome out, int mine, int theirs, double now)
   std::lock_guard lk(m_lock);
   m_casual_live = false;
   m_room_hold.reset();
+  m_verdict = Verdict{.room = LeaveRoom::Casual, .out = out, .at = now};
+  if (m_leave)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: the room's verdict on the casual game: {} (the opponent was "
+                   "gone)",
+                   OutcomeName(out));
+  }
   if (out == Outcome::Void)
   {
     m_note_title = "No contest";
     m_note_line = "That game didn't count";
     m_note_tone = Widgets::Tone::Neutral;
-    m_note_at = now;
+    m_note_at = m_leave ? LeaveResultAt().value_or(now) : now;
     m_note_after_set = false;
     return;
   }
+  if (m_leave && HasWinner(out))
+    return;
   OpenPanel(false, out, mine, theirs, false, -1, now);
   NOTICE_LOG_FMT(ROLLBACK, "Set end: casual game {} against {}, {}–{} so far", OutcomeName(out),
                  Name(), mine, theirs);
@@ -356,7 +423,7 @@ void Model::GameBegan(double now)
 void Model::OpponentLeft(double now)
 {
   std::lock_guard lk(m_lock);
-  if (!m_ranked_live || m_left_at)
+  if (!m_ranked_live || m_left_at || m_leave)
     return;
   m_left_at = now;
   NOTICE_LOG_FMT(ROLLBACK, "Set end: {} left the room mid-set: {} in {:.0f} s", Name(),
@@ -366,7 +433,15 @@ void Model::OpponentLeft(double now)
 void Model::OpponentBack(double now)
 {
   std::lock_guard lk(m_lock);
-  (void)now;
+  if (m_leave)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: {} came back {:.1f} s after the leave: its messages stop{}",
+                   m_leave->is.opponent, (now - m_leave->at) / 1000,
+                   LeaveResultAt() && now >= *LeaveResultAt() ? " (WARNING: a result was shown)" :
+                                                                "");
+    m_leave.reset();
+    m_leave_said.clear();
+  }
   if (!m_left_at && !m_stall_at)
     return;
   m_left_at.reset();
@@ -378,8 +453,11 @@ void Model::OpponentBack(double now)
 void Model::Stall(int stalled_ms, double now)
 {
   std::lock_guard lk(m_lock);
-  if (m_room_hold || !m_ranked_live || m_dropped || m_stall_at || stalled_ms < STALL_NOTICE_MS)
+  if (m_room_hold || !m_ranked_live || m_dropped || m_stall_at || stalled_ms < STALL_NOTICE_MS ||
+      m_leave)
+  {
     return;
+  }
   m_stall_at = now - stalled_ms;
   NOTICE_LOG_FMT(
       ROLLBACK, "Set end: {} stopped sending inputs {} ms ago: {}", Name(), stalled_ms,
@@ -413,7 +491,7 @@ void Model::RoomHold(std::optional<double> deadline_ms)
 void Model::OpponentDropped(double now)
 {
   std::lock_guard lk(m_lock);
-  if (!m_ranked_live || m_dropped)
+  if (!m_ranked_live || m_dropped || m_leave)
     return;
   m_dropped = true;
   if (!m_left_at && !m_stall_at)
@@ -426,6 +504,8 @@ void Model::CasualOpponentLeft(double now)
 {
   std::lock_guard lk(m_lock);
   m_casual_live = false;
+  if (m_leave)
+    return;
   m_note_title = fmt::format("{} left", Name());
   m_note_line = "Searching again";
   m_note_tone = Widgets::Tone::Neutral;
@@ -444,6 +524,8 @@ void Model::SelfLeft(bool no_show, double now)
   m_stall_at.reset();
   m_dropped = false;
   m_panel = false;
+  m_leave.reset();
+  m_leave_said.clear();
   const char* const counts = m_game_began ? "This set counts as a loss" : "This set doesn't count";
   m_note_title = no_show ? "Time's up" : "You left";
   m_note_line = no_show ? fmt::format("You didn't pick in time · {}", counts) : std::string(counts);
@@ -467,6 +549,12 @@ void Model::NoVerdict(double now)
   m_dropped = false;
   if (was_gone)
     NOTICE_LOG_FMT(ROLLBACK, "Set end: no verdict came: the countdown goes");
+  if (m_leave && !m_verdict && m_leave->is.room != LeaveRoom::Friends &&
+      !std::exchange(m_leave->stopped, true))
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: no verdict came {:.1f} s after {} left: no result is shown",
+                   (now - m_leave->at) / 1000, m_leave->is.opponent);
+  }
 }
 
 void Model::SetOver(double now)
@@ -486,7 +574,7 @@ void Model::SetOver(double now)
 void Model::OpponentLeftAfterSet(double now)
 {
   std::lock_guard lk(m_lock);
-  if (!m_set_over || m_set_over_leaving)
+  if (!m_set_over || m_set_over_leaving || m_leave)
     return;
   m_note_title = fmt::format("{} left", Name());
   m_note_line.clear();
@@ -523,6 +611,333 @@ bool Model::InSetOver() const
   return m_set_over;
 }
 
+void Model::PeerLeft(const Leaving& leaving, double now)
+{
+  std::lock_guard lk(m_lock);
+  if (m_set_over_leaving && leaving.room == LeaveRoom::Ranked)
+    return;
+  Leave leave{.is = leaving, .at = now, .gone_at = now};
+  Leaving& is = leave.is;
+  const bool named = !is.opponent.empty();
+  if (!named)
+    is.opponent = Name();
+  if (is.self.empty())
+    is.self = "You";
+  const bool known = m_leave && m_leave->is.opponent == is.opponent;
+  // With the result known, or the wait for it over, a leave changes nothing.
+  const bool now_left = known && m_leave->is.lost && !is.lost && !m_leave->stopped && !m_verdict &&
+                        !m_leave->is.decided && (!m_leave->is.match || now < m_leave->deadline);
+  if (known && !now_left)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: {} is gone ({}): known since {:.1f} s, nothing new to say",
+                   is.opponent, is.lost ? "connection lost" : "left",
+                   (now - m_leave->at) / 1000);
+    return;
+  }
+  // A result of another kind of room, or of a set before this one.
+  if (m_verdict && (m_verdict->room != is.room || (is.room != LeaveRoom::Friends && !is.match)))
+    m_verdict.reset();
+  if (is.room == LeaveRoom::Friends)
+    is.match = m_friends_game || m_verdict;
+  if (now_left)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: {}'s lost connection became a leave after {:.1f} s: no more "
+                             "time to reconnect",
+                   is.opponent, (now - m_leave->at) / 1000);
+    leave.gone_at = m_leave->gone_at;
+    is.match = is.match || m_leave->is.match;
+  }
+  is.decided = is.decided || m_verdict;
+  const double wait = is.lost ? LOST_WAIT_MS : LEFT_WAIT_MS;
+  leave.deadline = now + (is.wait_ms > 0 ? std::min(is.wait_ms, wait) : wait);
+  m_left_at.reset();
+  m_stall_at.reset();
+  m_dropped = false;
+  m_forfeited_at.reset();
+  m_leave_said.clear();
+  m_leave_in_chat = false;
+  m_leave_chat_title.clear();
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "Set end: {} {}: {} room, {}, {}; this player is {}; the wait ends in {:.1f} s",
+                 is.opponent, is.lost ? "lost the connection" : "left by their own choice",
+                 RoomName(is.room), is.match ? "a game or set runs or is over" : "no game yet",
+                 m_verdict ? fmt::format("result in: {}", OutcomeName(m_verdict->out)) :
+                 is.decided ? std::string("decided, the verdict is on its way") :
+                              std::string("not decided"),
+                 is.self, (leave.deadline - now) / 1000);
+  if (!named)
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: the room gave no name for the player who is gone");
+  m_leave = std::move(leave);
+}
+
+void Model::SelfLeftRoom(double now)
+{
+  std::lock_guard lk(m_lock);
+  m_friends_game = false;
+  // A result that is in stands, whoever leaves after it.
+  if (!m_leave || m_verdict || now >= LeaveResultAt().value_or(now + 1))
+    return;
+  NOTICE_LOG_FMT(ROLLBACK, "Set end: this player leaves too, {:.1f} s after {} went: the messages "
+                           "stop, no result is shown",
+                 (now - m_leave->at) / 1000, m_leave->is.opponent);
+  m_leave.reset();
+  m_leave_said.clear();
+}
+
+void Model::PeerArrived(double now)
+{
+  std::lock_guard lk(m_lock);
+  if (m_leave)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: a player arrived {:.1f} s after {} went: the messages stop",
+                   (now - m_leave->at) / 1000, m_leave->is.opponent);
+    m_leave.reset();
+    m_leave_said.clear();
+  }
+  m_friends_game = false;
+  if (m_verdict && m_verdict->room == LeaveRoom::Friends)
+    m_verdict.reset();
+}
+
+bool Model::CoversLeave(double now) const
+{
+  std::lock_guard lk(m_lock);
+  return m_leave && now >= m_leave->at && now < m_leave->at + COVERS_MS;
+}
+
+void Model::FriendsGameBegan(double now)
+{
+  std::lock_guard lk(m_lock);
+  m_friends_game = true;
+  if (m_leave && m_leave->is.room == LeaveRoom::Friends && !m_leave->is.match &&
+      now - m_leave->gone_at <= LATE_RESULT_MS)
+  {
+    m_leave->is.match = true;
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: a friends' game had begun before the leave");
+    return;
+  }
+  m_verdict.reset();
+  if (m_leave)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: another game began: the messages after the leave stop");
+    m_leave.reset();
+    m_leave_said.clear();
+  }
+}
+
+void Model::FriendsGameOver(Outcome out, double now)
+{
+  std::lock_guard lk(m_lock);
+  m_friends_game = false;
+  if (m_leave)
+  {
+    // What this player's game decides once the other one is gone is not that game's result.
+    const bool taken = m_leave->is.room == LeaveRoom::Friends && m_leave->is.match &&
+                       !m_leave->is.decided && !m_verdict && out != Outcome::Void &&
+                       now - m_leave->gone_at <= LATE_RESULT_MS;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Set end: the friends' game's own result {:.1f} s after the leave: {}{}",
+                   (now - m_leave->at) / 1000, OutcomeName(out), taken ? "" : " (not taken)");
+    if (!taken)
+      return;
+  }
+  else
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: the friends' game's own result: {}", OutcomeName(out));
+  }
+  m_verdict = Verdict{.room = LeaveRoom::Friends, .out = out, .at = now};
+}
+
+void Model::FriendsNoGame()
+{
+  std::lock_guard lk(m_lock);
+  m_friends_game = false;
+  if (!m_leave && m_verdict && m_verdict->room == LeaveRoom::Friends)
+    m_verdict.reset();
+}
+
+std::optional<Outcome> Model::LeaveOutcome() const
+{
+  if (m_verdict)
+    return m_verdict->out;
+  // No server verdict there: the one who stayed wins the game the other one abandoned.
+  if (m_leave->is.room == LeaveRoom::Friends && m_leave->is.match && !m_leave->is.decided)
+    return Outcome::Won;
+  return std::nullopt;
+}
+
+std::optional<double> Model::LeaveResultAt() const
+{
+  if (m_verdict)
+  {
+    const bool with_leave =
+        m_leave->is.decided || (!m_leave->is.lost && m_verdict->at < m_leave->at + WITH_LEAVE_MS);
+    return with_leave ? std::max(m_verdict->at, m_leave->at + LEFT_ALONE_MS) : m_verdict->at;
+  }
+  return LeaveOutcome() ? std::optional(m_leave->deadline) : std::nullopt;
+}
+
+std::string Model::LeaveRatings() const
+{
+  if (!m_verdict || m_verdict->room != LeaveRoom::Ranked || m_unrated)
+    return {};
+  const Verdict& v = *m_verdict;
+  if (v.before < 0 || v.after < 0 || v.their_before < 0 || v.their_after < 0 ||
+      (v.before == v.after && v.their_before == v.their_after))  // a set that isn't rated
+  {
+    return {};
+  }
+  const std::string mine = fmt::format("{} {} -> {}", m_leave->is.self, v.before, v.after);
+  const std::string theirs =
+      fmt::format("{} {} -> {}", m_leave->is.opponent, v.their_before, v.their_after);
+  return v.out == Outcome::Won ? mine + "\n" + theirs : theirs + "\n" + mine;
+}
+
+// Every text after a leave.
+Model::LeaveSays Model::LeaveSaysAt(double now) const
+{
+  const Leaving& is = m_leave->is;
+  const double at = m_leave->at, deadline = m_leave->deadline;
+  const std::optional<double> result = LeaveResultAt();
+  LeaveSays says;
+  const auto say = [&](double from, double end, std::string title, std::string line,
+                       Widgets::Tone tone, const char* why) {
+    Notice n;
+    n.title = std::move(title);
+    n.line = std::move(line);
+    n.tone = tone;
+    n.alpha = Alpha(now, from, end);
+    n.scale = Entrance(Progress(now, from, ENTER_MS));
+    says.notice = std::move(n);
+    says.why = why;
+  };
+  if (result && now >= *result)
+  {
+    const std::optional<Outcome> out = LeaveOutcome();
+    const double end = *result + LEAVE_RESULT_MS;
+    says.over = !HasWinner(out) || now >= end;
+    if (says.over)
+      return says;
+    says.waiting = true;
+    says.result = true;
+    const bool won = out == Outcome::Won;
+    say(*result, end,
+        fmt::format("{} defeated {}!", won ? is.self : is.opponent, won ? is.opponent : is.self),
+        LeaveRatings(), won ? Widgets::Tone::Win : Widgets::Tone::Loss,
+        !m_verdict                            ? "the wait is over, the one who stayed wins" :
+        m_verdict->room == LeaveRoom::Friends ? "the game's own result" :
+                                                "the room's verdict");
+    return says;
+  }
+  if (m_leave->stopped && !m_verdict)
+  {
+    says.over = true;
+    return says;
+  }
+  const bool undecided = !is.decided && !m_verdict;
+  if (is.lost && undecided && (is.match || is.room == LeaveRoom::Friends))
+  {
+    says.waiting = now <= deadline + (is.match ? NO_VERDICT_MS : 0);
+    double from = at;
+    for (const double mark : {20000.0, 10000.0})
+    {
+      if (deadline - at > mark && now >= deadline - mark)
+        from = deadline - mark;
+    }
+    const double end = std::min(from + LEAVE_SHOW_MS, deadline);
+    if (now >= end)
+      return says;
+    const int seconds = SecondsLeft(deadline, from);
+    const char* const unit = seconds == 1 ? "second" : "seconds";
+    say(from, end,
+        from == at ?
+            fmt::format("{} left and has {} {} to reconnect!", is.opponent, seconds, unit) :
+            fmt::format("{} has {} {} left.", is.opponent, seconds, unit),
+        {}, Widgets::Tone::Warning, "connection lost, waiting for them");
+    return says;
+  }
+  const bool results_wait = undecided && is.match;
+  says.waiting = results_wait && now <= deadline + NO_VERDICT_MS;
+  if (now < at + LEAVE_SHOW_MS)
+  {
+    const bool tell = results_wait && now >= at + WITH_LEAVE_MS;
+    says.left = true;
+    say(at, std::min(at + LEAVE_SHOW_MS, result.value_or(deadline)),
+        fmt::format("{} left.", is.opponent),
+        tell ? fmt::format("Keep the game window open: Results will be updated in {} seconds.",
+                           SecondsLeft(deadline, at)) :
+               std::string(),
+        Widgets::Tone::Neutral,
+        tell ? "left, the result is not in yet" :
+        results_wait ? "left" :
+        is.match     ? "left, the result is decided" :
+                       "left, no game to decide");
+  }
+  else if (results_wait && now >= deadline - LEFT_SOON_MS && now < deadline)
+  {
+    say(deadline - LEFT_SOON_MS, deadline,
+        fmt::format("Results will be updated in {} seconds.",
+                    SecondsLeft(deadline, deadline - LEFT_SOON_MS)),
+        {}, Widgets::Tone::Neutral, "left, the result is not in yet");
+  }
+  return says;
+}
+
+void Model::LogLeave(const LeaveSays& says, double now) const
+{
+  std::string text;
+  if (says.notice)
+  {
+    text = says.notice->title;
+    if (!says.notice->line.empty())
+      text += " / " + says.notice->line;
+    std::replace(text.begin(), text.end(), '\n', '|');
+  }
+  if (text == m_leave_said)
+    return;
+  if (text.empty())
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: {:.1f} s after the leave: the message goes{}",
+                   (now - m_leave->at) / 1000,
+                   says.over ? ", nothing more to say" : ", the next one waits");
+  }
+  else
+  {
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "Set end: {:.1f} s after the leave ({:.1f} s of the wait left): shown: '{}' "
+                   "({}, {} room{})",
+                   (now - m_leave->at) / 1000, std::max(0.0, m_leave->deadline - now) / 1000, text,
+                   says.why, RoomName(m_leave->is.room),
+                   m_verdict ? fmt::format(", verdict {}, ratings {} -> {} and {} -> {}{}",
+                                           OutcomeName(m_verdict->out), m_verdict->before,
+                                           m_verdict->after, m_verdict->their_before,
+                                           m_verdict->their_after, m_unrated ? ", not rated" : "") :
+                               std::string(", no verdict"));
+    m_leave_in_chat = false;
+    if (LeaveInChat())
+    {
+      // One chat line per text. "[name] left." is not said twice: not after the room's
+      // "peer-left", and not again with the line that joins it a moment later.
+      const Notice& n = *says.notice;
+      const bool title_said =
+          (says.left && m_leave->is.in_chat) || n.title == m_leave_chat_title;
+      std::string chat = title_said ? n.line : n.line.empty() ? n.title : n.title + " " + n.line;
+      for (size_t at = chat.find('\n'); at != std::string::npos; at = chat.find('\n', at))
+        chat.replace(at, 1, ", ");
+      const bool sent = !chat.empty() && SendLeaveChat(chat);
+      m_leave_in_chat = chat.empty() ? title_said : sent;
+      if (sent)
+        m_leave_chat_title = n.title;
+      NOTICE_LOG_FMT(ROLLBACK, "Set end: leave messages in the chat: this one {}{}",
+                     chat.empty() ? "is there already (the room's peer-left), nothing sent" :
+                     sent         ? "went to the launcher's chat" :
+                                    "was not taken by a launcher, the overlay shows it",
+                     says.result ? "; the result is drawn too" : "");
+    }
+  }
+  m_leave_said = std::move(text);
+}
+
 std::optional<Notice> Model::NoticeAt(double now, bool* hides_waiting) const
 {
   if (m_room_hold)
@@ -536,6 +951,32 @@ std::optional<Notice> Model::NoticeAt(double now, bool* hides_waiting) const
     n.tone = Widgets::Tone::Warning;
     *hides_waiting = true;
     return n;
+  }
+  if (m_leave)
+  {
+    LeaveSays says = LeaveSaysAt(now);
+    LogLeave(says, now);
+    *hides_waiting = says.waiting;
+    // In the launcher's chat: nothing is drawn but the result (it stands for the panel), and the
+    // waiting indicator stays.
+    if (!says.over && !says.result && m_leave_in_chat && LeaveInChat())
+    {
+      *hides_waiting = false;
+      return std::nullopt;
+    }
+    if (!says.over)
+    {
+      // The result after a leave shows the new rating in its line ("You 1090 -> 1105"): the
+      // register line goes under it, on a line of its own. Drawn only: the chat line and the log
+      // above have the text without it.
+      if (says.result && says.notice && !says.notice->line.empty() && m_verdict &&
+          m_verdict->room == LeaveRoom::Ranked && RegisterHintFor(m_verdict->after))
+      {
+        says.notice->line += "\n";
+        says.notice->line += Orca::Account::REGISTER_HINT_TEXT;
+      }
+      return std::move(says.notice);
+    }
   }
   if (m_forfeited_at && now < *m_forfeited_at + FORFEITED_MS)
   {
@@ -588,6 +1029,9 @@ std::optional<Panel> Model::PanelAt(double now) const
 {
   if (!m_panel || now < m_panel_at)
     return std::nullopt;
+  // The message after a leave has the result, and takes the panel's place.
+  if (m_leave && HasWinner(LeaveOutcome()) && LeaveResultAt() && now >= *LeaveResultAt())
+    return std::nullopt;
   double end;
   if (m_panel_ranked)
   {
@@ -619,6 +1063,11 @@ std::optional<Panel> Model::PanelAt(double now) const
     p.show_rating = p.rating.phase != RatingCount::Phase::None &&
                     p.rating.phase != RatingCount::Phase::Gone &&
                     (p.rating.shown >= 0 || p.rating.phase == RatingCount::Phase::Updating);
+    // From the moment the new rating is in (counting up to it, or landed on it).
+    p.register_hint = p.show_rating &&
+                      (p.rating.phase == RatingCount::Phase::Counting ||
+                       p.rating.phase == RatingCount::Phase::Landed) &&
+                      RegisterHintFor(m_rating.After());
   }
   p.alpha = Alpha(now, m_panel_at, end);
   p.scale = Entrance(Progress(now, m_panel_at, ENTER_MS));
@@ -647,6 +1096,56 @@ Model& Current()
   return s_model;
 }
 
+void SetLeaveInChat(bool on)
+{
+  if (s_leave_in_chat.exchange(on, std::memory_order_relaxed) != on)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: leave messages go to {}",
+                   on ? "the launcher's chat (the overlay keeps the result)" : "the overlay");
+  }
+}
+
+bool LeaveInChat()
+{
+  return s_leave_in_chat.load(std::memory_order_relaxed);
+}
+
+void SetLeaveChatSinkForTest(LeaveChatSink sink)
+{
+  s_leave_chat_sink.store(sink, std::memory_order_relaxed);
+}
+
+void SetRegistered(std::optional<bool> registered)
+{
+  const int now = registered ? (*registered ? 1 : 0) : -1;
+  if (s_registered.exchange(now, std::memory_order_relaxed) != now)
+  {
+    NOTICE_LOG_FMT(ROLLBACK, "Set end: the launcher says this player is {}",
+                   now == 1 ? "registered: no register line" :
+                   now == 0 ? "a guest: the register line is drawn under a new rating of 1100 "
+                              "or more" :
+                              "not known to be registered or not: no register line");
+  }
+}
+
+std::optional<bool> Registered()
+{
+  int now = s_registered.load(std::memory_order_relaxed);
+  if (now == -2)
+  {
+    const char* const v = std::getenv("ORCA_ACCOUNT_REGISTERED");
+    const int said = v && !std::strcmp(v, "1") ? 1 : v && !std::strcmp(v, "0") ? 0 : -1;
+    // A line of the launcher that came first stands.
+    if (s_registered.compare_exchange_strong(now, said, std::memory_order_relaxed))
+    {
+      now = said;
+      NOTICE_LOG_FMT(ROLLBACK, "Set end: at the start this player is {}",
+                     now == 1 ? "registered" : now == 0 ? "a guest" : "not known to be registered or not");
+    }
+  }
+  return now < 0 ? std::nullopt : std::optional<bool>(now == 1);
+}
+
 double NowMs()
 {
   return std::chrono::duration<double, std::milli>(
@@ -663,7 +1162,7 @@ Tone ToneOf(Outcome out)
   return out == Outcome::Won ? Tone::Win : out == Outcome::Lost ? Tone::Loss : Tone::Neutral;
 }
 
-float DrawPanel(ImDrawList* dl, float unit, float cx, float top, const Panel& p)
+float DrawPanel(ImDrawList* dl, float unit, float cx, float top, float max_w, const Panel& p)
 {
   const float u = unit * p.scale;
   const float a = p.alpha;
@@ -681,6 +1180,24 @@ float DrawPanel(ImDrawList* dl, float unit, float cx, float top, const Panel& p)
                               ImVec2(0, 0);
   const float number_h = Widgets::MeasureNumber(u, "0").y;
   const float small_h = Widgets::Measure(Widgets::SMALL_SIZE * u, "R").y;
+  // The register line: under the rating, on lines of its own, in the panel's small text. The
+  // panel grows down and, if it must, sideways for it; nothing above it moves. In a narrow
+  // picture the line is broken so that the panel stays inside it.
+  const float hint_size = Widgets::SMALL_SIZE * u;
+  const float hint_gap = 0.8f * u;
+  std::vector<std::string> hint_lines;
+  float hint_w = 0, hint_h = 0;
+  if (p.show_rating && p.register_hint)
+  {
+    hint_lines = Widgets::Wrap(hint_size, Orca::Account::REGISTER_HINT_TEXT,
+                               std::max(1.0f, max_w - 6 * u));
+    for (const std::string& text : hint_lines)
+    {
+      const ImVec2 s = Widgets::Measure(hint_size, text);
+      hint_w = std::max(hint_w, s.x);
+      hint_h += s.y;
+    }
+  }
   float height = pad + title_h + 0.4f * u + score_s.y;
   if (detail_s.y > 0)
     height += 0.3f * u + detail_s.y;
@@ -691,10 +1208,13 @@ float DrawPanel(ImDrawList* dl, float unit, float cx, float top, const Panel& p)
       height += number_h;
     if (p.rating.phase == RatingCount::Phase::Updating)
       height += 0.4f * u + small_h;
+    if (!hint_lines.empty())
+      height += hint_gap + hint_h;
   }
   height += pad;
   const float width =
-      std::max({title_w + 8 * u, score_s.x + 6 * u, detail_s.x + 6 * u, (p.ranked ? 46 : 30) * u});
+      std::max({title_w + 8 * u, score_s.x + 6 * u, detail_s.x + 6 * u, (p.ranked ? 46 : 30) * u,
+                hint_lines.empty() ? 0.0f : hint_w + 6 * u});
   const ImVec2 min(cx - width / 2, top), max(cx + width / 2, top + height);
   Widgets::Panel(dl, min, max, u, tone, a);
   float y = top + pad;
@@ -745,23 +1265,39 @@ float DrawPanel(ImDrawList* dl, float unit, float cx, float top, const Panel& p)
                     a * 0.75f);
       y += small_h;
     }
+    if (!hint_lines.empty())
+    {
+      y += hint_gap;
+      for (const std::string& text : hint_lines)
+        y += Widgets::Line(dl, cx, y, hint_size, text, Tone::Neutral, a).y;
+    }
   }
   return max.y;
 }
 
-float DrawNotice(ImDrawList* dl, float unit, float cx, float top, const Notice& n)
+float DrawNotice(ImDrawList* dl, float unit, float cx, float top, float max_w, const Notice& n)
 {
   const float u = unit * n.scale;
   const float a = n.alpha;
   const float pad = 2.0f * u, side = 3.2f * u;
   const float title_size = Widgets::HEADING_SIZE * u, line_size = Widgets::LINE_SIZE * u;
-  const ImVec2 ts = Widgets::Measure(title_size, n.title);
-  const ImVec2 ls = n.line.empty() ? ImVec2(0, 0) : Widgets::Measure(line_size, n.line);
-  const float text_h = ts.y + (ls.y > 0 ? 0.4f * u + ls.y : 0);
-  const float text_w = std::max(ts.x, ls.x);
   const bool ring = n.seconds >= 0;
   const float r = ring ? Widgets::CountdownRadius(u) : 0;
   const float gap = ring ? 3.0f * u : 0;
+  const float room_w = std::max(1.0f, max_w - gap - 2 * r - 2 * side);
+  const std::vector<std::string> titles = Widgets::Wrap(title_size, n.title, room_w);
+  const std::vector<std::string> lines = Widgets::Wrap(line_size, n.line, room_w);
+  float text_h = lines.empty() ? 0 : 0.4f * u, text_w = 0;
+  const auto measure = [&](float size, const std::vector<std::string>& texts) {
+    for (const std::string& text : texts)
+    {
+      const ImVec2 s = Widgets::Measure(size, text);
+      text_h += s.y;
+      text_w = std::max(text_w, s.x);
+    }
+  };
+  measure(title_size, titles);
+  measure(line_size, lines);
   const float inner_h = std::max(text_h, 2 * r);
   const float width = std::max(text_w + gap + 2 * r + 2 * side, 30 * u);
   const float height = inner_h + 2 * pad;
@@ -770,10 +1306,11 @@ float DrawNotice(ImDrawList* dl, float unit, float cx, float top, const Notice& 
   const float block_w = text_w + gap + 2 * r;
   const float text_cx = ring ? cx - block_w / 2 + text_w / 2 : cx;
   float y = top + pad + (inner_h - text_h) / 2;
-  Widgets::Line(dl, text_cx, y, title_size, n.title, n.tone, a);
-  y += ts.y + 0.4f * u;
-  if (ls.y > 0)
-    Widgets::Line(dl, text_cx, y, line_size, n.line, Tone::Neutral, a);
+  for (const std::string& text : titles)
+    y += Widgets::Line(dl, text_cx, y, title_size, text, n.tone, a).y;
+  y += 0.4f * u;
+  for (const std::string& text : lines)
+    y += Widgets::Line(dl, text_cx, y, line_size, text, Tone::Neutral, a).y;
   if (ring)
   {
     const ImVec2 c(cx + block_w / 2 - r, top + pad + inner_h / 2);
@@ -794,12 +1331,12 @@ void Draw(ImDrawList* dl, float unit, float pic_x, float pic_y, float pic_w, flo
   if (view.panel)
   {
     const float top = pic_min.y + pic_size.y * (view.panel->ranked ? 0.15f : 0.20f);
-    panel_bottom = DrawPanel(dl, unit, cx, top, *view.panel);
+    panel_bottom = DrawPanel(dl, unit, cx, top, 0.92f * pic_size.x, *view.panel);
   }
   if (view.notice)
   {
     const float top = panel_bottom >= 0 ? panel_bottom + 2 * unit : pic_min.y + pic_size.y * 0.30f;
-    DrawNotice(dl, unit, cx, top, *view.notice);
+    DrawNotice(dl, unit, cx, top, 0.92f * pic_size.x, *view.notice);
   }
   if (view.hint)
   {
@@ -832,8 +1369,9 @@ double DemoFrame(double now)
   static int s_loop = -1;
   if (s_start < 0)
     s_start = now;
-  const int loop = static_cast<int>((now - s_start) / 16000);
-  const double t = std::fmod(now - s_start, 16000);
+  const double length = s_demo == "countdown" || s_demo == "casual" ? 42000 : 16000;
+  const int loop = static_cast<int>((now - s_start) / length);
+  const double t = std::fmod(now - s_start, length);
   Model& m = Current();
   if (loop != s_loop)
   {
@@ -860,19 +1398,28 @@ double DemoFrame(double now)
   }
   else if (s_demo == "countdown")
   {
+    // A ranked set's opponent loses the connection and doesn't come back.
     if (at(0, 500))
-      m.OpponentLeft(now);
-    if (at(1, 500 + Model::LEAVE_FORFEIT_MS))
-      m.SetVerdict(Outcome::Won, true, 1, 0, -1, -1, 1532, now);
-    if (at(2, 500 + Model::LEAVE_FORFEIT_MS + Model::FORFEITED_MS + 600))
-      m.QueueRating(1549, now);
+      m.PeerLeft({LeaveRoom::Ranked, true, true, false, 0, "cy", "bo"}, now);
+    if (at(1, 500 + Model::LOST_WAIT_MS))
+      m.SetVerdict(Outcome::Won, true, 1, 0, 1532, 1549, 1532, now, 1506, 1489);
   }
   else if (s_demo == "casual")
   {
     if (at(0, 500))
       m.CasualGame(Outcome::Won, 2, 1, now);
+    // The opponent leaves an undecided game: the wait, then the one who stayed won it.
     if (at(1, 8000))
-      m.CasualOpponentLeft(now);
+      m.FriendsGameBegan(now);
+    if (at(2, 8500))
+      m.PeerLeft({LeaveRoom::Friends, false, false, false, 0, "cy", "bo"}, now);
+    // The winner leaves once the next game is over.
+    if (at(3, 28000))
+      m.FriendsGameBegan(now);
+    if (at(4, 28500))
+      m.FriendsGameOver(Outcome::Lost, now);
+    if (at(5, 29000))
+      m.PeerLeft({LeaveRoom::Friends, false, false, false, 0, "cy", "bo"}, now);
   }
   else if (s_demo == "left")
   {

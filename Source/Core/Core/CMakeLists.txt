@@ -562,6 +562,8 @@ add_library(core
   Orca/Bundle.h
   Orca/Mod.cpp
   Orca/Mod.h
+  Orca/HostMusic.cpp
+  Orca/HostMusic.h
   Orca/Music.cpp
   Orca/Music.h
   Orca/Voices.cpp
@@ -579,15 +581,27 @@ add_library(core
   Orca/Profile.h
   Orca/SafeJson.cpp
   Orca/SafeJson.h
+  Orca/WatchList.cpp
+  Orca/WatchList.h
+  Orca/Account/Account.cpp
+  Orca/Account/Account.h
+  Orca/Account/SessionStore.cpp
+  Orca/Account/SessionStore.h
+  Orca/Account/Social.cpp
+  Orca/Account/Social.h
   Orca/Sandbox.cpp
   Orca/Sandbox.h
   Orca/Status.cpp
   Orca/Status.h
   Orca/ThreadPriority.cpp
+  Orca/Local/FeedBridge.cpp
+  Orca/Local/FeedBridge.h
   Orca/Local/Gateway.cpp
   Orca/Local/Gateway.h
   Orca/Local/LocalProto.cpp
   Orca/Local/LocalProto.h
+  Orca/Local/ReplayForward.cpp
+  Orca/Local/ReplayForward.h
   Orca/Local/RoomServer.cpp
   Orca/Local/RoomServer.h
   Orca/Session/DirectLink.cpp
@@ -690,6 +704,8 @@ add_library(core
   Orca/Games/Brawl/ReplayPlayback.h
   Orca/Games/Brawl/Results.cpp
   Orca/Games/Brawl/Results.h
+  Orca/Games/Brawl/ResultsSave.cpp
+  Orca/Games/Brawl/ResultsSave.h
   Orca/Games/Brawl/Rulesets.cpp
   Orca/Games/Brawl/Rulesets.h
   Orca/UX/Rumble.cpp
@@ -777,6 +793,10 @@ add_library(core
   PowerPC/SignatureDB/MEGASignatureDB.h
   PowerPC/SignatureDB/SignatureDB.cpp
   PowerPC/SignatureDB/SignatureDB.h
+  Rollback/BenchLog.cpp
+  Rollback/BenchLog.h
+  Rollback/BenchRollback.cpp
+  Rollback/BenchRollback.h
   Rollback/ChunkChecksum.h
   Rollback/Cow.cpp
   Rollback/Cow.h
@@ -796,10 +816,19 @@ add_library(core
   Rollback/OnlineMatch.h
   Rollback/ReplayStream.cpp
   Rollback/ReplayStream.h
+  Rollback/LoopTop.h
+  Rollback/GameplayRegion.cpp
+  Rollback/GameplayRegion.h
+  Rollback/MatchSync.cpp
+  Rollback/MatchSync.h
   Rollback/Rollback.cpp
   Rollback/Rollback.h
   Rollback/SessionPort.cpp
   Rollback/SessionPort.h
+  Rollback/SoundDiag.cpp
+  Rollback/SoundDiag.h
+  Rollback/Step5Log.cpp
+  Rollback/Step5Log.h
   Rollback/UndoLog.cpp
   Rollback/UndoLog.h
   Rollback/WriteMarks.h
@@ -996,9 +1025,10 @@ target_include_directories(core PRIVATE "${ORCA_EMBED_DIR}")
 if(ORCA_BUNDLE_TRUST_TEST_KEY)
   set_source_files_properties(Orca/UX/UX.cpp PROPERTIES COMPILE_DEFINITIONS ORCA_BUNDLE_TRUST_TEST_KEY)
 endif()
-# The SD image's SHA-256 uses CNG; GPU diagnostics read process memory.
+# The SD image's SHA-256 uses CNG; GPU diagnostics read process memory. The kept account session
+# (Orca/Account/SessionStore.cpp) is sealed with CryptProtectData: crypt32.
 if(WIN32)
-  target_link_libraries(core PRIVATE bcrypt psapi advapi32)
+  target_link_libraries(core PRIVATE bcrypt psapi advapi32 crypt32)
 endif()
 
 if(LIBUDEV_FOUND)

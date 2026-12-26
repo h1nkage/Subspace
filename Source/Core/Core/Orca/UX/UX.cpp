@@ -9,12 +9,14 @@
 #include <vector>
 
 #include "Common/Logging/Log.h"
+#include "Core/Core.h"
 #include "Core/Orca/Engine/Module.h"
 #include "Core/Orca/Games/Brawl/BrawlModule.h"
 #include "Core/Orca/Games/Generic/GenericModule.h"
 #include "Core/Orca/Mod.h"
 #include "Core/Orca/Sandbox.h"
 #include "Core/Orca/Session/Events.h"
+#include "Core/Orca/Status.h"
 #include "Core/Orca/UX/ControllerSource.h"
 #include "Core/Orca/UX/GamePatches.h"
 #include "Core/Orca/UX/Kit.h"
@@ -47,7 +49,31 @@ void Init()
   {
     std::string error;
     if (!ReplayPlayback::SetPending(replay, &error))
-      ERROR_LOG_FMT(ROLLBACK, "Replay playback: {} can't be played: {}", replay, error);
+    {
+      // A room's feed socket (ReplayPlayback.cpp). Its URL holds the watch ticket, which is never
+      // written to a log: nothing past the '?' is shown.
+      const bool socket = replay.starts_with("ws://") || replay.starts_with("wss://") ||
+                          replay.starts_with("watch:");
+      const std::string shown = socket ? replay.substr(0, replay.find('?')) : replay;
+      ERROR_LOG_FMT(ROLLBACK, "Replay playback: {} can't be played: {}", shown, error);
+      if (socket)
+      {
+        // Without its feed this process has nothing to show: it must not go on as an ordinary
+        // game. Init can't return a failure, so the error is reported (exit code 1 from
+        // Status::Finish) and a stop is queued, which the main loop runs as soon as it starts
+        // (the way a lost graphics device ends a run, GpuLost.cpp). A replay file that can't be
+        // read keeps its old behaviour.
+        NOTICE_LOG_FMT(ROLLBACK, "Replay playback: WATCH FAILED: the feed of {} did not start "
+                                 "({}); this process stops as soon as its main loop runs and "
+                                 "exits with code 1; it does not run the game",
+                       shown, error);
+        Orca::Status::Error("internal", "Subspace couldn't open that game to watch.");
+        Core::QueueHostJob([](Core::System& system) {
+          NOTICE_LOG_FMT(ROLLBACK, "Replay playback: WATCH FAILED: the stop request is running");
+          Core::Stop(system);
+        });
+      }
+    }
   }
   else if (Orca::GetEnv("ORCA_FRIENDS_HOST") == "1")
   {

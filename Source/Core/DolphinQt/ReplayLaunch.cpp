@@ -7,6 +7,7 @@
 #include <array>
 #include <cctype>
 #include <filesystem>
+#include <map>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -23,19 +24,32 @@
 #include "Core/Config/NetplaySettings.h"
 #include "Core/Orca/Games/Brawl/ReplayCapture.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/UX/Probe.h"
+#include "DolphinQt/Chat/EngineLines.h"
+#include "DolphinQt/NetPlay/FolderUse.h"
 #include "DolphinQt/NetPlay/OrcaEngine.h"
 #include "UICommon/GameFile.h"
 
+#include <QByteArray>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QObject>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QString>
+#include <QStringList>
 
 namespace ReplayLaunch
 {
 namespace
 {
+constexpr int START_MS = 5000;
+
 #ifdef _WIN32
 constexpr const wchar_t* PROG_ID = L"Subspace.Replay";
+
+// The engines opened to watch games. Holding them keeps their process ids from being reused.
+std::vector<HANDLE> s_watch_engines;
 
 std::optional<std::wstring> ReadDefault(const std::wstring& key)
 {
@@ -73,6 +87,47 @@ std::wstring CommandExe(const std::wstring& command)
   }
   return command.substr(0, command.find(L' '));
 }
+
+// Which build opens replay files is settled by this number: a build takes the link from one
+// with a lower number. A build without a stamp (1.2.0 and older) counts as 0.
+// 2: plays recordings made with gameplay-only rollback.
+// Raise it whenever PLAYBACK_COMPAT (ReplayCapture.h) is raised.
+constexpr int LINK_LEVEL = 2;
+
+// The stamp is "<level>|<exe path>". The path tells whose level it is: a build that does not
+// know the stamp can take the link and leave another build's stamp behind.
+struct LinkStamp
+{
+  int level = 0;
+  std::wstring exe;
+};
+
+LinkStamp ParseLinkStamp(const std::optional<std::wstring>& value)
+{
+  LinkStamp stamp;
+  if (!value)
+    return stamp;
+  const size_t bar = value->find(L'|');
+  if (bar == std::wstring::npos || bar == 0 || bar > 6)
+    return stamp;
+  int level = 0;
+  for (size_t i = 0; i < bar; ++i)
+  {
+    const wchar_t c = (*value)[i];
+    if (c < L'0' || c > L'9')
+      return stamp;
+    level = level * 10 + (c - L'0');
+  }
+  stamp.level = level;
+  stamp.exe = value->substr(bar + 1);
+  return stamp;
+}
+
+bool SamePathText(const std::wstring& a, const std::wstring& b)
+{
+  return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(),
+                              static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
 #endif
 
 bool DiscExtension(std::string ext)
@@ -92,39 +147,88 @@ void LinkReplayFiles()
   const std::wstring ext_key = classes + UTF8ToWString(Orca::UX::ReplayCapture::EXTENSION);
   const std::wstring prog_key = classes + PROG_ID;
   const std::wstring command_key = prog_key + L"\\shell\\open\\command";
+  const std::wstring level_key = prog_key + L"\\Level";
+  const char* const ext = Orca::UX::ReplayCapture::EXTENSION;
   const std::optional<std::wstring> linked = ReadDefault(ext_key);
   if (linked && *linked != PROG_ID)
-    return;
-  if (linked)
   {
-    const std::optional<std::wstring> command = ReadDefault(command_key);
-    std::error_code ec;
-    if (command && std::filesystem::exists(std::filesystem::path(CommandExe(*command)), ec))
-      return;
+    NOTICE_LOG_FMT(COMMON, "Replay files ({}) belong to another program type ({}); left alone",
+                   ext, WStringToUTF8(*linked));
+    return;
   }
   const std::wstring exe = UTF8ToWString(File::GetExePath());
+  if (exe.empty())
+  {
+    NOTICE_LOG_FMT(COMMON, "Replay files ({}): this build's exe path is unknown; left alone", ext);
+    return;
+  }
+  const std::optional<std::wstring> command = ReadDefault(command_key);
+  const std::wstring owner = command ? CommandExe(*command) : std::wstring();
+  const LinkStamp stamp = ParseLinkStamp(ReadDefault(level_key));
+  // A stamp counts only for the exe it names.
+  const bool stamp_is_owners = !owner.empty() && SamePathText(stamp.exe, owner);
+  const int owner_level = stamp_is_owners ? stamp.level : 0;
+  const char* why = "no program was set";
+  if (linked)
+  {
+    std::error_code ec;
+    if (owner.empty() || !std::filesystem::exists(std::filesystem::path(owner), ec))
+    {
+      why = "the program set is gone";
+    }
+    else if (std::filesystem::equivalent(std::filesystem::path(owner),
+                                         std::filesystem::path(exe), ec) &&
+             !ec)
+    {
+      // Already this build's: only the stamp may need writing. It names the path of the command.
+      if (stamp_is_owners && stamp.level == LINK_LEVEL)
+      {
+        NOTICE_LOG_FMT(COMMON, "Replay files ({}) already open with this build, {} (level {})",
+                       ext, WStringToUTF8(owner), LINK_LEVEL);
+        return;
+      }
+      const bool stamped = WriteDefault(level_key, std::to_wstring(LINK_LEVEL) + L"|" + owner);
+      NOTICE_LOG_FMT(COMMON,
+                     "Replay files ({}) already open with this build, {}; level {} -> {}: {}",
+                     ext, WStringToUTF8(owner), owner_level, LINK_LEVEL,
+                     stamped ? "written" : "NOT written (registry refused)");
+      return;
+    }
+    else if (owner_level >= LINK_LEVEL)
+    {
+      NOTICE_LOG_FMT(COMMON,
+                     "Replay files ({}) stay with {} (level {}); this build, {}, is level {}",
+                     ext, WStringToUTF8(owner), owner_level, File::GetExePath(), LINK_LEVEL);
+      return;
+    }
+    else
+    {
+      why = "the program set is an older build";
+    }
+  }
   const bool ok = WriteDefault(ext_key, PROG_ID) &&
                   WriteDefault(prog_key, L"Subspace replay") &&
                   WriteDefault(prog_key + L"\\DefaultIcon", L"\"" + exe + L"\",0") &&
-                  WriteDefault(command_key, L"\"" + exe + L"\" \"%1\"");
+                  WriteDefault(command_key, L"\"" + exe + L"\" \"%1\"") &&
+                  WriteDefault(level_key, std::to_wstring(LINK_LEVEL) + L"|" + exe);
   if (ok)
-  {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    NOTICE_LOG_FMT(COMMON, "Replay files ({}) now open with {}",
-                   Orca::UX::ReplayCapture::EXTENSION, File::GetExePath());
-  }
+  NOTICE_LOG_FMT(COMMON, "Replay files ({}) {} {} (level {}); before: {} (level {}), {}", ext,
+                 ok ? "now open with" : "could NOT be set to open with", File::GetExePath(),
+                 LINK_LEVEL, owner.empty() ? std::string("nothing") : WStringToUTF8(owner),
+                 owner_level, why);
 #endif
 }
 
 bool IsReplayPath(const std::string& path)
 {
-  std::string ext = std::filesystem::path(path).extension().string();
+  std::string ext = PathToString(StringToPath(path).extension());
   std::transform(ext.begin(), ext.end(), ext.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   return ext == Orca::UX::ReplayCapture::EXTENSION;
 }
 
-std::optional<std::string> FindBrawlDisc()
+std::optional<std::string> FindBrawlDisc(int least_revision)
 {
   std::vector<std::string> candidates;
   const std::string default_iso = Config::Get(Config::MAIN_DEFAULT_ISO);
@@ -136,19 +240,22 @@ std::optional<std::string> FindBrawlDisc()
   for (const std::string& folder : folders)
   {
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(folder, ec))
+    // UTF-8 names, and no exceptions: this also runs on threads of its own.
+    for (auto it = std::filesystem::directory_iterator(StringToPath(folder), ec);
+         !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
     {
-      if (entry.is_regular_file(ec) && DiscExtension(entry.path().extension().string()))
-        candidates.push_back(entry.path().string());
+      std::error_code entry_ec;
+      if (it->is_regular_file(entry_ec) && DiscExtension(PathToString(it->path().extension())))
+        candidates.push_back(PathToString(it->path()));
     }
   }
   std::optional<std::string> best;
-  int best_revision = 0;
+  int best_revision = -1;
   for (const std::string& path : candidates)
   {
     const UICommon::GameFile game(path);
     if (game.IsValid() && game.GetGameID() == Orca::UX::ReplayPlayback::GAME_ID &&
-        game.GetRevision() >= 1 && game.GetRevision() > best_revision)
+        game.GetRevision() >= least_revision && game.GetRevision() > best_revision)
     {
       best = path;
       best_revision = game.GetRevision();
@@ -157,30 +264,70 @@ std::optional<std::string> FindBrawlDisc()
   return best;
 }
 
-bool StartEngine(const std::string& replay, const std::string& disc, std::string* error,
-                 const std::string& mode)
+namespace
 {
-  const QString engine = OrcaEngine::Find();
+Result Start(const std::string& replay, const std::string& disc, std::string* error,
+             const std::string& mode, const std::map<std::string, std::string>& extra,
+             QProcess* piped = nullptr,
+             const std::function<void(QProcessEnvironment*)>& prepare = {}, int place = 1)
+{
+  QString fake_program;
+  QStringList fake_arguments;
+  const bool fake = piped && EngineLines::FakeEngine(&fake_program, &fake_arguments);
+  // Asks whether the game may start, and keeps the folder for it until it runs. A stand-in uses none.
+  const FolderUse::Kind kind = piped ? FolderUse::Kind::Watch : FolderUse::Kind::Replay;
+  std::optional<OrcaEngine::GameStart> start;
+  if (!fake)
+  {
+    start.emplace(kind, place);
+    if (!start->Refusal().isEmpty())
+    {
+      *error = start->Refusal().toStdString();
+      return Result::Refused;
+    }
+  }
+  const QString engine = fake ? fake_program : OrcaEngine::Find();
   if (engine.isEmpty())
   {
     *error = "the match engine (SubspaceNoGUI) is missing";
-    return false;
+    return Result::Failed;
   }
   QString folder_error;
   const QString user =
-      OrcaEngine::PrepareUserFolder(Orca::UX::ReplayPlayback::GAME_ID, &folder_error);
-  if (user.isEmpty())
+      fake ? QString() :
+             start->PrepareUserFolder(Orca::UX::ReplayPlayback::GAME_ID, &folder_error);
+  if (user.isEmpty() && !fake)
   {
     *error = folder_error.toStdString();
-    return false;
+    return Result::Failed;
   }
   QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
   for (const char* name :
        {"YOUGAME_STDIO", "YOUGAME_BRIDGE", "YOUGAME_TOKEN", "YOUGAME_GAME", "SUBSPACE_BRIDGE",
         "SUBSPACE_TOKEN", "ORCA_TEST_ROOM", "ORCA_LOCAL_ROOM", "ORCA_TEST_DEV_GAME", "ORCA_ROOM",
-        "ORCA_JOIN", "ORCA_QUEUED_MATCH", "ORCA_REPLAY_SOURCE", "ORCA_FRIENDS_HOST"})
+        "ORCA_JOIN", "ORCA_QUEUED_MATCH", "ORCA_REPLAY_SOURCE", "ORCA_FRIENDS_HOST",
+        "ORCA_SITE", "ORCA_WATCH_CATCHUP"})
   {
     env.remove(QString::fromLatin1(name));
+  }
+  EngineLines::RemoveVariables(&env);
+  if (piped)
+  {
+    // A watching engine is sent nothing.
+    env.remove(QStringLiteral("ORCA_SUBSPACE_COMMANDS"));
+    if (Orca::UX::ReleaseBuild())
+    {
+      for (const QString& key : env.keys())
+      {
+        if (key.startsWith(QStringLiteral("ORCA_TEST_"), Qt::CaseInsensitive) ||
+            key.compare(QStringLiteral("ORCA_INPUT"), Qt::CaseInsensitive) == 0 ||
+            key.compare(QStringLiteral("ORCA_FIGHT_SNAP"), Qt::CaseInsensitive) == 0 ||
+            key.compare(QStringLiteral("ORCA_LATE_INPUT"), Qt::CaseInsensitive) == 0)
+        {
+          env.remove(key);
+        }
+      }
+    }
   }
   env.insert(QStringLiteral("ORCA_SESSION"), QStringLiteral("1"));
   env.insert(QStringLiteral("ORCA_REPLAY_PLAY"), QString::fromStdString(replay));
@@ -212,18 +359,92 @@ bool StartEngine(const std::string& replay, const std::string& disc, std::string
              Config::Get(Config::MAIN_JP_VOICES) ? QStringLiteral("on") : QStringLiteral("off"));
   env.insert(QStringLiteral("SUBSPACE_JP_VOICES_FILE"),
              QString::fromStdString(File::GetUserPath(D_USER_IDX) + "jp-voices.brsar"));
+  for (const auto& [name, value] : extra)
+    env.insert(QString::fromStdString(name), QString::fromStdString(value));
+  const QStringList arguments =
+      fake ? fake_arguments :
+             QStringList{QStringLiteral("-u"), user, QStringLiteral("-e"),
+                         QString::fromStdString(disc)};
+  if (piped)
+  {
+    prepare(&env);
+    piped->setProcessEnvironment(env);
+    piped->setProcessChannelMode(QProcess::MergedChannels);
+    piped->start(engine, arguments);
+    if (!piped->waitForStarted(START_MS))
+    {
+      *error = "the game engine didn't start";
+      return Result::Failed;
+    }
+    if (start)
+      start->Started(piped->processId());
+    return Result::Started;
+  }
   QProcess process;
   process.setProcessEnvironment(env);
   process.setProgram(engine);
-  process.setArguments({QStringLiteral("-u"), user, QStringLiteral("-e"),
-                        QString::fromStdString(disc)});
+  process.setArguments(arguments);
   process.setStandardOutputFile(OrcaEngine::NextLogPath(OrcaEngine::PLAYBACK_LOG),
                                 QIODevice::Append);
-  if (!process.startDetached())
+  qint64 pid = 0;
+  if (!process.startDetached(&pid))
   {
     *error = "the game engine didn't start";
-    return false;
+    return Result::Failed;
   }
-  return true;
+  start->Started(pid);
+  return Result::Started;
+}
+}
+
+Result StartEngine(const std::string& replay, const std::string& disc, std::string* error,
+                   const std::string& mode)
+{
+  return Start(replay, disc, error, mode, {});
+}
+
+Result StartWatching(const std::string& watch_id, const std::string& site, bool catch_up,
+                     const std::string& disc, std::string* error, const std::string& mode,
+                     QProcess* process, const std::function<void(QProcessEnvironment*)>& prepare,
+                     int place)
+{
+  const Result result =
+      Start("watch:@" + watch_id, disc, error, mode,
+            {{"ORCA_SITE", site}, {"ORCA_WATCH_CATCHUP", catch_up ? "1" : "0"}}, process, prepare,
+            place);
+  if (result != Result::Started)
+    return result;
+#ifdef _WIN32
+  if (const HANDLE engine =
+          OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(process->processId())))
+  {
+    s_watch_engines.push_back(engine);
+  }
+#endif
+  return Result::Started;
+}
+
+int WatchCount()
+{
+#ifdef _WIN32
+  // Those that ended are let go here.
+  std::erase_if(s_watch_engines, [](HANDLE engine) {
+    if (WaitForSingleObject(engine, 0) == WAIT_TIMEOUT)
+      return false;
+    CloseHandle(engine);
+    return true;
+  });
+  return static_cast<int>(s_watch_engines.size());
+#else
+  return 0;
+#endif
+}
+
+QString CloseWatchersFirst()
+{
+  const int games = WatchCount();
+  return games > 1 ?
+             QObject::tr("You are spectating %1 games. Close their windows first.").arg(games) :
+             QObject::tr("You are spectating a game. Close its window first.");
 }
 }

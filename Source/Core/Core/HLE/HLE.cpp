@@ -22,10 +22,14 @@
 #include "Core/Host.h"
 #include "Core/Orca/Games/Brawl/HitboxView.h"
 #include "Core/Orca/Games/Brawl/ReplayPlayback.h"
+#include "Core/Orca/Games/Brawl/ResultsSave.h"
+#include "Core/Orca/HostMusic.h"
 #include "Core/Orca/Profile.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/Rollback/Diag.h"
+#include "Core/Rollback/GameplayRegion.h"
+#include "Core/Rollback/LoopTop.h"
 #include "Core/System.h"
 
 namespace HLE
@@ -35,7 +39,7 @@ static std::map<u32, u32> s_hooked_addresses;
 static u32 s_current_hook_address = 0;
 
 // clang-format off
-constexpr std::array<Hook, 38> os_patches{{
+constexpr std::array<Hook, 47> os_patches{{
     // Placeholder, os_patches[0] is the "non-existent function" index
     {"FAKE_TO_SKIP_0",               HLE_Misc::UnimplementedFunction,       HookType::Replace, HookFlag::Generic},
 
@@ -84,6 +88,20 @@ constexpr std::array<Hook, 38> os_patches{{
     {"OrcaPadPass",                  HLE_Misc::OrcaPadPass,                 HookType::Start,   HookFlag::Fixed},
     {"OrcaLogicStep",                HLE_Misc::OrcaLogicStep,               HookType::Start,   HookFlag::Fixed},
     {"OrcaHitboxFrame",              HLE_Misc::OrcaHitboxFrame,             HookType::Start,   HookFlag::Fixed},
+    // Gameplay-only rollback (ORCA_GAMEPLAY_ROLLBACK=1): the frame boundary at the main loop's top,
+    // and one game-logic step per pass.
+    {"OrcaGameplayLoopTop",          HLE_Misc::OrcaGameplayLoopTop,         HookType::Replace, HookFlag::Fixed},
+    {"OrcaPacingElapsed",            HLE_Misc::OrcaPacingElapsed,           HookType::Start,   HookFlag::Fixed},
+    {"OrcaPacingSteps",              HLE_Misc::OrcaPacingSteps,             HookType::Start,   HookFlag::Fixed},
+    // Brawl's memcpy and __fill_mem as host code (Orca::HostMemOn).
+    {"OrcaMemcpy",                   HLE_Misc::OrcaMemcpy,                  HookType::Replace, HookFlag::Fixed},
+    {"OrcaFillMem",                  HLE_Misc::OrcaFillMem,                 HookType::Replace, HookFlag::Fixed},
+    {"OrcaModuleEvent",              HLE_Misc::OrcaModuleEvent,             HookType::Start,   HookFlag::Fixed},
+    // Brawl's music functions in a match (Orca::HostMusic, ORCA_HOST_MUSIC).
+    {"OrcaHostMusic",                HLE_Misc::OrcaHostMusic,               HookType::Replace, HookFlag::Fixed},
+    // "Z to save" on Brawl's results screen (Orca::UX::ResultsSave, ORCA_RESULTS_SAVE).
+    {"OrcaResultsPrompt",            HLE_Misc::OrcaResultsPrompt,           HookType::Replace, HookFlag::Fixed},
+    {"OrcaResultsSaveKey",           HLE_Misc::OrcaResultsSaveKey,          HookType::Replace, HookFlag::Fixed},
 }};
 // clang-format on
 
@@ -140,13 +158,60 @@ void PatchFixedFunctions(Core::System& system)
     NOTICE_LOG_FMT(ROLLBACK, "RSBE01: hitbox display hook at {:08x}",
                    Orca::Brawl::HitboxView::OFFLINE_FRAME_HOOK);
   }
+  Rollback::LoopTop::SetInstalled(false);
+  Rollback::Region::ResetReplayIoWait();
+  Rollback::Region::ResetMenuIoWait();
   if (const Orca::Profile* profile = Orca::ActiveProfile(); profile && profile->frame_hook)
   {
     const u32 hook = *profile->frame_hook;
     const u32 word = system.GetMemory().Read_U32(hook & 0x1FFFFFFF);
+    // Gameplay-only rollback (port guide G1.2, G1.4): one Replace hook at the main loop's top is
+    // the frame boundary, in place of the profile's frame hook and OrcaLoopTop (one hook per
+    // address: the later Patch would win without a word). Rev 2 code only.
+    const auto code_is = [&system](u32 address, u32 expected) {
+      return system.GetMemory().Read_U32(address & 0x1FFFFFFF) == expected;
+    };
+    // Replay playback installs the same hooks with the mode off (2026-12-21): its disc read
+    // wait (Region::RunReplayIoWait) runs from the loop top. Offline the pacing hooks stay idle
+    // (LoopTop::DrivesLoop needs an online session).
+    const bool for_replay = Orca::UX::ReplayPlayback::Requested() && !Orca::GameplayRollback();
+    const bool gameplay_loop =
+        (Orca::GameplayRollback() || for_replay) && profile->game_id == "RSBE01" &&
+        code_is(Rollback::LoopTop::LOOP_TOP, Rollback::LoopTop::LOOP_TOP_WORD) &&
+        code_is(Rollback::LoopTop::PACING_ELAPSED, Rollback::LoopTop::PACING_ELAPSED_WORD) &&
+        code_is(Rollback::LoopTop::PACING_STEPS, Rollback::LoopTop::PACING_STEPS_WORD);
+    if (for_replay && !gameplay_loop)
+    {
+      ERROR_LOG_FMT(ROLLBACK, "{}: replay playback: the main loop's code is not rev 2's; no loop-"
+                              "top hook, so no disc read wait (replays recorded in gameplay-only "
+                              "rollback will drift)",
+                    profile->game_id);
+    }
+    if (Orca::GameplayRollback() && !gameplay_loop)
+    {
+      ERROR_LOG_FMT(ROLLBACK, "{}: gameplay-only rollback is on, but the main loop's code is not "
+                              "rev 2's; frame boundary stays at {:08x}",
+                    profile->game_id, hook);
+    }
+    if (gameplay_loop)
+    {
+      Patch(system, Rollback::LoopTop::LOOP_TOP, "OrcaGameplayLoopTop");
+      Patch(system, Rollback::LoopTop::PACING_ELAPSED, "OrcaPacingElapsed");
+      Patch(system, Rollback::LoopTop::PACING_STEPS, "OrcaPacingSteps");
+      Rollback::LoopTop::SetInstalled(true);
+      NOTICE_LOG_FMT(ROLLBACK,
+                     "{}: {}: frame boundary OrcaGameplayLoopTop at {:08x}, "
+                     "pacing hooks at {:08x} and {:08x}; no OrcaFrameBoundary or OrcaLoopTop",
+                     profile->game_id,
+                     for_replay ? "replay playback (gameplay-only rollback is off)" :
+                                  "gameplay-only rollback",
+                     Rollback::LoopTop::LOOP_TOP,
+                     Rollback::LoopTop::PACING_ELAPSED, Rollback::LoopTop::PACING_STEPS);
+    }
     // A launcher profile's game isn't in RAM yet when its loader boots: install the hook now, and
     // the boundary ignores every pass until the expected instruction is there (FrameHookLive).
-    if (!profile->frame_hook_word || word == *profile->frame_hook_word || profile->IsLauncher())
+    else if (!profile->frame_hook_word || word == *profile->frame_hook_word ||
+             profile->IsLauncher())
     {
       Patch(system, hook, "OrcaFrameBoundary");
       NOTICE_LOG_FMT(ROLLBACK, "{}: frame boundary hook at {:08x}{}", profile->game_id, hook,
@@ -210,12 +275,18 @@ void PatchFixedFunctions(Core::System& system)
       {
         if (system.GetMemory().Read_U32(pad_hook.address & 0x1FFFFFFF) != pad_hook.word)
           continue;
+        // In gameplay mode OrcaGameplayLoopTop owns the loop top and anchors the pads itself.
+        if (pad_hook.address == Rollback::LoopTop::LOOP_TOP && Rollback::LoopTop::Installed())
+          continue;
         Patch(system, pad_hook.address, pad_hook.hook);
         ++pad_hooks_installed;
       }
       NOTICE_LOG_FMT(ROLLBACK, "{}: {} of {} controller and logic step hooks installed",
                      profile->game_id, pad_hooks_installed, pad_hooks.size());
-      if (Orca::TestResimHide())
+      // Installed in every gameplay-rollback session: a Start hook changes no emulated timing
+      // (Jit64::HLEFunction settles cycles only for exact-time hooks), and it does nothing unless
+      // Rollback::SceneHidden().
+      if (Orca::TestResimHide() || Orca::ResimHideOn())
       {
         static constexpr std::array<std::pair<u32, u32>, 3> hide_sites{{
             {Rollback::Diag::HIDE_SHADOW_TEST, Rollback::Diag::HIDE_SHADOW_TEST_WORD},
@@ -233,6 +304,104 @@ void PatchFixedFunctions(Core::System& system)
         NOTICE_LOG_FMT(ROLLBACK, "{}: scene hiding in re-run frames: {} of {} hooks installed",
                        profile->game_id, hide_hooks, hide_sites.size());
       }
+      // Brawl's memcpy and __fill_mem as host code (Orca::HostMemOn). Replace hooks change
+      // emulated timing: every peer needs the same setting. memset (0x8000443C) calls
+      // __fill_mem, so it is covered too. Words: rev 2 main.dol.
+      if (Orca::HostMemOn())
+      {
+        static constexpr std::array<CopyHook, 2> mem_hooks{{
+            {0x80004338, 0x7C041840, "OrcaMemcpy"},   // memcpy: cmplw r4,r3
+            {0x80004388, 0x28050020, "OrcaFillMem"},  // __fill_mem: cmplwi r5,32
+        }};
+        int mem_installed = 0;
+        for (const CopyHook& mem_hook : mem_hooks)
+        {
+          if (system.GetMemory().Read_U32(mem_hook.address & 0x1FFFFFFF) != mem_hook.word)
+            continue;
+          Patch(system, mem_hook.address, mem_hook.hook);
+          ++mem_installed;
+        }
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "{}: host memory functions (memcpy, __fill_mem): {} of {} hooks installed "
+                       "(ORCA_HOST_MEMCPY=0 turns them off; every peer needs the same setting)",
+                       profile->game_id, mem_installed, mem_hooks.size());
+      }
+      else if (Orca::SessionActive() && Orca::GameplayRollback())
+      {
+        NOTICE_LOG_FMT(ROLLBACK, "{}: host memory functions off (ORCA_HOST_MEMCPY=0)",
+                       profile->game_id);
+      }
+      // Host-side match music (Orca/HostMusic.h): Replace hooks on sndSystem's six music
+      // functions. They change emulated timing: every peer needs the same ORCA_HOST_MUSIC (it is
+      // in the room's compatibility key). Words: rev 2 main.dol.
+      if (Orca::HostMusic::On())
+      {
+        namespace HM = Orca::HostMusic;
+        static constexpr std::array<std::pair<u32, u32>, 6> music_sites{{
+            {HM::PLAY_BGM, HM::PLAY_BGM_WORD},
+            {HM::STOP_BGM, HM::STOP_BGM_WORD},
+            {HM::GET_BGM_ID, HM::GET_BGM_ID_WORD},
+            {HM::PREPARE_BGM, HM::PREPARE_BGM_WORD},
+            {HM::IS_PREPARED_BGM, HM::IS_PREPARED_BGM_WORD},
+            {HM::START_BGM, HM::START_BGM_WORD},
+        }};
+        int music_hooks = 0;
+        for (const auto& [site_address, site_word] : music_sites)
+        {
+          if (system.GetMemory().Read_U32(site_address & 0x1FFFFFFF) != site_word)
+            continue;
+          Patch(system, site_address, "OrcaHostMusic");
+          ++music_hooks;
+        }
+        NOTICE_LOG_FMT(ROLLBACK,
+                       "{}: host music (ORCA_HOST_MUSIC={}): {} of {} music function hooks "
+                       "installed{}",
+                       profile->game_id, HM::ModeText(), music_hooks, music_sites.size(),
+                       music_hooks == static_cast<int>(music_sites.size()) ?
+                           "" :
+                           "; not all of them, so the match music stays the game's own");
+        if (music_hooks != static_cast<int>(music_sites.size()))
+        {
+          for (const auto& [site_address, site_word] : music_sites)
+            s_hooked_addresses.erase(site_address);
+        }
+      }
+      // "Z to save" on the results screen (Orca/Games/Brawl/ResultsSave.h): both hooks or neither.
+      // They skip code of the game: every peer needs them (in the room's compatibility key).
+      {
+        namespace RS = Orca::UX::ResultsSave;
+        const u32 prompt_word = system.GetMemory().Read_U32(RS::PROMPT & 0x1FFFFFFF);
+        const u32 press_word = system.GetMemory().Read_U32(RS::PRESS & 0x1FFFFFFF);
+        if (RS::Decide(prompt_word, press_word))
+        {
+          Patch(system, RS::PROMPT, "OrcaResultsPrompt");
+          Patch(system, RS::PRESS, "OrcaResultsSaveKey");
+        }
+      }
+      // Module linking log (cost profile): Start hooks, which change no emulated timing.
+      if (Rollback::Diag::CostProfile())
+      {
+        static constexpr std::array<std::pair<u32, u32>, 4> module_sites{{
+            {Rollback::Diag::MODULE_LINK, Rollback::Diag::MODULE_LINK_WORD},
+            {Rollback::Diag::MODULE_UNLINK, Rollback::Diag::MODULE_UNLINK_WORD},
+            {Rollback::Diag::MODULE_RELOCATE, Rollback::Diag::MODULE_RELOCATE_WORD},
+            {Rollback::Diag::MODULE_UNDO, Rollback::Diag::MODULE_UNDO_WORD},
+        }};
+        int module_hooks = 0;
+        for (const auto& [site_address, site_word] : module_sites)
+        {
+          if (system.GetMemory().Read_U32(site_address & 0x1FFFFFFF) != site_word)
+            continue;
+          Patch(system, site_address, "OrcaModuleEvent");
+          ++module_hooks;
+        }
+        NOTICE_LOG_FMT(ROLLBACK, "{}: module linking log: {} of {} hooks installed",
+                       profile->game_id, module_hooks, module_sites.size());
+      }
+      NOTICE_LOG_FMT(ROLLBACK, "{}: compiled code kept across guest cache invalidations when "
+                               "unchanged: {}",
+                     profile->game_id,
+                     Orca::KeepUnchangedCodeOn() ? "on (ORCA_KEEP_CODE=0 turns it off)" : "off");
       const int skip_test = Orca::UX::ReplayPlayback::SkipDrawTest();
       if (skip_test == 1 || (skip_test < 0 && Orca::UX::ReplayPlayback::Requested()))
       {
@@ -512,7 +681,9 @@ u32 UnpatchRange(Core::System& system, u32 start_addr, u32 end_addr)
 
 bool NeedsExactTime(u32 hook_index)
 {
-  return hook_index < os_patches.size() &&
-         std::string_view(os_patches[hook_index].name) == "OrcaFrameBoundary";
+  if (hook_index >= os_patches.size())
+    return false;
+  const std::string_view name = os_patches[hook_index].name;
+  return name == "OrcaFrameBoundary" || name == "OrcaGameplayLoopTop";
 }
 }  // namespace HLE

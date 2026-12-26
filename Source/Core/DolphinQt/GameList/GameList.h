@@ -45,6 +45,9 @@ public:
 
   void UpdateGameCount() const;
 
+  static QString EmptyMessage();
+  void ChooseGamesFolder();
+
   void resizeEvent(QResizeEvent* event) override;
 
   void PurgeCache();

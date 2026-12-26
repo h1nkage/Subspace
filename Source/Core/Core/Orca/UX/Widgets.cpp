@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <numbers>
 #include <string>
+#include <utility>
 
 #include "Core/Orca/UX/Kit.h"
 
@@ -92,6 +93,20 @@ Kit::Tone DeltaTone(int delta)
 ImVec2 Measure(float size, std::string_view text)
 {
   return Kit::Measure(LineLook(size, Tone::Neutral), text);
+}
+
+std::vector<std::string> Wrap(float size, std::string_view text, float width)
+{
+  const Kit::TextLook look = LineLook(size, Tone::Neutral);
+  std::vector<std::string> lines;
+  while (!text.empty())
+  {
+    const std::size_t end = std::min(text.find('\n'), text.size());
+    for (std::string& line : Kit::Wrap(look, text.substr(0, end), width))
+      lines.push_back(std::move(line));
+    text.remove_prefix(std::min(end + 1, text.size()));
+  }
+  return lines;
 }
 
 ImVec2 MeasureTitle(float unit, std::string_view text)

@@ -7,8 +7,11 @@
 #include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <locale>
 #include <memory>
+#include <string>
+#include <vector>
 #ifdef _WIN32
 #include <shlobj.h>  // for SHGetFolderPath
 
@@ -25,6 +28,7 @@
 #include "Common/MathUtil.h"
 #include "Common/MsgHandler.h"
 #include "Common/Network.h"
+#include "Common/StringUtil.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigLoaders/BaseConfigLoader.h"
@@ -67,6 +71,59 @@ namespace UICommon
 {
 static Config::ConfigChangedCallbackID s_config_changed_callback_id;
 static Common::HookableEvent<> s_flush_unsaved_data_event_hook;
+
+// User\Config\Switches.txt: ORCA_ switches (one NAME=VALUE per line, # for comments) set at
+// startup, so a test run needs no command line. A switch already set in the environment wins.
+// Returns what was applied, to be logged once logging is up.
+static std::vector<std::string> LoadSwitchesFile()
+{
+  std::vector<std::string> applied;
+  const std::string path = File::GetUserPath(D_CONFIG_IDX) + "Switches.txt";
+  std::string text;
+  if (!File::ReadFileToString(path, text))
+    return applied;
+  if (text.starts_with("\xEF\xBB\xBF"))
+    text.erase(0, 3);
+  std::size_t start = 0;
+  while (start < text.size())
+  {
+    std::size_t end = text.find('\n', start);
+    if (end == std::string::npos)
+      end = text.size();
+    std::string line = text.substr(start, end - start);
+    start = end + 1;
+    if (const std::size_t hash = line.find('#'); hash != std::string::npos)
+      line.erase(hash);
+    const std::size_t eq = line.find('=');
+    if (eq == std::string::npos)
+      continue;
+    const std::string name(StripWhitespace(line.substr(0, eq)));
+    const std::string value(StripWhitespace(line.substr(eq + 1)));
+    if (!name.starts_with("ORCA_") || value.empty())
+      continue;
+    if (std::getenv(name.c_str()) != nullptr)
+    {
+      applied.push_back(name + " (left as set in the environment)");
+      continue;
+    }
+#ifdef _WIN32
+    _wputenv_s(UTF8ToWString(name).c_str(), UTF8ToWString(value).c_str());
+#else
+    setenv(name.c_str(), value.c_str(), 0);
+#endif
+    // A watch URL holds its ticket after "ticket=": the ticket's value is never logged.
+    std::string shown = value;
+    for (std::size_t at = shown.find("ticket="); at != std::string::npos;
+         at = shown.find("ticket=", at))
+    {
+      at += 7;
+      const std::size_t ticket_end = std::min(shown.find('&', at), shown.size());
+      shown.replace(at, ticket_end - at, "(not shown)");
+    }
+    applied.push_back(name + "=" + shown);
+  }
+  return applied;
+}
 
 static void CreateDumpPath(std::string path)
 {
@@ -143,6 +200,7 @@ void ReportInputMode()
 
 void Init()
 {
+  const std::vector<std::string> switches = LoadSwitchesFile();
   Core::RestoreWiiSettings(Core::RestoreReason::CrashRecovery);
 
   Config::Init();
@@ -156,6 +214,8 @@ void Init()
   g_Config.Init();
   Discord::Init();
   Common::Log::LogManager::Init();
+  for (const std::string& line : switches)
+    NOTICE_LOG_FMT(ROLLBACK, "Switches.txt: {}", line);  // ROLLBACK: COMMON is off in test logs
   ReportInputMode();
   if (InputCommon::LocalInputDisabled() && !InputCommon::VirtualPadOnly())
     NOTICE_LOG_FMT(COMMON, "local input off (ORCA_NO_LOCAL_INPUT)");

@@ -58,7 +58,8 @@ int ApplyLocks(GuestMemory& memory, int frame);
 
 Rollback::InputGate::Masks GateMasks(const GuestMemory& memory);
 
-Rollback::InputGate::Masks SessionMasks(const GuestMemory& memory);
+// `z_saves`: Z on the results screen is this program's own (ResultsSave), so it goes through.
+Rollback::InputGate::Masks SessionMasks(const GuestMemory& memory, bool z_saves);
 
 constexpr float CSS_A_TOP = 15.0f;
 constexpr float CSS_A_BOTTOM = -3.0f;

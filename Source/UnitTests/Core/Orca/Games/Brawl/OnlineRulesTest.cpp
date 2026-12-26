@@ -437,7 +437,7 @@ TEST(OrcaOnlineRules, RankedResultsNeverTakeB)
 TEST(OrcaOnlineRules, TheResultsScreenNeverTakesZ)
 {
   FakeMemory m = Game("scVsResult");
-  for (const auto& mask : SessionMasks(m))
+  for (const auto& mask : SessionMasks(m, false))
   {
     EXPECT_EQ(mask.buttons, PAD_TRIGGER_Z);
     EXPECT_EQ(mask.press, 0);
@@ -450,7 +450,7 @@ TEST(OrcaOnlineRules, TheResultsScreenNeverTakesZ)
                             "muMenuMain", ""})
   {
     SetScene(m, scene);
-    for (const auto& mask : SessionMasks(m))
+    for (const auto& mask : SessionMasks(m, false))
       EXPECT_TRUE(mask.Empty()) << scene;
   }
   for (Mode mode : {Mode::Casual, Mode::Ranked})
@@ -458,16 +458,41 @@ TEST(OrcaOnlineRules, TheResultsScreenNeverTakesZ)
     for (Ruleset ruleset : {Ruleset::Brawl})
     {
       FakeMemory locked = Locked(mode, ruleset, "scVsResult");
-      for (const auto& mask : SessionMasks(locked))
+      for (const auto& mask : SessionMasks(locked, false))
         EXPECT_EQ(mask.buttons, PAD_TRIGGER_Z);
       SetScene(locked, "scMelee");
-      for (const auto& mask : SessionMasks(locked))
+      for (const auto& mask : SessionMasks(locked, false))
         EXPECT_TRUE(mask.Empty());
     }
   }
   EXPECT_EQ(m.writes, 0);
   FakeMemory empty;
-  for (const auto& mask : SessionMasks(empty))
+  for (const auto& mask : SessionMasks(empty, false))
+    EXPECT_TRUE(mask.Empty());
+}
+
+TEST(OrcaOnlineRules, TheResultsScreenTakesZWhenItSaves)
+{
+  FakeMemory m = Game("scVsResult");
+  for (const char* scene : {"scVsResult", "scSelctCharacter", "scSelStage", "scMelee",
+                            "scMemoryChange", "muMenuMain", ""})
+  {
+    SetScene(m, scene);
+    for (const auto& mask : SessionMasks(m, true))
+      EXPECT_TRUE(mask.Empty()) << scene;
+  }
+  for (Mode mode : {Mode::Casual, Mode::Ranked})
+  {
+    FakeMemory locked = Locked(mode, Ruleset::Brawl, "scVsResult");
+    for (const auto& mask : SessionMasks(locked, true))
+      EXPECT_TRUE(mask.Empty());
+    SetScene(locked, "scMelee");
+    for (const auto& mask : SessionMasks(locked, true))
+      EXPECT_TRUE(mask.Empty());
+  }
+  EXPECT_EQ(m.writes, 0);
+  FakeMemory empty;
+  for (const auto& mask : SessionMasks(empty, true))
     EXPECT_TRUE(mask.Empty());
 }
 
@@ -799,7 +824,7 @@ TEST(OrcaOnlineRules, AJoinerRefusesAHeaderThatIsNotItsRooms)
   h = ReadHeader(m);
   EXPECT_TRUE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, code, MB::FLAG_QUEUE2));
   EXPECT_FALSE(HeaderFitsRoom(h, Mode::Ranked, Ruleset::Brawl, code, MB::FLAG_QUEUE2));
-  EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, code, MB::FLAG_QUEUE2));
+  EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::None, code, MB::FLAG_QUEUE2));
   EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, "zzzzzzzz", MB::FLAG_QUEUE2));
   EXPECT_FALSE(HeaderFitsRoom(h, Mode::Casual, Ruleset::Brawl, code, 0));
   WriteHeader(m, room.mode, Ruleset::Brawl, room.coin, room.room, 0);

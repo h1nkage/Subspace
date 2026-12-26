@@ -24,6 +24,9 @@ if(NOT MSVC)
   set_property(SOURCE Orca/BootMemoryTest.cpp APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
 endif()
 add_dolphin_test(OrcaRoomTest Orca/RoomTest.cpp Orca/OfflineReplayTest.cpp)
+if(MSVC)
+  target_compile_options(OrcaRoomTest PRIVATE /bigobj)
+endif()
 add_dolphin_test(OrcaDirectLinkTest Orca/DirectLinkTest.cpp Orca/TurnRetryTest.cpp
   Orca/TurnRetryHarness.c)
 # TURN stays test-only; the production libjuice target keeps NO_SERVER.
@@ -55,6 +58,7 @@ add_dolphin_test(OrcaSandboxTest Orca/SandboxTest.cpp
 add_dolphin_test(OrcaDiscTest Orca/DiscTest.cpp)
 add_dolphin_test(OrcaSessionIsolationTest Orca/SessionIsolationTest.cpp)
 add_dolphin_test(OrcaSessionTextureTest Orca/SessionTextureTest.cpp)
+add_dolphin_test(OrcaPfTest Orca/PfTest.cpp)
 add_dolphin_test(OrcaDiscReportTest Orca/DiscReportTest.cpp)
 if(ORCA_BUILD_DISC_TOOLS)
   add_dolphin_test(OrcaDiscLayoutTest Orca/DiscLayoutTest.cpp)
@@ -89,6 +93,8 @@ target_compile_definitions(OrcaBundleTest PRIVATE ${ORCA_BUNDLE_DEFINITIONS})
 add_dolphin_test(OrcaCowTest Orca/CowTest.cpp)
 add_dolphin_test(OrcaKeyframeTest Orca/KeyframeTest.cpp)
 add_dolphin_test(OrcaFreshStartTest Orca/FreshStartTest.cpp)
+# It reads the on-screen messages through an ImGui frame of its own.
+target_link_libraries(OrcaFreshStartTest PRIVATE imgui)
 add_dolphin_test(OrcaSnapshotTest Orca/SnapshotTest.cpp)
 add_dolphin_test(OrcaGenericModuleTest Orca/GenericModuleTest.cpp)
 add_dolphin_test(OrcaUXTest Orca/UXTest.cpp)
@@ -106,9 +112,19 @@ target_link_libraries(OrcaJitWarmTest PRIVATE xxhash::xxhash)
 add_dolphin_test(OrcaMusicTest Orca/MusicTest.cpp)
 add_dolphin_test(OrcaActivityTest Orca/ActivityTest.cpp)
 add_dolphin_test(OrcaResultsTest Orca/Games/Brawl/ResultsTest.cpp)
+add_dolphin_test(OrcaReplayInfoTest Orca/Games/Brawl/ReplayInfoTest.cpp)
+# The Spectate window's list: reading the server's answer, search, filter, sorts and the clock.
+add_dolphin_test(OrcaWatchListTest Orca/WatchListTest.cpp)
+# Accounts and friends without a window: the name rules, the Refresh wait, the requests against
+# made-up answers, the kept session, and the live connection's messages.
+add_dolphin_test(OrcaAccountTest Orca/AccountTest.cpp)
+add_dolphin_test(OrcaRoomServerTest Orca/RoomServerTest.cpp)
+# The players of a Spectate row or a Replays cell in one line: which names are cut, and how far.
+add_dolphin_test(OrcaNameFitTest Orca/NameFitTest.cpp)
 add_dolphin_test(OrcaRankedSetTest Orca/Games/Brawl/RankedSetTest.cpp)
 add_dolphin_test(OrcaInputGateTest Orca/InputGateTest.cpp)
 add_dolphin_test(OrcaOnlineRulesTest Orca/Games/Brawl/OnlineRulesTest.cpp)
+add_dolphin_test(OrcaResultsSaveTest Orca/Games/Brawl/ResultsSaveTest.cpp)
 add_dolphin_test(OrcaOnlineSeatsTest Orca/Games/Brawl/OnlineSeatsTest.cpp)
 add_dolphin_test(OrcaQueueTest Orca/Games/Brawl/QueueTest.cpp)
 add_dolphin_test(OrcaRankedTest Orca/RankedTest.cpp)
@@ -140,6 +156,7 @@ if(_M_X86_64)
     PowerPC/Jit64Common/Fres.cpp
     PowerPC/Jit64Common/Frsqrte.cpp
     PowerPC/Jit64Common/Ps1.cpp
+    PowerPC/Jit64Common/PsMaddEft.cpp
     PowerPC/JitFloatSemantics.cpp
   )
 elseif(_M_ARM_64)
@@ -171,3 +188,11 @@ endif()
 
 add_dolphin_test(OrcaHarnessInputTest Orca/HarnessInputTest.cpp)
 add_dolphin_test(OrcaVirtualPadOnlyTest Orca/VirtualPadOnlyTest.cpp)
+# Step 5 measurement logging: the pure accounts of Rollback/Step5Log (no emulator state).
+add_dolphin_test(OrcaStep5LogTest Orca/Step5LogTest.cpp)
+# The one-copy rollback benchmark's log (Rollback/BenchLog): the switch's text, medians and
+# percentiles, each line's text, the verdict. Pure: no emulator state, no clock, no environment.
+add_dolphin_test(OrcaBenchLogTest Orca/BenchLogTest.cpp)
+# The read hold and replay playback's disc read wait, against a made-up game in guest memory.
+# Kept last: its live tests are the first to ask Orca::ReadHoldOn in a process.
+add_dolphin_test(OrcaReadHoldTest Orca/ReadHoldTest.cpp)

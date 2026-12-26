@@ -99,7 +99,9 @@ public:
   void SetInterrupt(u32 cause_mask, bool set = true);
 
   // Thread-safe func which sets and clears reset button state automagically
-  void ResetButton_Tap();
+  // `own_restart`: the replay watcher's fallback restart between games (ReplayPlayback.cpp); it
+  // is the only caller allowed to reset during an Orca session (a player's Reset stays refused).
+  void ResetButton_Tap(bool own_restart = false);
   void PowerButton_Tap();
 
   u32 m_interrupt_cause = 0;

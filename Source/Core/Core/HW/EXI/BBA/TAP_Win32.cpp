@@ -213,8 +213,8 @@ bool CEXIETHERNET::TAPNetworkInterface::Activate()
   if (!(info[0] > TAP_WIN32_MIN_MAJOR ||
         (info[0] == TAP_WIN32_MIN_MAJOR && info[1] >= TAP_WIN32_MIN_MINOR)))
   {
-    PanicAlertFmtT("ERROR: This version of Dolphin requires a TAP-Win32 driver"
-                   " that is at least version {0}.{1} -- If you recently upgraded your Dolphin"
+    PanicAlertFmtT("ERROR: This version of Subspace requires a TAP-Win32 driver"
+                   " that is at least version {0}.{1} -- If you recently upgraded your Subspace"
                    " distribution, a reboot is probably required at this point to get"
                    " Windows to see the new driver.",
                    TAP_WIN32_MIN_MAJOR, TAP_WIN32_MIN_MINOR);

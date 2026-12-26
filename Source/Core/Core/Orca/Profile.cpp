@@ -3,6 +3,7 @@
 
 #include "Core/Orca/Profile.h"
 
+#include "Core/Orca/HostMusic.h"
 #include "Core/Orca/Status.h"
 #include "Core/Orca/Session/Online.h"
 #include "Core/Orca/UX/Probe.h"
@@ -25,6 +26,7 @@
 #include "Common/FileUtil.h"
 #include "Common/Hash.h"
 #include "Common/IOFile.h"
+#include "Common/Logging/Log.h"
 #include "Common/StringUtil.h"
 #ifdef USE_RETRO_ACHIEVEMENTS
 #include "Core/Config/AchievementSettings.h"
@@ -305,6 +307,316 @@ bool TestResimHide()
   return SessionActive() && EnvIs("ORCA_TEST_RESIM_HIDE", "1");
 }
 
+bool ResimHideOn()
+{
+  return SessionActive() && GameplayRollback() && !EnvIs("ORCA_RESIM_HIDE", "0");
+}
+
+// Read once: the JIT asks on every guest invalidation.
+bool KeepUnchangedCodeOn()
+{
+  static const bool on = SessionActive() && GameplayRollback() && !EnvIs("ORCA_KEEP_CODE", "0");
+  return on;
+}
+
+bool HostMemOn()
+{
+  static const bool on = SessionActive() && GameplayRollback() && !EnvIs("ORCA_HOST_MEMCPY", "0");
+  return on;
+}
+
+bool SoundRollbackOn()
+{
+  return SessionActive() && GameplayRollback() && !EnvIs("ORCA_SOUND_ROLLBACK", "0") &&
+         HostMusic::GetMode() == HostMusic::Mode::Host;
+}
+
+// The read hold (2026-12-23; on by default since 2026-12-26, ORCA_READ_HOLD=0 turns it off) and the
+// console-speed pre-fight load (off unless its switch is set). On, each is also in the
+// compatibility key (Online.cpp UniversalKeyParts). Read once. Not tied to
+// SessionActive(): the key is built before a session exists.
+//
+// ReadHoldOnFor: the rule of ReadHoldOn below from plain values, in one place: ReadHoldOn and
+// ReadHoldSwitchNote both call it, and so do the unit tests. `switch_text` is the value of
+// ORCA_READ_HOLD ("" when not set): only "0" turns it off, as with ORCA_MENU_IO_WAIT.
+// `idle_rollback`: whether ORCA_TEST_IDLE_ROLLBACK is 1.
+bool ReadHoldOnFor(bool gameplay_rollback, const std::string& switch_text, bool idle_rollback)
+{
+  if (!gameplay_rollback || switch_text == "0")
+    return false;
+  // The idle-rollback test switch can load a snapshot while a file IO wait is open; the hold
+  // is not built for that.
+  if (idle_rollback)
+    return false;
+  return true;
+}
+
+bool ReadHoldOn()
+{
+  static const bool on = [] {
+    // Read in the order and under the conditions of before: GameplayRollback() first, the
+    // idle-rollback test switch only when the hold is not off already.
+    const bool gameplay_rollback = GameplayRollback();
+    const std::string switch_text = GetEnv("ORCA_READ_HOLD");
+    const bool asked = ReadHoldOnFor(gameplay_rollback, switch_text, false);
+    const bool idle_rollback = asked && EnvIs("ORCA_TEST_IDLE_ROLLBACK", "1");
+    const bool hold_on = ReadHoldOnFor(gameplay_rollback, switch_text, idle_rollback);
+    // Turned off by the idle-rollback switch alone.
+    if (asked && !hold_on)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Read hold: FAIL-SAFE: off for this run: the read hold is not "
+                               "supported with ORCA_TEST_IDLE_ROLLBACK=1");
+    }
+    return hold_on;
+  }();
+  return on;
+}
+
+// READ_HOLD_FRAMES_DEFAULT (Profile.h) is 86 since 2026-12-26 (108 before).
+//
+// What a value of ORCA_READ_HOLD_FRAMES means, from the text alone (2026-12-24: the rule of
+// ReadHoldFrames and ReadHoldFramesBad below, unchanged, in one place the unit tests can call).
+// The owner's choice (2026-12-26, "full swap lowered to 92"): one length for every held load, 86
+// frames, so a Zelda/Sheik change takes 92 frames from start to end (the game's own 6 follow the
+// hold) and a Pokemon Trainer switch 93. One fixed value: no range, no size rule by default. The
+// size rule stays reachable for tests with ORCA_READ_HOLD_FRAMES=size.
+//
+// An event above the size rule's 86: the rule (GameplayRegion.cpp ReadHoldSizeFrames,
+// 10 + 9 per MiB rounded up) gives more than 86 only when the files of one event (the reads of
+// one request frame, added up) hold more than 76/9 MiB = 8,854,641 bytes (8.44 MiB); the
+// largest event seen so far is 4.5 MiB. Such an event is still held 86 frames, like any other:
+// the fixed value replaces the size rule (ReadHoldFramesFor), nothing is lengthened. What
+// ReadHoldAfterWait does besides is count it in the fight's totals ("event(s) with a set N below
+// the size rule") and log one NOTICE line a fight ("the set value N 86 is below the size
+// rule's ..."). Live play does not depend on it (RunIoWait has physically finished the read
+// before the hold starts counting). The recording does: its replay note comes 86 records after
+// the request, which a console-speed player may reach before it has read the file; this build's
+// playback reads the file to the end first (RunReplayIoWait), older builds play such a
+// recording one frame early there.
+ReadHoldFramesSetting ParseReadHoldFrames(const std::string& value)
+{
+  if (value.empty())
+    return {READ_HOLD_FRAMES_DEFAULT, false};
+  if (value == "size")
+    return {0, false};
+  char* end = nullptr;
+  const long parsed = std::strtol(value.c_str(), &end, 10);
+  if (end == value.c_str() || *end != '\0' || parsed < 1 || parsed > 600)
+    return {READ_HOLD_FRAMES_DEFAULT, true};
+  return {static_cast<int>(parsed), false};
+}
+
+// True when ORCA_READ_HOLD_FRAMES is set to something that is neither "size" nor 1..600.
+static bool ReadHoldFramesBad(const std::string& value)
+{
+  return ParseReadHoldFrames(value).bad;
+}
+
+int ReadHoldFrames()
+{
+  static const int frames = [] {
+    if (!ReadHoldOn())
+      return 0;
+    const std::string value = GetEnv("ORCA_READ_HOLD_FRAMES");
+    const ReadHoldFramesSetting setting = ParseReadHoldFrames(value);
+    if (setting.bad)
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Read hold: ORCA_READ_HOLD_FRAMES=\"{}\" is not a number from 1 to "
+                               "600 or \"size\": ignored, N is {}",
+                     value, READ_HOLD_FRAMES_DEFAULT);
+    }
+    return setting.frames;
+  }();
+  return frames;
+}
+
+bool PrefightConsoleOn()
+{
+  static const bool on = GameplayRollback() && EnvIs("ORCA_PREFIGHT_LOAD", "console");
+  return on;
+}
+
+// ReadHoldSwitchNote below from plain values (2026-12-24, unchanged; for the unit tests).
+// `frames_text` is the value of ORCA_READ_HOLD_FRAMES.
+std::string ReadHoldSwitchNoteFor(bool gameplay_rollback, const std::string& switch_text,
+                                  bool idle_rollback, const std::string& frames_text)
+{
+  // Off anyway (the idle-rollback switch aside): nothing to say.
+  if (!ReadHoldOnFor(gameplay_rollback, switch_text, false))
+    return "";
+  if (idle_rollback)
+  {
+    return "off for this run: the read hold is not supported with "
+           "ORCA_TEST_IDLE_ROLLBACK=1";
+  }
+  if (ReadHoldFramesBad(frames_text))
+  {
+    return fmt::format("ORCA_READ_HOLD_FRAMES=\"{}\" is not a number from 1 to 600 or \"size\": "
+                       "ignored, N is {}",
+                       frames_text, READ_HOLD_FRAMES_DEFAULT);
+  }
+  return "";
+}
+
+std::string ReadHoldSwitchNote()
+{
+  // The same tests as ReadHoldOn and ReadHoldFrames above, whose own lines are logged where the
+  // switches are first read: that may be before the ROLLBACK log is enabled.
+  // Read in the order and under the conditions of before.
+  const bool gameplay_rollback = GameplayRollback();
+  const std::string switch_text = GetEnv("ORCA_READ_HOLD");
+  if (!ReadHoldOnFor(gameplay_rollback, switch_text, false))
+    return "";
+  const bool idle_rollback = EnvIs("ORCA_TEST_IDLE_ROLLBACK", "1");
+  return ReadHoldSwitchNoteFor(gameplay_rollback, switch_text, idle_rollback,
+                               idle_rollback ? std::string() : GetEnv("ORCA_READ_HOLD_FRAMES"));
+}
+
+std::string ReadHoldKeyTagFor(bool on, int frames)
+{
+  if (!on)
+    return "";
+  // "rec.": the hold counts records (a pause moves the release on). The first hold build's tags
+  // were "size" and "<frames>", so it is refused.
+  return frames > 0 ? fmt::format("rec.{}", frames) : "rec.size";
+}
+
+std::string ReadHoldKeyTag()
+{
+  if (!ReadHoldOn())
+    return "";
+  return ReadHoldKeyTagFor(true, ReadHoldFrames());
+}
+
+std::string ReadHoldSettingsExtra(bool hold_on, const std::string& hold_tag, bool prefight_console)
+{
+  std::string extra;
+  if (hold_on)
+    extra += fmt::format(" rdhold={}", hold_tag);
+  if (prefight_console)
+    extra += " prefight=console";
+  return extra;
+}
+
+std::string AppendHoldKeyParts(std::string key, bool hold_on, const std::string& hold_tag,
+                               bool prefight_console)
+{
+  // One bar between parts: only put in front when the text does not already end in one (it does
+  // after "|iowait=held|", not with ORCA_IO_WAIT=throttled). No byte is added with both off.
+  const auto part = [&key](const std::string& text) {
+    if (key.empty() || key.back() != '|')
+      key += '|';
+    key += text;
+    key += '|';
+  };
+  if (hold_on)
+    part(fmt::format("rdhold={}", hold_tag));
+  if (prefight_console)
+    part("prefight=console");
+  return key;
+}
+
+bool MenuIoWaitOnFor(bool gameplay_rollback, const std::string& switch_text)
+{
+  return gameplay_rollback && switch_text != "0";
+}
+
+bool MenuIoWaitOn()
+{
+  static const bool on = MenuIoWaitOnFor(GameplayRollback(), GetEnv("ORCA_MENU_IO_WAIT"));
+  return on;
+}
+
+std::string AppendMenuIoKeyPart(std::string key, bool gameplay_rollback, bool on)
+{
+  if (!gameplay_rollback)
+    return key;
+  // One bar between parts, as AppendHoldKeyParts.
+  if (key.empty() || key.back() != '|')
+    key += '|';
+  key += on ? "menuio=held|" : "menuio=off|";
+  return key;
+}
+
+std::string MenuIoSettingsExtra(bool gameplay_rollback, bool on)
+{
+  if (!gameplay_rollback)
+    return "";
+  return on ? " menuio=held" : " menuio=off";
+}
+
+int StagePickHoldFramesFor(bool gameplay_rollback, const std::string& switch_text)
+{
+  if (!gameplay_rollback)
+    return 0;
+  int frames = 0;
+  const char* const end = switch_text.data() + switch_text.size();
+  const auto [at, error] = std::from_chars(switch_text.data(), end, frames);
+  if (switch_text.empty() || error != std::errc{} || at != end || frames < 0 || frames > 600)
+    return STAGE_PICK_HOLD_DEFAULT;
+  return frames;
+}
+
+int StagePickHoldFrames()
+{
+  static const int frames =
+      StagePickHoldFramesFor(GameplayRollback(), GetEnv("ORCA_STAGE_PICK_HOLD"));
+  return frames;
+}
+
+bool FightReseedOnFor(bool gameplay_rollback, const std::string& switch_text)
+{
+  return gameplay_rollback && switch_text != "0";
+}
+
+bool FightReseedOn()
+{
+  static const bool on = FightReseedOnFor(GameplayRollback(), GetEnv("ORCA_FIGHT_RESEED"));
+  return on;
+}
+
+std::string AppendStagePickKeyParts(std::string key, bool gameplay_rollback, int hold, bool reseed)
+{
+  if (!gameplay_rollback)
+    return key;
+  // One bar between parts, as AppendHoldKeyParts.
+  if (key.empty() || key.back() != '|')
+    key += '|';
+  key += fmt::format("stagehold={}|fightseed={}|", hold, reseed ? "shared" : "own");
+  return key;
+}
+
+std::string StagePickSettingsExtra(bool gameplay_rollback, int hold, bool reseed)
+{
+  if (!gameplay_rollback)
+    return "";
+  return fmt::format(" stagehold={} fightseed={}", hold, reseed ? "shared" : "own");
+}
+
+std::string SettingsText()
+{
+  // lm stays the last field: the room's hello is compared on it.
+  // iowait: the same test as the compatibility key's "|iowait=held|" part (Online.cpp
+  // UniversalKeyParts), so a room refused over it shows which side differs.
+  // rdhold and prefight (same tests as the key's parts) appear only when their switch is on, so
+  // the text is what it was when they are off.
+  const bool hold_on = ReadHoldOn();
+  const std::string hold_tag = hold_on ? ReadHoldKeyTag() : std::string();
+  const bool prefight_console = PrefightConsoleOn();
+  // menuio (same test as the key's part) shows whenever gameplay rollback is on.
+  const std::string extra = ReadHoldSettingsExtra(hold_on, hold_tag, prefight_console) +
+                            MenuIoSettingsExtra(GameplayRollback(), MenuIoWaitOn()) +
+                            StagePickSettingsExtra(GameplayRollback(), StagePickHoldFrames(),
+                                                   FightReseedOn());
+  return fmt::format(
+      "gprb={} hide={} keepcode={} hostmem={} hostmusic={} soundrb={} iowait={}{} lm={}",
+      GameplayRollback() ? 1 : 0, ResimHideOn() || TestResimHide() ? 1 : 0,
+      KeepUnchangedCodeOn() ? 1 : 0, HostMemOn() ? 1 : 0, HostMusic::ModeText(),
+      SoundRollbackOn() ? 1 : 0,
+      !GameplayRollback() ? "off" : EnvIs("ORCA_IO_WAIT", "throttled") ? "throttled" : "held",
+      extra, LocalMenus() ? 1 : 0);
+}
+
 std::optional<int> TestPadSampleAfterPoll()
 {
   const std::string value = GetEnv("ORCA_TEST_PAD_SAMPLE_AFTER_POLL");
@@ -332,6 +644,72 @@ bool TestRumbleEveryFrame()
 bool TestOldHostFaults()
 {
   return SessionActive() && EnvIs("ORCA_TEST_RUMBLE_EVERY_FRAME", "old");
+}
+
+bool GameplayRollback()
+{
+  static const bool on = [] {
+    const std::string value = GetEnv("ORCA_GAMEPLAY_ROLLBACK");
+    if (value == "1" || value == "0")
+      return value == "1";
+    // The default: on in an online game of unmodified Brawl. Replay playback and spectating keep
+    // it off (they install their own loop-top hook), and so do offline play and mods.
+    const bool by_default = SessionActive() && GetEnv("ORCA_REPLAY_PLAY").empty() &&
+                            GetEnv("SUBSPACE_GAME").empty() && !Mod::Requested();
+    if (SessionActive())
+    {
+      NOTICE_LOG_FMT(ROLLBACK, "Gameplay-only rollback: {} by default (ORCA_GAMEPLAY_ROLLBACK is "
+                               "not set)",
+                     by_default ? "on" : "off");
+    }
+    return by_default;
+  }();
+  return on;
+}
+
+namespace
+{
+struct MenuMode
+{
+  bool local = false;
+  bool forced = false;
+};
+
+// Read once (a function-local static: any thread may ask first). The environment is what the
+// launcher gave this process, so the mode does not follow a room change inside one process.
+const MenuMode& TheMenuMode()
+{
+  static const MenuMode mode = [] {
+    const std::string forced = GetEnv("ORCA_LOCAL_MENUS");
+    const std::string kind = GetEnv("ORCA_REPLAY_KIND");
+    MenuMode m;
+    m.forced = forced == "1" || forced == "0";
+    // A ranked room runs local menus only with gameplay-only rollback: the fight gate of local
+    // menus runs from that hook alone, so without it each PC would play its fights unsynced.
+    const bool gameplay = GameplayRollback();
+    m.local = m.forced ? forced == "1" : kind == "ranked" && gameplay;
+    NOTICE_LOG_FMT(ROLLBACK, "Menus: {} (ORCA_LOCAL_MENUS={}, ORCA_REPLAY_KIND={}): chosen by {}",
+                   m.local ? "local" : "shared", forced.empty() ? "(unset)" : forced,
+                   kind.empty() ? "(unset)" : kind,
+                   m.forced ? "ORCA_LOCAL_MENUS" :
+                   kind == "ranked" && !gameplay ?
+                   "the room kind, but ranked stays shared: ORCA_GAMEPLAY_ROLLBACK is off" :
+                   kind == "ranked" ? "the room kind (ranked rooms run local menus)" :
+                                      "the room kind (only ranked rooms run local menus)");
+    return m;
+  }();
+  return mode;
+}
+}  // namespace
+
+bool LocalMenus()
+{
+  return TheMenuMode().local;
+}
+
+bool LocalMenusForced()
+{
+  return TheMenuMode().forced;
 }
 
 bool PadAnchorOn()
@@ -507,9 +885,37 @@ std::optional<u32> TestFxcFlags()
   return static_cast<u32>(std::strtoul(value.c_str(), nullptr, 16));
 }
 
+// The one-copy rollback benchmark (2026-12-24, Rollback/BenchLog.h): the two switches' text, ""
+// when not set. Test only, playback only; read by Rollback::BenchLog::On().
+std::string TestBenchRollback()
+{
+  return SessionActive() ? GetEnv("ORCA_TEST_BENCH_ROLLBACK") : std::string();
+}
+
+std::string TestBenchRecords()
+{
+  return SessionActive() ? GetEnv("ORCA_TEST_BENCH_RECORDS") : std::string();
+}
+
+bool TestBenchHostMusic()
+{
+  static const bool s_on =
+      !TestBenchRollback().empty() && GetEnv("ORCA_TEST_BENCH_HOST_MUSIC") == "1";
+  return s_on;
+}
+
 bool TestOverridesActive()
 {
-  return TestPads() != 0 || TestSkipRender() || TestSingleCore() || TestNoAccurateNans() ||
+  // ORCA_TEST_MARK_SHIFT (TEST ONLY, Rollback/WriteMarks.h): any text counts, as for the benchmark.
+  // ORCA_TEST_BENCH_HOST_MUSIC (TEST ONLY): any text counts too.
+  return !TestBenchRollback().empty() || (SessionActive() && !GetEnv("ORCA_TEST_MARK_SHIFT").empty()) ||
+         (SessionActive() && !GetEnv("ORCA_TEST_BENCH_HOST_MUSIC").empty()) ||
+         // The two of the 2026-12-26 desync fixes (Rollback/GameplayRegion.h): any text too.
+         (SessionActive() && !GetEnv("ORCA_TEST_OLD_FIGHT_START").empty()) ||
+         (SessionActive() && !GetEnv("ORCA_TEST_SLOW_NAND").empty()) ||
+         (SessionActive() && !GetEnv("ORCA_TEST_RNG_SKEW").empty()) ||
+         (SessionActive() && !GetEnv("ORCA_TEST_STUCK_LOADER").empty()) ||
+         TestPads() != 0 || TestSkipRender() || TestSingleCore() || TestNoAccurateNans() ||
          TestResimHide() || TestPadSampleAfterPoll().has_value() || TestNoPadAnchor() ||
          TestRumbleEveryFrame() ||
          TestNetDelayMs().has_value() ||

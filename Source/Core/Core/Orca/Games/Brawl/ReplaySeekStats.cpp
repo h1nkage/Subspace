@@ -124,7 +124,7 @@ void WriteFile(const std::string& name, std::span<const u8> data)
   std::filesystem::create_directories(Folder(), error);
   File::IOFile out((std::filesystem::path(Folder()) / name).string(), "wb");
   if (!out || !out.WriteBytes(data.data(), data.size()))
-    WARN_LOG_FMT(ROLLBACK, "Replay seek stats: couldn't write {}", name);
+    NOTICE_LOG_FMT(ROLLBACK, "Replay seek stats: couldn't write {}", name);
 }
 
 void AddHashes(std::span<const u8> memory, std::vector<u64>* hashes)
@@ -207,7 +207,7 @@ void Mark(Core::System& system, int fight_frame)
   Rollback::MachineImage image;
   if (!Rollback::SnapshotRing::Capture(system, &image, false))
   {
-    WARN_LOG_FMT(ROLLBACK, "Replay seek stats: no capture at fight frame {}", fight_frame);
+    NOTICE_LOG_FMT(ROLLBACK, "Replay seek stats: no capture at fight frame {}", fight_frame);
     return;
   }
   const double capture_ms = MsSince(started);

@@ -103,6 +103,9 @@ private:
   void ApplyBlendingState(const BlendingState state);
 
   std::unique_ptr<GLContext> m_main_gl_context;
+  // Last value given to GL_DEBUG_OUTPUT: it is changed only when the log setting changes, since
+  // toggling it makes Mesa radeonsi wait for queued shader compiles.
+  bool m_gl_debug_output = false;
   std::unique_ptr<OGLFramebuffer> m_system_framebuffer;
   std::array<const OGLTexture*, VideoCommon::MAX_PIXEL_SHADER_SAMPLERS> m_bound_textures{};
   std::array<const AbstractTexture*, VideoCommon::MAX_COMPUTE_SHADER_SAMPLERS>

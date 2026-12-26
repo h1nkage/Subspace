@@ -55,6 +55,7 @@ and why. Paths are relative to `Source/Core/Core/` unless they start with `Sourc
 - [Graphics](#graphics)
 - [Code the JIT doesn't see](#code-the-jit-doesnt-see)
 - [Game patches](#game-patches)
+- [Dolphin parts Brawl never uses](#dolphin-parts-brawl-never-uses)
 - [Free space and the match block](#free-space-and-the-match-block)
 - [Input gate](#input-gate)
 - [Online menu](#online-menu)
@@ -105,8 +106,10 @@ plays at once; a friend who joins plugs into the next port ([Drop-in](#drop-in))
 Two players meet when both use the same room code and the same **compatibility key**: the Orca
 build, the game profile and its data files, every forced setting, the disc and the seeded save. The
 host CPU is not in the key: an Apple Silicon Mac and an x86-64 PC compute the same game, so Mac and
-PC players meet. An x86-64 CPU without FMA3 has a different key. The host (the Orca that started the
-game) is seat 0, controller port 1; a friend's seat is its room slot.
+PC players meet. An x86-64 CPU without FMA3 has a different key. Z to save
+([The results screen's replay](#the-results-screens-replay)) skips code of the game, so the key has
+`resultsz=1` when it is on. The host (the Orca that started the game) is seat 0, controller port 1;
+a friend's seat is its room slot.
 
 ### Environment
 
@@ -123,8 +126,12 @@ game) is seat 0, controller port 1; a friend's seat is its room slot.
 | `ORCA_THREAD_QOS` | `0`: no raised thread priority; `1`: also for a scripted harness run. |
 | `ORCA_JITWARM` | `0`: no JIT warm-up ([Match start](#match-start)). |
 | `ORCA_MUSIC` | `off`: start with the music off ([Music switch](#music-switch)), for harness runs. |
+| `ORCA_HOST_MUSIC` | Match music played by the emulator instead of streamed by the game (gameplay-rollback sessions; every peer must match, it is in the room key). `1`: host music; `calibrate`: the game's music plays muted and the host's plays instead, logging both gains each audio frame ("Host music calibration ..."). Off by default. Code: `Core/Orca/HostMusic.cpp`. |
+| `ORCA_HOST_MUSIC_TRIM_DB` | Test knob: a gain trim in dB for host music, to try a calibration result before it is built in. |
+| `ORCA_SOUND_ROLLBACK` | `1`: the sound engine joins the gameplay rollback set (Sound heap, nw4r snd, AX voices, MIX channels), so a rollback rewinds sounds instead of starting them twice. Needs `ORCA_GAMEPLAY_ROLLBACK=1` and `ORCA_HOST_MUSIC=1`. In the room key: both peers need the same setting. |
+| `ORCA_RESULTS_SAVE` | `0` turns Z to save off, for tests; both players need the same value ([The results screen's replay](#the-results-screens-replay)). Default on. |
 | `ORCA_SHADER_WAIT_S` | Set by the app: how long boot may wait for shaders (60-900 s). |
-| `ORCA_CONTROLS` | Set by the app: the player's own controls, 92 hex ([Each player's own controls](#each-players-own-controls)). |
+| `ORCA_CONTROLS` | Set by the app: the player's saved tags and their controls, hex ([Each player's own controls](#each-players-own-controls)). |
 
 Test-only variables (most are "test overrides": they change the compatibility key, so only two Orcas
 with the same value meet):
@@ -866,49 +873,66 @@ test knob) fixes the seed.
 ### Port values: each player's name and controls
 
 A joiner reconstructs the host's input history, so its own name tags are not there.
-Each port carries its player's values instead (`Orca/UX/NameTags.h`): the player username as the
-tag's name, the tag's rumble byte and its whole button layout. The frame hook writes them into the
-port's name tag on the character select, and the game copies the layout into its per-port table
-(`0x805B7480`) as a match starts, so each port plays with its player's own buttons.
+Each port carries its player's values instead (`Games/Brawl/NameTags.h`): the player username and
+the player's saved tags, up to 25, each with its name, its rumble byte and its whole button layout.
+On the character select the frame hook lists them in the game's own tag table (`ListSavedTags`).
+It never puts a tag on a player: they pick one there, as offline. The game copies the worn tag's
+layout into its per-port table (`0x805B7480`) as a match starts, so each port plays with its
+player's own buttons.
+
+**Whose a tag is.** The byte at tag + 0x0D holds it: 0 nobody yet, 1-4 the port, 5 left behind by a
+player who is gone. Only guest memory and the ports' values decide what is written, so both games
+and every re-run agree. In this order, on the character select:
+
+- A tag of a port that is no longer in the game becomes 5 (on the main menu too). It is not emptied:
+  Options > Controls stops the game for good when slot 0 is empty and another slot is used.
+- A tag nobody owns that a player wears is that player's. If they already had one of that name, the
+  older one becomes 5.
+- Each saved tag is matched to its port's own slot of that name, never by position, so two players
+  can both have an ADA. What the slot holds stays: it may be a change made in this game.
+- With no such slot: a tag nobody owns of that name is the player's if they are alone (its buttons
+  are the newer ones), or if it has the same buttons. Else one left behind of that name, that nobody
+  else wears, gets the buttons the player brought, so a returning player never finds their old ones.
+  Else the lowest free slot, and in a full table one left behind.
 
 The host decides each port's values and the frame they apply from; every machine holds them before
-it runs that frame (`Session::RequireValues`). Values from another machine reach the tag only as the
-game's own menus could have set them, at their exact size (64 bytes at most on the wire).
+it runs that frame (`Session::RequireValues`). A list from another machine is taken whole or not at
+all: only values the game's own menus could have set, each tag at its exact size (1536 bytes at most
+on the wire).
 
 ### Each player's own controls
 
-A player's own controls are 46 bytes: rumble, then a tag's layout (`NameTags.h`), written as 92 hex.
+A player's own controls are their saved tags, one after the other: 46 bytes (rumble, then the tag's
+layout), the name's length (1-5) and the name in big-endian UTF-16 (`NameTags.h`), written as hex.
+No name comes twice. A bare 46-byte profile, as older builds kept it, is refused.
 They come from `ORCA_CONTROLS` at boot, else the file Orca kept for this game
-(`<user>/Config/OrcaControls-<game>.txt`), and from the app's `controls <hex>` mid-run. While the
-player is alone, a change they make to the tag they wear (the controls menu, Project+'s name list)
-becomes their own controls: Orca prints `orca controls <hex>` and keeps the file. Orca's own writes,
-a save that isn't theirs (after a resync), a switch to a tag at the game's defaults and re-runs never
-count. Controls loaded from the file (no `ORCA_CONTROLS`) are printed the same way once at boot, so
-the page shows what Orca plays.
+(`<user>/Config/OrcaControls-<game>.txt`), and from the app's `controls <hex>` mid-run. A change the
+player makes to a tag of theirs, a new one or a deleted one becomes their own controls: Orca prints
+`orca controls <hex>` and keeps the file. Controls loaded from the file (no `ORCA_CONTROLS`) are
+printed the same way once at boot, so the page shows what Orca plays.
 
-- **Tags made in the game** last only until Orca closes: every run boots an empty session NAND, so a
-  player who wants their own tag makes it again. A port with controls that wears a tag holding
-  exactly what the game puts in a new one (rumble on, the default layout) gets its controls written
-  into it on the character select, in the same frame (`ApplyNameTags`), and the read of the
-  player's own controls comes after the writes (`NameTagsFrame`), so a tag made again plays with
-  their controls and never replaces them with the defaults. The tags themselves are not kept.
-- **A tag the player typed is theirs.** The game types names in full-width characters (`A` is
-  `0xFF21`) and Orca's own tags are ASCII, so names match as they read: full-width folded to ASCII,
-  one case (`NameTags.h`). A tag the player named like their player username in Options >
-  Controls is found as theirs, preferred over Orca's own copy (`FindPlayerTag`), and is the one their
-  port wears on the character select and their own controls are read from. Since 0.3.37; before, Orca
-  made a second tag of that name at the game's defaults and put the player in it, so controls set in
-  the game (tap jump off) never reached an online game.
+- **Where they are read** (`OwnControlsReader`): on the character select, after that frame's writes
+  (`NameTagsFrame`), on the game's own page (`scButton`, Options > Controls) and on the first frame
+  after it. Elsewhere the table may be empty or reloading. Re-runs are never read.
+- **On the page, alone,** tags nobody owns count as the player's, so one made there before any
+  character select is kept with its buttons. With another player in the game they don't.
+- **A deleted tag** is one that was seen on this visit and is gone. One the table never had (a run
+  starts with an empty session NAND) is kept.
+- **Not a change:** what the player's slots hold when the player changes port, the game's memory is
+  replaced (join, fresh start, back from a queue room) or the app sends `controls`. Where a slot
+  differs then, the saved controls stand until the player changes that tag. A tag already in the
+  table is not rewritten by the app's `controls`: that write would be in no replay, so a joiner's
+  rebuild would differ. It gets them when the table is next filled.
+- **Names** match exactly, as typed: the game types full-width characters (`A` is `0xFF21`).
 
-- **Solo**, the own port's values carry them from the frame they change, so the player tag gets them
+- **Solo**, the own port's values carry them from the frame they change, so the tags are listed
   on every character select: Training, the queue's own select, With Friends. A friend who joins
   later gets those entries with the keyframe. A session's host and joiner carry them as before
   (`RefreshOwnValues`, the hello).
 - **The name button** takes A on With Friends' selects (the hand's own panel) and on the queue's own
   select while not searching, with the stick centred while A is down; its list takes A and the stick,
   never L (Project+'s hold-L leaves for its controls scene). Start never readies with the list open.
-  A queue room's select keeps A in the grid: there each player wears their player tag with their
-  own controls.
+  A queue room's select keeps A in the grid.
 
 ### Rooms
 
@@ -919,7 +943,7 @@ the page shows what Orca plays.
   once more if none came; then the room ends with `network`.
 - A joiner that hears no host hello within 8 s of its welcome ends with `peer_left`.
 - The server answers a ping every second; 8 s without any message ends the room as a dropped
-  connection (close code 4001), so the server holds the seat for 90 s. Not much less than 8 s: a
+  connection (close code 4001), so the seat is held: for 30 s, or for 90 s while the direct link still brings their inputs. Not much less than 8 s: a
   keyframe upload can fill a home uplink and delay the pings.
 - A host whose room ends without it leaving prints `orca error network <why>` and reopens, backing
   off from 2 s to 30 s, trying the same code first. A socket the server replaced (close code 4000:
@@ -1139,6 +1163,18 @@ how long each stall lasts can. `SessionTest` covers each kind of link, simulated
 
 `ping` in `orca stats` is this machine's own round trip to the relay, not between the players; one
 way between them is about half the sum of the two. `pmed` and `fpmed` are the medians the rule uses.
+
+**Guard delay (gameplay-only rollback).** In the countdown loads (game frames 0-119) and from game
+set or a quit to the end of the match, every frame waits for the other side's input, so a 2-frame
+delay waited the link out there (4-12 s a match on 30-60 ms links). There the delay is 30
+(`ORCA_GUARD_DELAY=<1-30>`, `0` off): it rises 7 frames per frame when the guard turns on, the
+frames between taking the held buttons, and falls back to this player's own buffer when it turns
+off: My Buffer if they set one, otherwise the automatic buffer (a buffer decided during the window
+applies at its end). The fall drops this player's presses for the next 30 minus their buffer frames:
+after the countdown those are within game frames 120-150, and GO is never before 182
+(`stOperatorReadyGo` releases the fighters 182 game frames after the music is in; about 214 in
+practice); after the match, the results screen. Each side does this on its own, with its own
+buffer; nothing has to agree. The delay shown and used by the automatic buffer stays the match's.
 
 ## Input latency
 
@@ -1372,6 +1408,25 @@ M4) and ~4,100 more when the second fighter enters during the countdown.
   (`ORCA_JITWARM_BUDGET_US`) of compiling listed blocks whose words are in RAM again. Both games
   show a still loading image for a while after the match scene starts (Brawl to frame ~169,
   Project+ to frame 27), which hides the work.
+- **Spare time on the menus, the cheer, then the fight's black screen.** On the character select
+  and the stage select (`scSelctCharacter`, `scSelStage`), each frame compiles listed blocks for
+  what is left of 16.7 ms after the frame's own work and a 4 ms margin (at most 8 ms; 30 frames of
+  rest after a frame that ran long). Once the stage is picked (`scSelStage` +0x3AC is the
+  `muSelectStageTask`, its step at +0x224 is 2) the screen holds still while the crowd cheers, so
+  the cap rises to the whole 12.7 ms. The stage's and fighters' modules are not in RAM until the
+  fight scene loads them, so the rest is done on the fight's black screen. `scMelee` +0x48 is
+  `stOperatorReadyGo`, whose `m_state` (+0x40) stays 1 until the music is ready. It then shows the
+  countdown, calls `g_Stage->setVision(1)` and moves to 3 (humboldt123 decomp,
+  `st_operator_ready_go.cpp`). Until then every boundary compiles every listed block whose words
+  have arrived, for at most 3 s a boundary. Blocks not in RAM yet are kept for the next boundary.
+  What is still missing when the countdown shows is left to the paced warm-up below.
+  Earlier builds did one pass at the warm-up's frame 120. With gameplay-only rollback the warm-up
+  counts game-loop boundaries, which skip the frames that wait on file loads, so frame 120 fell
+  inside the countdown: in run 130153, 26,654 blocks in one 1.4 s frame showed as a freeze at "2".
+  Logs: "stage picked; compiling in all of each frame's spare time", the menus' total with the part
+  after the pick, "black screen, match frame N (game frame G): ..." for each boundary that compiled
+  something, and "countdown on screen at match frame N (game frame G): ... blocks compiled on the
+  black screen ... listed blocks not in RAM yet".
 - **Paced by when each block first ran.** Each block is due 3 frames before the recorded match first
   ran it, and a sweep goes past the 8 ms as far as the nearest deadline needs (never more than
   100 ms in one boundary). Without pacing, a PC's Jit64 (about 40 us a block) had compiled only
@@ -1394,6 +1449,18 @@ Result: on an M4 every match start is smooth from the first launch after an upda
 22-25 ms in Brawl and about 31 ms in Project+, against 88-102 ms before). `ORCA_JITWARM_LOG=1` logs
 the first 600 frames' compiles; `node Tools/orca/match-start.mjs --from-frame 28 <run>` (Project+;
 Brawl 170) counts the frame times a player sees after the loading image.
+
+Open (gameplay-only rollback, Phase 0 runs on one Windows PC): after the warm-up reports every listed
+block compiled, the fight's first frames still compile about 2,700 blocks of module code themselves
+(0x81080000-0x8115FFFF; 60-130 ms frames) and about 3,300 more later, on the same pages every match,
+and the list barely grows, so those blocks were listed. The cost profile's "in-fight compiles by
+what happened to the earlier copy" line (`Rollback::Diag::NoteBlockFinalized` /
+`NoteBlockDestroyed`) says whether the warm-up's copy was erased (and by what) or is still cached
+under other flags, which words differ from the erased copy, and whether a new block starts inside
+code compiled before. The module linking log (`OrcaModuleEvent`, a Start hook on RVL's `Link`,
+`OSUnlink`, `Relocate` and `Undo`) names each link and unlink and how many import sites it
+rewrote in which loaded modules: linking or unlinking a module rewrites the call sites of every
+module that imports from it.
 
 A rollback in Project+ recompiles 40-120 blocks (pages with code also hold data that changes every
 frame, and a restore drops every block in a restored page). Invalidating only changed 32-byte lines
@@ -1632,6 +1699,47 @@ end
 Real code goes into a code cave ([Free space](#free-space-and-the-match-block)). Tests:
 `OrcaGamePatches*`.
 
+## Dolphin parts Brawl never uses
+
+Subspace only runs Brawl, so some of what Dolphin emulates is dead weight. These parts are idle
+unless a port, slot or extension is set to them, so they cost almost no frame time. Removing them
+would shrink the build and leave fewer settings that can break a player's setup. Nothing has been
+removed yet.
+
+**How this was checked (2026-12-19).** Against Brawl rev 2 (RSBE01_02) and the humboldt123 decomp:
+
+- `config/RSBE01_02/splits.txt` lists every SDK library linked into `main.dol`;
+  `symbols.txt` names their functions.
+- A scan of `main.dol` for `bl` calls, and of every `.rel` module's import relocations
+  (`R_PPC_REL24` against module 0), shows which game code calls each library.
+- A part counts as never used when Brawl has no functions for it at all (no `CARD`, `KBD`, `MIC`,
+  `GBA` or MotionPlus functions), or when nothing outside the SDK calls into it.
+
+| Dolphin part | Why Brawl can't reach it |
+|---|---|
+| `HW/Triforce` (F-Zero AX, Mario Kart GP, JVS, card readers, touchscreen), `HW/MagCard`, `EXI_DeviceBaseboard`, `SI_DeviceAMBaseboard` | Arcade boards |
+| `HW/GCMemcard`, `EXI_DeviceMemoryCard` | Brawl has no memory-card (`CARD`) functions at all |
+| `EXI_DeviceEthernet` (BBA), `EXI_DeviceModem`, `EXI_DeviceMic`, `EXI_DeviceAGP`, `EXI_DeviceAD16`, `EXI_DeviceGecko`, `HW/HSP` | GameCube add-ons and development hardware |
+| `SI_DeviceGBA` / `SI_DeviceGBAEmu` (and the mGBA core), `SI_DeviceKeyboard`, `SI_DeviceSteeringWheel`, `SI_DeviceDanceMat` | No GBA or keyboard code in Brawl; its GameCube pad code (`gfPadSystem` through `PADRead`) only reads standard controllers |
+| Wiimote extensions Guitar, Drums, Turntable, TaTaCon, Shinkansen, uDraw, Drawsome; MotionPlus | Brawl predates MotionPlus (no MotionPlus functions); it supports only the Nunchuk and the Classic Controller |
+| IOS USB: `Emulated/` (Skylanders, Infinity, Wii Speak, Logitech mic, microphone), `USB_KBD`, `USB_HID`, `USB_VEN`, `OH0`, libusb passthrough | Brawl's only USB code (`IUSB_*`) is the Bluetooth HCI link to the Wiimotes (`hcisu_usb_*`), which goes through OH1 |
+| `IOS/WFS` (Wii U), `IOS/MIOS` (GameCube mode on a Wii) | Not Wii-game hardware |
+| `HW/DSPLLE` | Brawl's audio runs on the HLE path (AX) |
+
+**Not on this list, because Brawl does use them:**
+
+- EXI's IPL device (clock and SRAM).
+- SDIO: Brawl saves snapshots and replays to the SD card (`gfFileIO::writeVFFile` through the FAT and
+  VF libraries), and Project+ setups often load from a virtual SD card.
+- The Wiimote IR pointer (`gfPadSystem`) and speaker (`sndSystem::playSERem`, the HOME Button menu).
+- ES, NAND, SC and STM.
+- USB OH1 with emulated Bluetooth.
+
+Brawl also calls Wi-Fi Connection (sockets, SSL, `nteDWC`), WiiConnect24 (`nteWiiConnect24`, which
+the Vault's `gfCollectionIO` also creates) and the Mii library (`gfMii`, from the online friend list).
+Those are dead services or features Subspace replaces. If they go, stub the IOS devices so they
+answer with an error, rather than deleting them: menus and the Vault still touch them.
+
 ## Free space and the match block
 
 The online rules need room in the game's own memory: a **match block** that every rollback snapshot
@@ -1723,7 +1831,9 @@ so no game code has to be patched per control (`Rollback/InputGate.*`).
   written into the match block after the masks, so the rules can see presses the game didn't (Start
   to lock in, B, Z, the stage cursors' sticks). It runs after the boundary's snapshot or keyframe was
   saved or loaded, on every pass, so the next boundary's hook reads the same bytes everywhere.
-- Every session masks Z on the results screen (below); everything else comes from a queue header.
+- A session masks Z on the results screen only when Z to save is off
+  ([The results screen's replay](#the-results-screens-replay)); everything else comes from a queue
+  header.
 
 Test knob: `ORCA_TEST_GATE=<port>:<buttons>[:always|mem/<n>],...`, e.g.
 `ORCA_TEST_GATE=1:A+STICK+CSTICK+X+Y+Z+R:mem/8,2:START`. `mem/n` masks on one frame in n chosen from
@@ -2360,9 +2470,25 @@ integer ([Determinism across hosts](#determinism-across-hosts)).
 
 ### The results screen's replay
 
-The results screen's Z saves a replay, which a session can't (no save file, no writable SD card). Z
-opened a picker that A and Start never leave, so a player mashing A with Z after a game was stuck on
-it for good. Every session's input gate masks Z on the results screen (`Rules::SessionMasks`).
+In an online session of Brawl, Z on the results screen saves the game's replay on the match server,
+as the launcher's Save replay button does (`Orca/Games/Brawl/ResultsSave.*`). Brawl's own save never
+runs: a session can't write one (no save file, no writable SD card), and its picker is one that A and
+Start never leave.
+
+- **Two hooks** (`HLE.cpp`, both or neither). At `0x800E5DD4` the "was the game short enough" call is
+  skipped, so the prompt always shows. At `0x800EB888` the whole save block is skipped, and the port
+  that pressed Z is noted. Neither writes to the game's memory.
+- **Once the frame is final.** A press is kept with its frame, and a frame that is run again drops its
+  old press first. When the frame can't be run again, a local player's press prints one line to the
+  launcher per game and port: `orca-ui <key> save-key {"g","room","port"}` (port counted from 0). The
+  launcher saves that game; its "Replay saved" line comes in the presser's chat only.
+- **In the key.** The hooks change what the game runs, so the compatibility key has `resultsz=1` when
+  they are on. They are off with `ORCA_RESULTS_SAVE=0`, in a local pack, in the playback of a replay,
+  and when the game's code at either address isn't the expected one. Then the input gate masks Z on the
+  results screen (`Rules::SessionMasks`), as it did in every session before. A watcher
+  (`ORCA_REPLAY_SOURCE`) has them on like the players, but sends no line.
+
+Log: `Results save:`. Tests: `OrcaResultsSaveTest`.
 
 ## On-screen UI
 
@@ -2402,8 +2528,14 @@ left · This set counts as a loss". Before the set's first game began (its fight
 a leave instead: "No contest in" and "This set doesn't count". After a ranked verdict the room stays
 open (**set over**): both games keep the session on the results screen with the page's chat; each
 Orca leaves the room when its results screen ends, when the player holds B for 1.5 s, or, with the
-opponent gone, on Start. A
-ranked set's player comes back to their own character select not ready, so the page doesn't search
+opponent gone, on Start. When the
+other of two players leaves, `Model::LeaveSaysAt` has every text: a lost connection counts "<name>
+left and has 30 seconds to reconnect!" down at 20 and 10; a leave by choice says "<name> left." and,
+while the result is open, that it comes in 10 seconds; then "<winner> defeated <loser>!", in ranked
+with both ratings, in place of the forfeit's notice and the panel. The result is the server's
+verdict; a friends' room has none, so there it is the game's own, or the one who stayed. There a
+player whose room connection drops while their direct inputs still come has not left
+(`SayLostPeers`). A ranked set's player comes back to their own character select not ready, so the page doesn't search
 by itself; a Start still held from the results screen readies nobody until it is let go.
 
 `ORCA_UX_KIT_DEMO=1`, `ORCA_UX_SETEND_DEMO=victory|defeat|countdown|casual|left|stay` and

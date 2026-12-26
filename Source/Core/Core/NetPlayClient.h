@@ -148,6 +148,9 @@ public:
   ~NetPlayClient() override;
 
   std::vector<const Player*> GetPlayers();
+  // Copies made under the lock. What another thread than the network's shows of the players
+  // reads these: a pointer from GetPlayers() dangles once that player has left.
+  std::vector<Player> GetPlayersCopy();
   const NetSettings& GetNetSettings() const;
 
   // Called from the GUI thread.
@@ -213,6 +216,10 @@ public:
 
   // Rollback play: stop serving this player's engine (the lobby is closing or the game ended).
   void StopOrcaGateway();
+  // This player's own public match server ("http(s)://host[:port]"), where its games' replays go.
+  void SetOrcaPublicSite(std::string site);
+  // That site while this launch's replays do go there; else empty.
+  std::string OrcaReplaySite();
 
 protected:
   struct AsyncQueueEntry
@@ -388,6 +395,7 @@ private:
   std::mutex m_orca_mutex;
   std::shared_ptr<Orca::Local::Gateway> m_orca_gateway;
   std::vector<PlayerId> m_orca_room_pids;
+  std::string m_orca_public_site;
   // Keyframe downloads arriving in parts, by request (NetPlay thread only).
   std::map<u32, Orca::Local::PartAssembly> m_orca_downloads;
 };

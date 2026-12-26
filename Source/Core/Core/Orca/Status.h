@@ -17,6 +17,15 @@ void Error(std::string_view code, std::string_view sentence);
 void Menu(std::string_view event);
 void Result(std::string_view json);
 void Line(std::string_view line);
+// The launcher that started this game (chat and saving, 2026-12-22). ORCA_UI_KEY, 32 hex digits
+// made anew for every start, means a launcher is listening. Ui prints one line
+//   orca-ui <key> <name> <one JSON object>
+// and is the only place that does: log text of other players shares this output, so the launcher
+// takes a line only with the right key. False when nothing was printed (no launcher, no session, a
+// bad name, or an object of 3000 bytes or more). The key is never logged. Any thread.
+constexpr std::size_t UI_JSON_LIMIT = 3000;
+bool UiListening();
+bool Ui(std::string_view name, std::string_view json);
 void Report(std::string_view code, std::string_view sentence);
 
 inline constexpr const char* CAPS =

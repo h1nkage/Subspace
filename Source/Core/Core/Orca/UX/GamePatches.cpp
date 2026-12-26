@@ -454,11 +454,11 @@ void Apply(const Core::CPUThreadGuard& guard, bool toggled,
   GuardMemory memory(guard);
   const PatchPlan plan = PlanGamePatches(patches, memory, toggled);
   for (const PatchPlan::Group& g : plan.landed)
-    INFO_LOG_FMT(ROLLBACK, "Orca: patch group {:08x} ({} words) landed", g.address, g.words);
+    NOTICE_LOG_FMT(ROLLBACK, "Orca: patch group {:08x} ({} words) landed", g.address, g.words);
   for (const PatchPlan::Group& g : plan.on)
-    INFO_LOG_FMT(ROLLBACK, "Orca: toggled group {:08x} ({} words) on", g.address, g.words);
+    NOTICE_LOG_FMT(ROLLBACK, "Orca: toggled group {:08x} ({} words) on", g.address, g.words);
   for (const PatchPlan::Group& g : plan.off)
-    INFO_LOG_FMT(ROLLBACK, "Orca: toggled group {:08x} ({} words) off", g.address, g.words);
+    NOTICE_LOG_FMT(ROLLBACK, "Orca: toggled group {:08x} ({} words) off", g.address, g.words);
   for (const PatchWrite& w : plan.writes)
   {
     if (w.code)

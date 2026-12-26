@@ -27,6 +27,7 @@ constexpr int MOST_BOXES = 64;
 constexpr int MOST_FRAMES = 60 * 60 * 60 * 4;
 constexpr int MOST_SIDE = 16384;
 constexpr int MOST_GAME_SECONDS = 601;
+constexpr int MOST_STAT = 9999;
 constexpr std::string_view SAFE = " _-.";
 
 bool Plain(char c)
@@ -170,6 +171,23 @@ bool ParseResult(std::string_view text, ReplayInfo::Info* match)
   return true;
 }
 
+// Four percents, then four counts of edge grabs. Anything odd leaves them not known.
+Orca::Engine::PlayerStats ParseStats(std::string_view text)
+{
+  Orca::Engine::PlayerStats stats;
+  const std::vector<std::string_view> fields = Split(text, ',');
+  if (fields.size() != stats.percent.size() + stats.edge_grabs.size())
+    return {};
+  for (std::size_t i = 0; i < fields.size(); ++i)
+  {
+    const std::optional<int> value = Number<int>(fields[i]);
+    if (!value || !InRange(*value, -1, MOST_STAT))
+      return {};
+    (i < 4 ? stats.percent[i] : stats.edge_grabs[i - 4]) = *value;
+  }
+  return stats;
+}
+
 u32 Big32(std::span<const u8> bytes, std::size_t at)
 {
   return (static_cast<u32>(bytes[at]) << 24) | (static_cast<u32>(bytes[at + 1]) << 16) |
@@ -310,6 +328,17 @@ std::string Build(const VideoInfo& video)
             std::to_string(std::clamp(match.result->game_seconds, -1, MOST_GAME_SECONDS));
     for (const int stocks : match.result->stocks)
       text += "," + std::to_string(std::clamp(stocks, -1, 127));
+    if (const Orca::Engine::PlayerStats& stats = match.result->stats;
+        stats != Orca::Engine::PlayerStats{})
+    {
+      std::string values;
+      for (const auto& four : {stats.percent, stats.edge_grabs})
+      {
+        for (const int value : four)
+          values += (values.empty() ? "" : ",") + std::to_string(std::clamp(value, -1, MOST_STAT));
+      }
+      text += ";stats=" + values;
+    }
   }
   if (video.width > 0 && video.height > 0)
     text = WithSize(text, video.width, video.height);
@@ -377,6 +406,8 @@ std::optional<VideoInfo> Parse(std::string_view text)
   {
     return std::nullopt;
   }
+  if (video.match.result)
+    video.match.result->stats = ParseStats(field("stats"));
   return video;
 }
 

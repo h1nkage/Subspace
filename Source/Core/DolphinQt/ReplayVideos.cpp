@@ -348,8 +348,12 @@ void ReplayVideos::Scan()
             info->render ? info->match.frames : info->to_frame - info->from_frame;
         item->setText(LENGTH_COLUMN, ClockText(video_frames));
         item->setData(LENGTH_COLUMN, SORT_ROLE, video_frames);
-        item->setText(PLAYED_COLUMN, locale.toString(played, QLocale::ShortFormat));
-        item->setData(PLAYED_COLUMN, SORT_ROLE, played.toSecsSinceEpoch());
+        // 0: a clip made while spectating holds no play date.
+        if (info->match.os_time != 0)
+        {
+          item->setText(PLAYED_COLUMN, locale.toString(played, QLocale::ShortFormat));
+          item->setData(PLAYED_COLUMN, SORT_ROLE, played.toSecsSinceEpoch());
+        }
       }
       if (kept.contains(file.absoluteFilePath()))
         item->setSelected(true);

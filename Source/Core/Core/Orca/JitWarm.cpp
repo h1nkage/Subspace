@@ -35,6 +35,7 @@
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
+#include "Core/Rollback/Diag.h"
 #include "Core/System.h"
 
 namespace Orca::JitWarm
@@ -74,7 +75,23 @@ constexpr double SPARE_FRAME_MS = 1000.0 / 60.0;
 constexpr double SPARE_MARGIN_MS = 4.0;
 constexpr double SPARE_MAX_MS = 8.0;
 constexpr int SPARE_IDLE_FRAMES = 30;
-constexpr int LOAD_SCREEN_FRAME = 120;
+// After the stage is picked (humboldt123 decomp: scSelStage::m_task at 0x3AC, muSelectStageTask's
+// step at 0x224, 2 once a stage is taken, as BrawlStages reads it) the screen holds still while the
+// crowd cheers, so a frame may spend all of its spare time compiling, up to the margin (the frame
+// still ends on time, so the cheer does not stutter).
+constexpr u32 SSS_TASK = 0x3AC;
+constexpr u32 SSS_TASK_STEP = 0x224;
+constexpr u32 SSS_STEP_TAKEN = 2;
+constexpr double CHEER_MAX_MS = SPARE_FRAME_MS - SPARE_MARGIN_MS;
+// The fight scene is black until the countdown starts: stOperatorReadyGo (scMelee +0x48) stays in
+// state 1 until stOperatorBgm::isReady, then shows the countdown, calls g_Stage->setVision(1) and
+// moves to state 3 ("3" plays at that frame; st_operator_ready_go.cpp). stOperator::m_state is the
+// byte at +0x40. Until then every boundary compiles every listed block whose words are in RAM: the
+// stage's and fighters' modules arrive during these frames.
+constexpr u32 MELEE_READY_GO = 0x48;
+constexpr u32 READY_GO_STATE = 0x40;
+constexpr u8 READY_GO_COUNTING = 3;
+constexpr u32 GAME_FRAME_COUNTER = 0x901812A4;  // g_GameFrame.frameCounter (GameplayRegion.h)
 constexpr int RECORD_FRAMES = 600;
 static_assert(WARM_FRAMES <= RECORD_FRAMES);
 constexpr int STABLE_AFTER = 60;
@@ -229,7 +246,10 @@ private:
   Outcome CompileKnown(const Core::CPUThreadGuard& guard, JitBase& jit, const Block& b);
   void WatchScene(const Core::CPUThreadGuard& guard);
   void WarmInSpareTime(const Core::CPUThreadGuard& guard);
-  void WarmAll(const Core::CPUThreadGuard& guard, std::string_view when);
+  bool StagePicked(const Core::CPUThreadGuard& guard) const;
+  bool StillBlack(const Core::CPUThreadGuard& guard) const;
+  void BlackPass(const Core::CPUThreadGuard& guard);
+  void LogBlackEnd(const Core::CPUThreadGuard& guard, std::string_view why);
   void CheckStable(int up_to_frame);
   void FinishRecording();
   void LogWarm();
@@ -259,7 +279,16 @@ private:
   double m_spare_last_slept = 0;
   int m_spare_compiled = 0;
   double m_spare_ms = 0;
-  int m_load_frame = LOAD_SCREEN_FRAME;
+  u32 m_spare_object = 0;
+  bool m_on_stage_select = false;
+  bool m_cheer = false;
+  int m_cheer_compiled = 0;
+  double m_cheer_ms = 0;
+  bool m_black = false;
+  std::vector<u32> m_black_pending;
+  bool m_black_started = false;
+  int m_black_compiled = 0, m_black_frames = 0, m_black_passes = 0;
+  double m_black_ms = 0, m_black_max_ms = 0;
   bool m_reserved = false;
   bool m_in_match = false;
   int m_match_frame = 0;
@@ -312,10 +341,6 @@ bool State::Enabled()
     m_budget_us = std::clamp(std::atoi(budget.c_str()), 0, 100'000);
   if (const std::string slow = GetEnv("ORCA_TEST_JITWARM_SLOW_US"); !slow.empty())
     m_test_slow_us = std::clamp(std::atoi(slow.c_str()), 0, 10'000);
-  if (const std::string frame = GetEnv("ORCA_JITWARM_LOAD_FRAME"); !frame.empty())
-    m_load_frame = std::clamp(std::atoi(frame.c_str()), 0, WARM_FRAMES - 1);
-  else if (!GetEnv("ORCA_REPLAY_PLAY").empty())
-    m_load_frame = 0;
   const std::string log = GetEnv("ORCA_JITWARM_LOG");
   m_log_frames = log == "1" || log == "2";
   m_log_presence = log == "2";
@@ -419,6 +444,11 @@ void State::StartMatch()
   m_cursor = 0;
   m_next_sweep = 0;
   m_warming = !m_known.empty() && m_budget_us > 0;
+  m_black = m_warming;
+  m_black_pending.clear();
+  m_black_started = false;
+  m_black_compiled = m_black_frames = m_black_passes = 0;
+  m_black_ms = m_black_max_ms = 0;
   m_compiled = m_present = m_discarded = m_no_room = m_sweeps = 0;
   m_first_frame = m_last_frame = -1;
   m_ms = m_max_frame_ms = 0;
@@ -553,13 +583,13 @@ void State::FinishRecording()
       written = out.WriteBytes(bytes.data(), bytes.size()) && out.Close();
     }
     if (!written || !File::Rename(temp, m_path))
-      WARN_LOG_FMT(ROLLBACK, "JIT warm-up: could not write {}", m_path);
+      NOTICE_LOG_FMT(ROLLBACK, "JIT warm-up: could not write {}", m_path);
     const std::size_t count = merged.size();
     {
       std::lock_guard lock(m_mutex);
       m_ready = std::move(merged);
     }
-    INFO_LOG_FMT(ROLLBACK, "JIT warm-up: {} blocks kept ({} bytes)", count, bytes.size());
+    NOTICE_LOG_FMT(ROLLBACK, "JIT warm-up: {} blocks kept ({} bytes)", count, bytes.size());
   });
   m_known.clear();
   m_reserved = false;
@@ -642,14 +672,16 @@ void State::Warm(const Core::CPUThreadGuard& guard)
     }
     ++m_cursor;
     m_compiling = true;
+    Rollback::Diag::SetWarmCompiling(true);
     const auto compile_start = std::chrono::steady_clock::now();
     PowerPC::RoundingModeUpdated(ppc_state);
     const bool fit = jit->CompileFromHook(b.effective);
     Common::FPU::LoadDefaultSIMDState();
     m_compiling = false;
+    Rollback::Diag::SetWarmCompiling(false);
     if (!fit)
     {
-      WARN_LOG_FMT(ROLLBACK, "JIT warm-up: {:08x} did not fit in the free code space; stopping",
+      NOTICE_LOG_FMT(ROLLBACK, "JIT warm-up: {:08x} did not fit in the free code space; stopping",
                    b.effective);
       status = Status::GivenUp;
       ++m_discarded;
@@ -782,10 +814,12 @@ State::Outcome State::CompileKnown(const Core::CPUThreadGuard& guard, JitBase& j
   if (!jit.CanCompileFromHook())
     return Outcome::NoRoom;
   m_compiling = true;
+  Rollback::Diag::SetWarmCompiling(true);
   PowerPC::RoundingModeUpdated(ppc_state);
   const bool fit = jit.CompileFromHook(b.effective);
   Common::FPU::LoadDefaultSIMDState();
   m_compiling = false;
+  Rollback::Diag::SetWarmCompiling(false);
   if (!fit)
     return Outcome::NoRoom;
   JitBlock* block = cache.GetBlockFromStartAddress(b.effective, flags);
@@ -824,15 +858,21 @@ void State::WatchScene(const Core::CPUThreadGuard& guard)
   if (m_spare_scene && !spare && m_spare_compiled > 0)
   {
     NOTICE_LOG_FMT(ROLLBACK,
-                   "JIT warm-up: {} blocks compiled in spare frame time so far ({:.1f} ms)",
-                   m_spare_compiled, m_spare_ms);
+                   "JIT warm-up: {} blocks compiled in spare frame time so far ({:.1f} ms; {} of "
+                   "them, {:.1f} ms, after the stage was picked)",
+                   m_spare_compiled, m_spare_ms, m_cheer_compiled, m_cheer_ms);
   }
   if (spare && !m_spare_scene)
   {
     m_spare_compiled = 0;
     m_spare_ms = 0;
+    m_cheer_compiled = 0;
+    m_cheer_ms = 0;
   }
   m_spare_scene = spare;
+  m_spare_object = scene->object;
+  m_on_stage_select = name == STAGE_SELECT_SCENE;
+  m_cheer = false;
   m_spare_last_end.reset();
 }
 
@@ -852,10 +892,19 @@ void State::WarmInSpareTime(const Core::CPUThreadGuard& guard)
     return;
   const double busy_ms =
       std::chrono::duration<double, std::milli>(now - *last_end).count() - (slept - last_slept);
-  const double budget_ms =
-      std::clamp(SPARE_FRAME_MS - SPARE_MARGIN_MS - busy_ms, 0.0, SPARE_MAX_MS);
+  if (m_on_stage_select && !m_cheer && StagePicked(guard))
+  {
+    m_cheer = true;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "JIT warm-up: stage picked; compiling in all of each frame's spare time (up to "
+                   "{:.1f} ms) through the cheer",
+                   CHEER_MAX_MS);
+  }
+  const double budget_ms = std::clamp(SPARE_FRAME_MS - SPARE_MARGIN_MS - busy_ms, 0.0,
+                                      m_cheer ? CHEER_MAX_MS : SPARE_MAX_MS);
   if (budget_ms <= 0)
     return;
+  const int compiled_before = m_spare_compiled;
   ReserveOnce(*jit);
   const auto deadline = now + std::chrono::microseconds(static_cast<s64>(budget_ms * 1000));
   while (std::chrono::steady_clock::now() < deadline)
@@ -884,22 +933,68 @@ void State::WarmInSpareTime(const Core::CPUThreadGuard& guard)
     }
   }
   const auto end = std::chrono::steady_clock::now();
-  m_spare_ms += std::chrono::duration<double, std::milli>(end - now).count();
+  const double ms = std::chrono::duration<double, std::milli>(end - now).count();
+  m_spare_ms += ms;
+  if (m_cheer)
+  {
+    m_cheer_compiled += m_spare_compiled - compiled_before;
+    m_cheer_ms += ms;
+  }
   m_spare_last_end = end;
 }
 
-void State::WarmAll(const Core::CPUThreadGuard& guard, std::string_view when)
+bool State::StagePicked(const Core::CPUThreadGuard& guard) const
+{
+  const auto mapped = [&guard](u32 address) {
+    return PowerPC::MMU::HostIsRAMAddress(guard, address);
+  };
+  if (!mapped(m_spare_object + SSS_TASK))
+    return false;
+  const u32 task = PowerPC::MMU::HostRead<u32>(guard, m_spare_object + SSS_TASK);
+  if (task == 0 || !mapped(task + SSS_TASK_STEP))
+    return false;
+  return PowerPC::MMU::HostRead<u32>(guard, task + SSS_TASK_STEP) == SSS_STEP_TAKEN;
+}
+
+bool State::StillBlack(const Core::CPUThreadGuard& guard) const
+{
+  const auto mapped = [&guard](u32 address) {
+    return PowerPC::MMU::HostIsRAMAddress(guard, address);
+  };
+  const std::optional<Scene> scene = CurrentScene(guard);
+  if (!scene || !mapped(scene->object + MELEE_READY_GO))
+    return false;
+  const u32 ready_go = PowerPC::MMU::HostRead<u32>(guard, scene->object + MELEE_READY_GO);
+  if (ready_go == 0)
+    return true;  // the scene has not made its operators yet
+  if (!mapped(ready_go + READY_GO_STATE))
+    return false;
+  return PowerPC::MMU::HostRead<u8>(guard, ready_go + READY_GO_STATE) < READY_GO_COUNTING;
+}
+
+void State::BlackPass(const Core::CPUThreadGuard& guard)
 {
   auto* jit = static_cast<JitBase*>(guard.GetSystem().GetJitInterface().GetCore());
   if (!jit || !TakeKnown())
     return;
+  if (!m_black_started)
+  {
+    m_black_started = true;
+    m_black_pending = m_spare_order;
+  }
+  ++m_black_frames;
+  if (m_black_pending.empty())
+    return;
   const auto start = std::chrono::steady_clock::now();
   ReserveOnce(*jit);
   const auto deadline = start + BURST_LIMIT;
-  int compiled = 0, present = 0, not_loaded = 0, discarded = 0;
+  int compiled = 0;
   const char* stopped = nullptr;
-  for (const u32 index : m_spare_order)
+  std::size_t kept = 0;
+  std::size_t i = 0;
+  for (; i < m_black_pending.size(); ++i)
   {
+    const u32 index = m_black_pending[i];
     if (std::chrono::steady_clock::now() >= deadline)
     {
       stopped = "out of time";
@@ -911,20 +1006,56 @@ void State::WarmAll(const Core::CPUThreadGuard& guard, std::string_view when)
       stopped = "the JIT is out of room";
       break;
     }
+    if (outcome == Outcome::NotLoaded)
+    {
+      m_black_pending[kept++] = index;  // try again next frame: its module may still be loading
+      continue;
+    }
+    if (index < m_status.size())
+    {
+      m_status[index] = outcome == Outcome::Compiled ? Status::Compiled :
+                        outcome == Outcome::Present  ? Status::Present :
+                                                       Status::GivenUp;
+    }
     compiled += outcome == Outcome::Compiled;
-    present += outcome == Outcome::Present;
-    not_loaded += outcome == Outcome::NotLoaded;
-    discarded += outcome == Outcome::Discarded;
   }
-  NOTICE_LOG_FMT(ROLLBACK,
-                 "JIT warm-up: {}, {} of {} blocks compiled in {:.1f} ms, {} already compiled, {} "
-                 "not in memory, {} discarded{}{}",
-                 when, compiled, m_known.size(),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-                     .count(),
-                 present, not_loaded, discarded, stopped ? "; stopped: " : "",
-                 stopped ? stopped : "");
+  for (; i < m_black_pending.size(); ++i)
+    m_black_pending[kept++] = m_black_pending[i];
+  m_black_pending.resize(kept);
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  ++m_black_passes;
+  m_black_compiled += compiled;
+  m_black_ms += ms;
+  m_black_max_ms = std::max(m_black_max_ms, ms);
+  if (compiled > 0 || stopped)
+  {
+    const u32 game_frame = PowerPC::MMU::HostIsRAMAddress(guard, GAME_FRAME_COUNTER) ?
+                               PowerPC::MMU::HostRead<u32>(guard, GAME_FRAME_COUNTER) :
+                               0;
+    NOTICE_LOG_FMT(ROLLBACK,
+                   "JIT warm-up: black screen, match frame {} (game frame {}): {} compiled in "
+                   "{:.1f} ms, {} listed not in RAM yet{}{}",
+                   m_match_frame, game_frame, compiled, ms, m_black_pending.size(),
+                   stopped ? "; stopped: " : "", stopped ? stopped : "");
+  }
 }
+
+void State::LogBlackEnd(const Core::CPUThreadGuard& guard, std::string_view why)
+{
+  const u32 game_frame = PowerPC::MMU::HostIsRAMAddress(guard, GAME_FRAME_COUNTER) ?
+                             PowerPC::MMU::HostRead<u32>(guard, GAME_FRAME_COUNTER) :
+                             0;
+  NOTICE_LOG_FMT(ROLLBACK,
+                 "JIT warm-up: {} at match frame {} (game frame {}): {} blocks compiled on the "
+                 "black screen in {:.1f} ms over {} frames ({} passes, longest {:.1f} ms); {} "
+                 "listed blocks not in RAM yet, left to the paced warm-up",
+                 why, m_match_frame, game_frame, m_black_compiled, m_black_ms, m_black_frames,
+                 m_black_passes, m_black_max_ms, m_black_pending.size());
+  m_black_pending.clear();
+  m_black_pending.shrink_to_fit();
+}
+
 
 void State::OnBoundary(const Core::CPUThreadGuard& guard)
 {
@@ -937,7 +1068,7 @@ void State::OnBoundary(const Core::CPUThreadGuard& guard)
       const std::vector<u8> bytes = ReadWhole(m_path);
       std::optional<std::vector<Block>> blocks = bytes.empty() ? std::nullopt : Decode(bytes);
       if (!bytes.empty() && !blocks)
-        WARN_LOG_FMT(ROLLBACK, "JIT warm-up: {} is not readable, starting over", m_path);
+        NOTICE_LOG_FMT(ROLLBACK, "JIT warm-up: {} is not readable, starting over", m_path);
       if (!blocks && !m_seed_path.empty())
       {
         blocks = Decode(m_seed_bytes ? *m_seed_bytes : ReadWhole(m_seed_path));
@@ -1012,18 +1143,30 @@ void State::OnBoundary(const Core::CPUThreadGuard& guard)
       FinishRecording();
   }
   m_logged_frame = false;
-  if (m_warming)
+  if (m_warming && m_black)
+  {
+    if (!StillBlack(guard))
+    {
+      m_black = false;
+      LogBlackEnd(guard, "countdown on screen");
+    }
+    else if (m_match_frame >= WARM_FRAMES)
+    {
+      m_black = false;
+      LogBlackEnd(guard, "still black after the warm-up's frames; giving up the black-screen passes");
+    }
+    else
+    {
+      BlackPass(guard);
+      m_logged_frame = true;
+    }
+  }
+  if (m_warming && !m_black)
   {
     if (m_match_frame >= WARM_FRAMES)
-    {
       StopWarm();
-    }
-    else if (m_match_frame >= m_load_frame)
-    {
-      if (m_match_frame == m_load_frame)
-        WarmAll(guard, fmt::format("on the loading screen at match frame {}", m_match_frame));
+    else
       Warm(guard);
-    }
   }
   if (m_log_frames && m_in_match && m_match_frame < RECORD_FRAMES && !m_logged_frame)
     NOTICE_LOG_FMT(ROLLBACK, "JIT warm-up: frame {}: nothing to warm", m_match_frame);

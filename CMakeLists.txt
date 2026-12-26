@@ -336,6 +336,9 @@ else()
   # gcc uses some optimizations which might break stuff without this flag
   check_and_add_flag(NO_STRICT_ALIASING -fno-strict-aliasing)
   check_and_add_flag(NO_EXCEPTIONS -fno-exceptions)
+  # Never fuse a*b+c into one FMA: fused and unfused round differently, so CPU-thread float
+  # math would differ between hosts (arm64 Mac vs x64 PC) and desync online matches.
+  check_and_add_flag(FP_CONTRACT_OFF -ffp-contract=off)
 
   check_and_add_flag(VISIBILITY_INLINES_HIDDEN -fvisibility-inlines-hidden)
   check_and_add_flag(VISIBILITY_HIDDEN -fvisibility=hidden)

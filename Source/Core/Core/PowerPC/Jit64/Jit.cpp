@@ -805,6 +805,7 @@ void Jit64::Jit(u32 em_address)
 void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
 {
   const Rollback::Diag::CatchUpTimer catch_up_timer(Rollback::Diag::CatchUpPart::Jit);
+  Rollback::Diag::CostNoteBlockCompiled(em_address);
   CleanUpAfterStackFault();
 
   if (trampolines.IsAlmostFull() || SConfig::GetInstance().bJITNoBlockCache)
@@ -928,7 +929,7 @@ void Jit64::Jit(u32 em_address, bool clear_cache_and_retry_on_failure)
   }
 
   PanicAlertFmtT("JIT failed to find code space after a cache clear. This should never happen. "
-                 "Please report this incident on the bug tracker. Dolphin will now exit.");
+                 "Please report this incident on the bug tracker. Subspace will now exit.");
   std::exit(-1);
 }
 
@@ -1030,7 +1031,7 @@ void Jit64::ComputeWriteMarkPlans(u32 num_instructions)
         {
           const s32 new_low = std::min(group.low, low);
           const s32 new_high = std::max(group.high, high);
-          if (new_high - new_low < static_cast<s32>(Rollback::WriteMarks::PAGE_SIZE))
+          if (new_high - new_low < static_cast<s32>(u32{1} << Rollback::WriteMarks::Shift()))
           {
             group.low = new_low;
             group.high = new_high;
