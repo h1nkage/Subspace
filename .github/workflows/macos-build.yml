@@ -15,8 +15,9 @@ on:
         required: true
         default: main
 
+# write: the last step attaches the zip to the release of the tag that was built.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: macos-${{ inputs.ref || github.ref_name }}
@@ -122,3 +123,23 @@ jobs:
             ${{ runner.temp }}/SHA256SUMS
           retention-days: 14
           if-no-files-found: error
+
+      # A run started by hand for a tag that has a release puts the zip on that release, so nobody
+      # has to download and upload it. The first machine type to finish wins; a zip that is
+      # already there is left alone. Branch builds and tags without a release only keep the artifact.
+      - name: Attach to the release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref }}
+        run: |
+          if ! gh release view "$REF" >/dev/null 2>&1; then
+            echo "::notice::no release named $REF: the zip is an artifact only"; exit 0
+          fi
+          NAME=$(basename "$ZIP")
+          if gh release view "$REF" --json assets --jq '.assets[].name' | grep -qxF "$NAME"; then
+            echo "::notice::$NAME is already on release $REF: left as it is"; exit 0
+          fi
+          gh release upload "$REF" "$ZIP"
+          echo "::notice::$NAME attached to release $REF"
