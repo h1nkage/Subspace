@@ -35,7 +35,9 @@ jobs:
       run:
         shell: bash
     env:
-      QT_VERSION: 6.8.3
+      # 6.8.3 links the AGL framework, which Xcode 26's SDK no longer has (ld: framework 'AGL' not
+      # found); Qt fixed that in 6.9.2.
+      QT_VERSION: 6.9.3
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
