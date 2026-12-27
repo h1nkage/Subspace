@@ -1190,9 +1190,11 @@ if(NOT MSVC)
   # allocation failures (try/catch, as MSVC's /EHsc builds them); the rest of a non-MSVC build has
   # -fno-exceptions. The boot boundary must unwind its scope guards, and the cache allocator
   # must throw rather than abort when its vector growth runs out of memory.
+  # Social, ReplayForward and Step5Log catch a thread that cannot be started (std::system_error).
   set_property(SOURCE Orca/Session/Keyframe.cpp Rollback/OnlineMatch.cpp
-               Core.cpp Orca/BootMemory.cpp PowerPC/PPCCache.cpp APPEND PROPERTY
-               COMPILE_OPTIONS -fexceptions)
+               Core.cpp Orca/BootMemory.cpp PowerPC/PPCCache.cpp
+               Orca/Account/Social.cpp Orca/Local/ReplayForward.cpp Rollback/Step5Log.cpp
+               APPEND PROPERTY COMPILE_OPTIONS -fexceptions)
 endif()
 
 if(USE_RETRO_ACHIEVEMENTS)

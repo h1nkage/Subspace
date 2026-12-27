@@ -17,6 +17,11 @@
 #include "Core/Orca/Account/Social.h"
 #include "Core/Orca/SafeJson.h"
 
+// macOS and Linux define NAME_MAX as a macro (the longest file name); the constant below is ours.
+#ifdef NAME_MAX
+#undef NAME_MAX
+#endif
+
 namespace Orca::Account
 {
 namespace
