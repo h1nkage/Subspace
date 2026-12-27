@@ -568,6 +568,7 @@ void MatchDialog::CreateLayout()
   });
   UpdateOverrideWidgets();
   m_status = new QLabel;
+  m_status->setTextFormat(Qt::PlainText);  // it has the opponent's name in it
   m_status->setWordWrap(true);
   m_status->setMinimumWidth(320);
 
@@ -1312,7 +1313,7 @@ void MatchDialog::Launch(const MatchFound& match)
   env.insert(QStringLiteral("ORCA_TEST_DEV_GAME"), QStringLiteral("subspace"));
   env.insert(QStringLiteral("ORCA_TEST_PLAYER"), QString::fromStdString(match.player));
   // The name the search was made with, also after a sign-out meanwhile.
-  env.insert(QStringLiteral("ORCA_NAME"), m_search_name.left(32));
+  env.insert(QStringLiteral("ORCA_NAME"), m_search_name);
   env.insert(QStringLiteral("ORCA_HOST_PORT"), QStringLiteral("0"));
   const bool overrides = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_OVERRIDES);
   env.insert(QStringLiteral("ORCA_INPUT_DELAY"),
@@ -1401,16 +1402,13 @@ void MatchDialog::Launch(const MatchFound& match)
   {
     SetStatus(tr("Ranked set (best of 3) against %1 (rating %2, yours %3), ping %4 ms. Close the "
                  "game window when the set is over.")
-                  .arg(opponent)
-                  .arg(match.opponent_rating)
-                  .arg(match.rating)
-                  .arg(match.ping));
+                  .arg(opponent, QString::number(match.opponent_rating),
+                       QString::number(match.rating), QString::number(match.ping)));
   }
   else if (match.ping >= 0)
   {
     SetStatus(tr("Playing against %1 (ping %2 ms). Close the game window to finish.")
-                  .arg(opponent)
-                  .arg(match.ping));
+                  .arg(opponent, QString::number(match.ping)));
   }
   else
   {

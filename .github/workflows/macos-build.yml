@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 name: macOS build
 
-run-name: "macOS ${{ inputs.ref }}"
+run-name: "macOS ${{ inputs.ref || github.ref_name }}"
 
 on:
+  # Branch mac only: every push builds, so a fix needs no click. Not for main.
+  push:
+    branches: [mac]
   workflow_dispatch:
     inputs:
       ref:
@@ -16,18 +19,25 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-${{ inputs.ref }}
+  group: macos-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-26
+    # Two machine types: macos-26 is often short on GitHub, so whichever gets a machine reports.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     defaults:
       run:
         shell: bash
     env:
-      QT_VERSION: 6.8.3
+      # 6.8.3 links the AGL framework, which Xcode 26's SDK no longer has (ld: framework 'AGL' not
+      # found); Qt fixed that in 6.9.2.
+      QT_VERSION: 6.9.3
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -48,6 +58,10 @@ jobs:
 
       - name: Tools and Qt
         run: |
+          # The newest Xcode on the machine (the base says Xcode 15's libc++ cannot build this tree).
+          X=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -v -i beta | sort -V | tail -1)
+          [ -z "$X" ] || sudo xcode-select -s "$X"
+          xcodebuild -version | head -2
           brew list ninja >/dev/null 2>&1 || brew install ninja
           pipx install aqtinstall
           aqt install-qt mac desktop "$QT_VERSION" clang_64 -O "$RUNNER_TEMP/Qt"
@@ -69,7 +83,8 @@ jobs:
             -DENABLE_CLI_TOOL=OFF -DENABLE_TESTS=OFF
 
       - name: Build
-        run: cmake --build build --target dolphin-emu --parallel
+        # -k 0: keep going past a failing file, so one run lists every error.
+        run: cmake --build build --target dolphin-emu --parallel -- -k 0
 
       - name: Sign and package
         run: |
@@ -101,7 +116,7 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ env.VERSION }}-macos
+          name: ${{ env.VERSION }}-macos-built-on-${{ matrix.os }}
           path: |
             ${{ env.ZIP }}
             ${{ runner.temp }}/SHA256SUMS

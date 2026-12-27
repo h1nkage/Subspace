@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 
 #include "Common/Logging/Log.h"
+#include "Core/Orca/Games/Brawl/ReplayInfo.h"
 #include "DiscIO/DiscExtractor.h"
 #include "DiscIO/Filesystem.h"
 #include "DiscIO/Volume.h"
@@ -336,12 +337,19 @@ std::optional<Image> Stage(int frame)
   return Decode(s_stages, fmt::format("MenCollReplaySt.{:02}", frame));
 }
 
+int StockPictureNumber(int number, int colour)
+{
+  if (colour < 0 || colour >= ReplayInfo::CostumeCount(number))
+    colour = 0;
+  return number * 10 + 1 + colour;
+}
+
 std::optional<Image> Stock(int number, int colour)
 {
   std::lock_guard lock(s_mutex);
   if (number < 0)
     return std::nullopt;
-  if (auto image = Decode(s_stocks, fmt::format("InfStc.{:03}", number * 10 + 1 + colour)))
+  if (auto image = Decode(s_stocks, fmt::format("InfStc.{:03}", StockPictureNumber(number, colour))))
     return image;
   return Decode(s_stocks, fmt::format("InfStc.{:03}", number * 10 + 1));
 }

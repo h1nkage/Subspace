@@ -113,6 +113,8 @@ add_dolphin_test(OrcaMusicTest Orca/MusicTest.cpp)
 add_dolphin_test(OrcaActivityTest Orca/ActivityTest.cpp)
 add_dolphin_test(OrcaResultsTest Orca/Games/Brawl/ResultsTest.cpp)
 add_dolphin_test(OrcaReplayInfoTest Orca/Games/Brawl/ReplayInfoTest.cpp)
+# The Ladder window's list: reading the server's answer, old and new.
+add_dolphin_test(OrcaLadderListTest Orca/Games/Brawl/LadderListTest.cpp)
 # The Spectate window's list: reading the server's answer, search, filter, sorts and the clock.
 add_dolphin_test(OrcaWatchListTest Orca/WatchListTest.cpp)
 # Accounts and friends without a window: the name rules, the Refresh wait, the requests against

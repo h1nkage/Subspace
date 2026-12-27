@@ -149,9 +149,11 @@ QString Sentence(const OA::Result& result, bool guest = false)
     return AccountHooks::tr("Not available on this server.");
   if (result.code == "bad-name")
   {
-    return AccountHooks::tr("That name can't be used. A name with a password has 2 to 20 letters, "
-                            "digits, spaces, _ - or . and begins and ends with a letter or a "
-                            "digit.");
+    // The server's sentence, or the core's, when there is one.
+    if (!result.error.empty())
+      return QString::fromStdString(result.error).left(ERROR_MOST);
+    return AccountHooks::tr("A name has 1 to 20 letters and digits. Letters with accents are "
+                            "fine; spaces and signs are not.");
   }
   if (result.code == "bad-password")
   {
@@ -448,7 +450,7 @@ QString AccountHooks::PlayName() const
   std::string kept = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_NAME);
   if (kept.empty())
     kept = Config::Get(Config::NETPLAY_NICKNAME);
-  const QString name = QString::fromStdString(kept).trimmed().left(GUEST_NAME_MOST);
+  const QString name = FirstCharacters(QString::fromStdString(kept).trimmed(), GUEST_NAME_MOST);
   return name.isEmpty() ? QStringLiteral("Player") : name;
 }
 
@@ -489,18 +491,20 @@ bool AccountHooks::ValidName(const QString& name)
 
 QString AccountHooks::Shown(const QString& name)
 {
-  QString shown;
-  for (const QChar c : name)
-  {
-    const char16_t u = c.unicode();
-    const bool letter = (u >= u'A' && u <= u'Z') || (u >= u'a' && u <= u'z');
-    const bool digit = u >= u'0' && u <= u'9';
-    if (letter || digit || u == u' ' || u == u'_' || u == u'-' || u == u'.')
-      shown += c;
-    if (shown.size() >= AccountSettings::NAME_MOST)
-      break;
-  }
+  const QString shown = FirstCharacters(name, GUEST_NAME_MOST);
   return shown.isEmpty() ? QStringLiteral("?") : shown;
+}
+
+QString AccountHooks::FirstCharacters(const QString& text, int most)
+{
+  qsizetype end = 0;
+  for (int count = 0; end < text.size() && count < most; ++count)
+  {
+    const bool pair = text[end].isHighSurrogate() && end + 1 < text.size() &&
+                      text[end + 1].isLowSurrogate();
+    end += pair ? 2 : 1;
+  }
+  return text.left(end);
 }
 
 // ---- The server and the session ----
@@ -550,7 +554,7 @@ void AccountHooks::Poll()
     std::string typed = Config::Get(Config::NETPLAY_SUBSPACE_MATCH_NAME);
     if (typed.empty())
       typed = Config::Get(Config::NETPLAY_NICKNAME);
-    const QString name = QString::fromStdString(typed).trimmed().left(GUEST_NAME_MOST);
+    const QString name = FirstCharacters(QString::fromStdString(typed).trimmed(), GUEST_NAME_MOST);
     if (name != m_name)
     {
       m_name = name;
@@ -679,11 +683,13 @@ void AccountHooks::DoEnter(const QString& name_typed, const QString& password, b
   std::string name_bytes = name.toStdString();
   std::string password_bytes = password.toStdString();
   // The core and the server check again; this saves a request and gives the sentence at once.
-  if (to_register ? !OA::ValidName(name_bytes) : !OA::ValidNewGuestName(name_bytes))
+  // Which letters it may have the server says (a name of before may have others). One without
+  // accounts is not asked: there the rule is applied here, but for the name played under now.
+  if (!OA::ValidNewGuestName(name_bytes) || (!Available() && !OA::ValidName(name_bytes) && !SameName(name, PlayName())))
   {
     OA::Result bad;
     bad.code = "bad-name";
-    emit EnterDone(false, to_register ? Sentence(bad) : tr("A name has 1 to 20 characters."));
+    emit EnterDone(false, Sentence(bad));
     return;
   }
   if (!guest && !OA::ValidPassword(password_bytes))
@@ -691,7 +697,7 @@ void AccountHooks::DoEnter(const QString& name_typed, const QString& password, b
     std::fill(password_bytes.begin(), password_bytes.end(), '\0');
     OA::Result bad;
     bad.code = to_register ? "bad-password" : "password";
-    emit EnterDone(false, Sentence(bad));
+    emit EnterDone(false, Sentence(bad), !to_register);
     return;
   }
 
@@ -743,7 +749,7 @@ void AccountHooks::DoEnter(const QString& name_typed, const QString& password, b
             emit EnterDone(false, tr("The match server changed. Try again."));
             return;
           }
-          // Whatever the answer: the core ended any session it had before it asked.
+          // The core ends a session it had when the new name is taken, not when it is refused.
           const bool signed_in = client->SignedIn();
           m_token = signed_in ? client->Token() : std::string();
           m_account_avatar = signed_in ? client->Avatar() : -1;
@@ -765,13 +771,15 @@ void AccountHooks::DoEnter(const QString& name_typed, const QString& password, b
               Share();
               emit Changed();
             }
-            emit EnterDone(false, Sentence(result, guest));
+            emit EnterDone(false, Sentence(result, guest), result.code == "password",
+                           result.code == "taken");
             return;
           }
           const std::string said = client->Name();
           take_name(signed_in ? Shown(QString::fromStdString(said)) :
-                                QString::fromStdString(said.empty() ? name_bytes : said)
-                                    .left(GUEST_NAME_MOST));
+                                FirstCharacters(
+                                    QString::fromStdString(said.empty() ? name_bytes : said),
+                                    GUEST_NAME_MOST));
           Share();
           NOTICE_LOG_FMT(COMMON, "Account: {}",
                          to_register ? "registered and signed in" :
@@ -1173,7 +1181,7 @@ void AccountHooks::Search(const QString& text_typed)
   }
   const std::string site = m_site;
   const std::shared_ptr<OA::Client> client = m_client;
-  const std::string wanted = text.left(AccountSettings::NAME_MOST).toStdString();
+  const std::string wanted = FirstCharacters(text, AccountSettings::NAME_MOST).toStdString();
   m_pool->start([this, site, client, text, wanted] {
     std::vector<std::string> names;
     bool more = false;
@@ -2022,24 +2030,35 @@ void AccountHooks::ShowAccountWindow(QWidget* parent)
     connect(close, &QAction::triggered, window, &QDialog::reject);
     const auto update = [this, window, name, words, add_password, sign_out] {
       const bool signed_in = SignedIn();
+      const bool has_name = HasName();
       name->setText(NameShown());
+      name->setVisible(has_name);
       // Nothing to say to a player who is signed in (the owner, 2026-12-26).
       words->setText(signed_in   ? QString() :
+                     // The owner's words (2026-12-26). They stand alone: no name to show yet.
+                     !has_name   ? tr("Click \"Change name\" to pick a username and get started.") :
                      Available() ?
                                  // The owner's words (2026-12-25).
                                  tr("Register to secure your account, add friends, and more.") :
                                  tr("Register and friends: %1").arg(WhyNoFriends()));
       // An empty line takes no room in the panel.
-      const bool lower = !words->isHidden() && words->text().isEmpty();
       words->setVisible(!words->text().isEmpty());
       add_password->setEnabled(!signed_in && Available() && HasName());
       sign_out->setEnabled(signed_in);
       // Other words can take another line: the window grows for it, its buttons are not squeezed.
       if (window->isVisible())
       {
+        // As high as it had to be, not made higher by the player: it gets lower again.
+        const bool snug = window->height() <= window->minimumHeight();
         AccountLook::FitHeight(window);
-        if (lower)
-          window->resize(window->width(), window->minimumHeight());
+        // Once more when the lines that were shown or hidden just now are laid out.
+        QTimer::singleShot(0, window, [window, snug] {
+          if (!window->isVisible())
+            return;
+          AccountLook::FitHeight(window);
+          if (snug)
+            window->resize(window->width(), window->minimumHeight());
+        });
       }
     };
     connect(this, &AccountHooks::Changed, window, update);

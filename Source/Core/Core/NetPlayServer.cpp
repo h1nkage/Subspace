@@ -89,6 +89,100 @@
 
 namespace NetPlay
 {
+// ---- Rollback rooms (Orca/Local) ----
+
+class NetPlayServer::OrcaSink final : public Orca::Local::RoomServer::Sink
+{
+public:
+  explicit OrcaSink(NetPlayServer& server) : m_server(server) {}
+
+  void OpenResult(u8 pid, u32 conn, u16 status, const std::string& body) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::OpenResult << conn << status << body;
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
+  void Text(u8 pid, u32 conn, const std::string& text) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Text << conn << text;
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
+  void Closed(u8 pid, u32 conn) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Closed << conn;
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
+  void RoomOver(u8 pid, u32 conn) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Closed << conn << true;
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
+  void KfResult(u8 pid, u32 req, u16 status, std::vector<u8> body) override
+  {
+    // In parts on the chunked-data channel, so a big keyframe never delays room messages.
+    const u64 total = body.size();
+    u64 offset = 0;
+    do
+    {
+      const u64 size = std::min<u64>(Orca::Local::KF_PART_BYTES, total - offset);
+      sf::Packet packet;
+      packet << MessageID::OrcaRoom << Orca::Local::Op::KfResult << req << status << total
+             << offset;
+      if (size != 0)
+        packet.append(body.data() + offset, static_cast<size_t>(size));
+      m_server.OrcaSend(pid, std::move(packet), CHUNKED_DATA_CHANNEL);
+      offset += size;
+    } while (offset < total);
+  }
+
+  void StreamStarted(const Orca::Local::LaunchInfo& watch) override
+  {
+    std::lock_guard lkp(m_server.m_crit.players);
+    for (const auto& [pid, client] : m_server.m_players)
+    {
+      if (pid == 1 || std::ranges::find(watch.room_pids, pid) != watch.room_pids.end() ||
+          std::ranges::find(m_server.m_pad_map, pid) != m_server.m_pad_map.end())
+      {
+        continue;
+      }
+      sf::Packet packet;
+      packet << MessageID::OrcaRoom << Orca::Local::Op::Watch << watch.room << watch.host_port
+             << m_server.m_orca_tournament.load() << u8{0};
+      m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+    }
+  }
+
+  void Launch(u8 pid, const Orca::Local::LaunchInfo& launch) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Launch << launch.room << launch.ticket
+           << static_cast<u8>(launch.joining) << static_cast<u8>(launch.room_pids.size());
+    for (const u8 room_pid : launch.room_pids)
+      packet << room_pid;
+    packet << launch.host_port << m_server.m_orca_start_ping.load()
+           << m_server.m_orca_tournament.load();
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
+  void Public(u8 pid, const std::string& room, const std::string& site,
+              const std::string& ticket) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Public << room << site << ticket;
+    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
+  }
+
+private:
+  NetPlayServer& m_server;
+};
+
 NetPlayServer::~NetPlayServer()
 {
   if (m_orca_room)
@@ -1334,100 +1428,6 @@ unsigned int NetPlayServer::OnData(sf::Packet& packet, Client& player)
 
   return 0;
 }
-
-// ---- Rollback rooms (Orca/Local) ----
-
-class NetPlayServer::OrcaSink final : public Orca::Local::RoomServer::Sink
-{
-public:
-  explicit OrcaSink(NetPlayServer& server) : m_server(server) {}
-
-  void OpenResult(u8 pid, u32 conn, u16 status, const std::string& body) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::OpenResult << conn << status << body;
-    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
-  }
-
-  void Text(u8 pid, u32 conn, const std::string& text) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Text << conn << text;
-    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
-  }
-
-  void Closed(u8 pid, u32 conn) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Closed << conn;
-    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
-  }
-
-  void RoomOver(u8 pid, u32 conn) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Closed << conn << true;
-    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
-  }
-
-  void KfResult(u8 pid, u32 req, u16 status, std::vector<u8> body) override
-  {
-    // In parts on the chunked-data channel, so a big keyframe never delays room messages.
-    const u64 total = body.size();
-    u64 offset = 0;
-    do
-    {
-      const u64 size = std::min<u64>(Orca::Local::KF_PART_BYTES, total - offset);
-      sf::Packet packet;
-      packet << MessageID::OrcaRoom << Orca::Local::Op::KfResult << req << status << total
-             << offset;
-      if (size != 0)
-        packet.append(body.data() + offset, static_cast<size_t>(size));
-      m_server.OrcaSend(pid, std::move(packet), CHUNKED_DATA_CHANNEL);
-      offset += size;
-    } while (offset < total);
-  }
-
-  void StreamStarted(const Orca::Local::LaunchInfo& watch) override
-  {
-    std::lock_guard lkp(m_server.m_crit.players);
-    for (const auto& [pid, client] : m_server.m_players)
-    {
-      if (pid == 1 || std::ranges::find(watch.room_pids, pid) != watch.room_pids.end() ||
-          std::ranges::find(m_server.m_pad_map, pid) != m_server.m_pad_map.end())
-      {
-        continue;
-      }
-      sf::Packet packet;
-      packet << MessageID::OrcaRoom << Orca::Local::Op::Watch << watch.room << watch.host_port
-             << m_server.m_orca_tournament.load() << u8{0};
-      m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
-    }
-  }
-
-  void Launch(u8 pid, const Orca::Local::LaunchInfo& launch) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Launch << launch.room << launch.ticket
-           << static_cast<u8>(launch.joining) << static_cast<u8>(launch.room_pids.size());
-    for (const u8 room_pid : launch.room_pids)
-      packet << room_pid;
-    packet << launch.host_port << m_server.m_orca_start_ping.load()
-           << m_server.m_orca_tournament.load();
-    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
-  }
-
-  void Public(u8 pid, const std::string& room, const std::string& site,
-              const std::string& ticket) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Public << room << site << ticket;
-    m_server.OrcaSend(pid, std::move(packet), DEFAULT_CHANNEL);
-  }
-
-private:
-  NetPlayServer& m_server;
-};
 
 void NetPlayServer::OrcaSend(PlayerId pid, sf::Packet&& packet, u8 channel_id)
 {

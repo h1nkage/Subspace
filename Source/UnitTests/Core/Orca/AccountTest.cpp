@@ -149,62 +149,32 @@ private:
 
 // ---- Names ----
 
-TEST(OrcaAccountNames, TheKeyIsLowerCaseLettersAndDigits)
+// The owner, 2026-12-26: "only allow a-z, 0-9, and letters with accents".
+TEST(OrcaAccountNames, ANewNameHasLettersDigitsAndAccents)
 {
-  EXPECT_EQ(IdKey("Ava"), "ava");
-  EXPECT_EQ(IdKey("Ava Ben_9.x-Y"), "avaben9xy");
-  EXPECT_EQ(IdKey("A v a"), IdKey("ava"));
-  EXPECT_EQ(IdKey(""), "");
-  EXPECT_EQ(IdKey(" _-."), "");
-  // A name with a letter that is not ASCII has no key at all (the server's rule, review C1):
-  // it is never taken for the ASCII letters it also holds.
-  EXPECT_EQ(IdKey("Av\xC3\xA9"), "");
-  EXPECT_EQ(IdKey("\xC3\x9Cnal"), "");
-}
-
-// The owner, 2026-12-24: look-alike names are allowed. Upper and lower case are one name.
-TEST(OrcaAccountNames, LookAlikesHaveKeysOfTheirOwn)
-{
-  EXPECT_EQ(IdKey("BOB"), IdKey("bob"));
-  EXPECT_EQ(IdKey("B.o-b"), IdKey("Bob"));
-  EXPECT_NE(IdKey("B0b"), IdKey("Bob"));
-  EXPECT_NE(IdKey("Dani1"), IdKey("Danil"));
-  EXPECT_NE(IdKey("Morn"), IdKey("Mom"));
-  EXPECT_NE(IdKey("5tar"), IdKey("Star"));
-}
-
-TEST(OrcaAccountNames, ANameThatCanBeRegistered)
-{
-  for (const char* name : {"Av", "Ava", "ava ben", "Ava_Ben-9.x", "9lives", "A2345678901234567890"})
-    EXPECT_TRUE(ValidName(name)) << name;
   for (const char* name :
-       {"", "A", "A23456789012345678901", " Ava", "Ava ", "_Ava", "Ava.", "Av!", "Ava\tBen",
-        "Av\xC3\xA9", "A_", "-", ".."})
-  {
-    EXPECT_FALSE(ValidName(name)) << name;
-  }
-  // Signs between two letters are fine: the key is still two characters.
-  EXPECT_TRUE(ValidName("a-.b"));
-  EXPECT_TRUE(ValidName("a1"));
-}
-
-TEST(OrcaAccountNames, ReservedWordsCannotBeRegistered)
-{
-  for (const char* name : {"admin", "Admin", "ad min", "Mod", "moderator", "server", "System",
-                           "Subspace", "guest", "Player", "p.l-a_y e r"})
-  {
-    EXPECT_FALSE(ValidName(name)) << name;
-  }
-  // The same word in other case or with signs in it is still the word.
-  EXPECT_FALSE(ValidName("Adm In"));
-  // A name that only looks like one of them is allowed (look-alike names are allowed).
-  for (const char* name : {"adm1n", "5erver", "sy5tem", "p1ayer", "rnod", "gue5t", "5ub5pace",
-                           "M0derat0r"})
+       {"A", "7", "Ava", "9lives", "A2345678901234567890", "admin", "Zo\xC3\xAB",
+        "\xC3\x91"
+        "and\xC3\xBA",
+        "\xC5\x81ukasz", "Bj\xC3\xB8rn", "\xC8\x98tefan", "\xC7\xA7", "Nguy\xE1\xBB\x85n"})
   {
     EXPECT_TRUE(ValidName(name)) << name;
   }
-  for (const char* name : {"Admin2", "Players", "Modest", "Guesto", "Mode", "Serve"})
-    EXPECT_TRUE(ValidName(name)) << name;
+  // 20 letters of two bytes.
+  std::string wide;
+  for (int i = 0; i < 20; ++i)
+    wide += "\xC3\xA9";
+  EXPECT_TRUE(ValidName(wide));
+  EXPECT_FALSE(ValidName(wide + "a"));
+  // No name, too long; spaces and signs; no letter with an accent (sharp s, multiplication sign,
+  // Japanese, Cyrillic, fullwidth, emoji); half a character.
+  for (const char* name :
+       {"", "A23456789012345678901", "Ava Ben", " Ava", "Ava_Ben", "a-b", "a.b", "Av!", "<b>",
+        "Ava\tBen", "\xC3\x9F", "\xC3\x97", "\xE5\x90\x8D", "\xD0\x90", "\xEF\xBC\xA1",
+        "\xF0\x9F\x98\x80", "Ava\xC3"})
+  {
+    EXPECT_FALSE(ValidName(name)) << name;
+  }
 }
 
 TEST(OrcaAccountNames, AGuestNameKeepsTodaysRule)
@@ -519,9 +489,8 @@ TEST(OrcaAccountClient, NamesAndPasswordsAreCheckedBeforeAnythingIsSent)
 {
   FakeServer server;
   Client client(SITE, server.Wire());
-  EXPECT_EQ(client.Register("A", PASSWORD).code, "bad-name");
-  EXPECT_EQ(client.Register("admin", PASSWORD).code, "bad-name");
-  EXPECT_EQ(client.Register("Ava!", PASSWORD).code, "bad-name");
+  EXPECT_EQ(client.Register(std::string(21, 'a'), PASSWORD).code, "bad-name");
+  EXPECT_EQ(client.Register("Ava\nBen", PASSWORD).code, "bad-name");
   EXPECT_EQ(client.Register("Ava", "shrt").code, "bad-password");
   EXPECT_EQ(client.Register("Ava", "").code, "bad-password");
   EXPECT_EQ(client.Enter("", "").code, "bad-name");
@@ -1004,7 +973,22 @@ TEST(OrcaAccountClient, SigningOutWorksWithoutTheServer)
   EXPECT_FALSE(client.SignedIn());
 }
 
-TEST(OrcaAccountClient, EnteringAgainEndsTheOlderSessionFirst)
+TEST(OrcaAccountClient, ARefusedNameLeavesTheSessionAsItWas)
+{
+  FakeServer server;
+  Client client(SITE, server.Wire());
+  SignIn(&server, &client);
+  const std::string name = client.Name();
+  server.Answer("/v1/account/enter", 400, R"({"error":"Not a name.","code":"bad-name"})");
+  server.seen.clear();
+  EXPECT_EQ(client.Enter("Ava Ben", "").code, "bad-name");
+  EXPECT_EQ(server.seen.size(), 1u);
+  EXPECT_TRUE(client.SignedIn());
+  EXPECT_EQ(client.Token(), TOKEN);
+  EXPECT_EQ(client.Name(), name);
+}
+
+TEST(OrcaAccountClient, EnteringAgainEndsTheOlderSession)
 {
   FakeServer server;
   Client client(SITE, server.Wire());
@@ -1014,10 +998,10 @@ TEST(OrcaAccountClient, EnteringAgainEndsTheOlderSessionFirst)
   server.seen.clear();
   ASSERT_TRUE(client.Enter("Ben", PASSWORD).ok);
   ASSERT_EQ(server.seen.size(), 2u);
-  EXPECT_EQ(PathOf(server.seen[0].url), "/v1/account/signout");
-  EXPECT_EQ(server.seen[0].bearer, TOKEN);
-  EXPECT_EQ(PathOf(server.seen[1].url), "/v1/account/enter");
-  EXPECT_TRUE(server.seen[1].bearer.empty());
+  EXPECT_EQ(PathOf(server.seen[0].url), "/v1/account/enter");
+  EXPECT_TRUE(server.seen[0].bearer.empty());
+  EXPECT_EQ(PathOf(server.seen[1].url), "/v1/account/signout");
+  EXPECT_EQ(server.seen[1].bearer, TOKEN);
   EXPECT_EQ(client.Name(), "Ben");
   EXPECT_EQ(client.Token(), OTHER_TOKEN);
 }

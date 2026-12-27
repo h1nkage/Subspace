@@ -437,8 +437,12 @@ void FriendsListDialog::Remove(const QString& name)
   // Ending a friendship needs a question.
   const int answer = ModalMessageBox::question(
       this, tr("Remove friend"),
-      tr("Remove %1 from your friends? You are removed from their list too.")
-          .arg(AccountHooks::Shown(name)));
+      // A name may look like HTML: it is shown as it is.
+      QStringLiteral("<qt>") +
+          tr("Remove %1 from your friends? You are removed from their list too.")
+              .arg(AccountHooks::Shown(name))
+              .toHtmlEscaped() +
+          QStringLiteral("</qt>"));
   if (answer != QMessageBox::Yes)
     return;
   AccountHooks::Instance()->Social(QStringLiteral("remove"), name);

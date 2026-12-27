@@ -26,11 +26,9 @@ namespace Orca::Account
 {
 // ---- Names (the server's rules; the server is the judge, these save a request) ----
 
-// Lower case, ASCII letters and digits only: two names with the same key are the same account.
-std::string IdKey(std::string_view name);
-// Look-alike names ("B0b" beside "Bob") have keys of their own: the owner allows them.
-// A name that can be registered: 2-20 of A-Z a-z 0-9 space _ - . ; the first and the last a letter
-// or a digit; a key of 2 or more; not a reserved word.
+// A name that may be chosen now: 1-20 of a-z (upper or lower case), 0-9 and letters with accents
+// (the owner, 2026-12-26: "only allow a-z, 0-9, and letters with accents"). Names of before with
+// other signs go on working where they exist, so the server is asked about those too.
 bool ValidName(std::string_view name);
 // A name somebody plays under without a password and that EXISTS already (a kept name of an app of
 // before, a friend's, the server's spelling): 1-24 characters of whole UTF-8, no control

@@ -115,7 +115,7 @@ std::string CleanName(const std::string& raw)
       ++i;
       continue;
     }
-    if (out.size() + length > 64)
+    if (out.size() + length > 96)  // 24 characters of up to 4 bytes
       break;
     out.append(raw, i, length);
     i += length;

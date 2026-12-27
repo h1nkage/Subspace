@@ -113,11 +113,13 @@ void WatchArt::Done(bool found, bool loaded)
                              "no Brawl disc in the game folders");
     }
     m_said = true;
+    emit NotLoaded();
     return;
   }
   m_ready = true;
   m_faces.clear();
   m_stages.clear();
+  m_stocks.clear();
   NOTICE_LOG_FMT(COMMON, "Watch: pictures ready");
   emit Loaded();
 }
@@ -143,6 +145,20 @@ QPixmap WatchArt::Stage(int stage)
   auto it = m_stages.find(frame);
   if (it == m_stages.end())
     it = m_stages.emplace(frame, ToPixmap(Art::Stage(frame))).first;
+  return it->second;
+}
+
+QPixmap WatchArt::Stock(int character, int colour)
+{
+  if (!m_ready || Info::CharacterName(character).empty())
+    return {};
+  int number = Info::IconNumber(character);
+  if (std::find(TRAINER_ICONS.begin(), TRAINER_ICONS.end(), number) != TRAINER_ICONS.end())
+    number = TRAINER_FACE;
+  const int picture = Art::StockPictureNumber(number, colour);
+  auto it = m_stocks.find(picture);
+  if (it == m_stocks.end())
+    it = m_stocks.emplace(picture, ToPixmap(Art::Stock(number, colour))).first;
   return it->second;
 }
 

@@ -7,13 +7,17 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <QDialog>
+
+#include "Core/Orca/Games/Brawl/LadderList.h"
 
 class QLabel;
 class QPushButton;
 class QTimer;
 class QTableWidget;
+class WatchArt;
 
 class LadderDialog final : public QDialog
 {
@@ -36,6 +40,9 @@ private:
   QLabel* m_title;
   QLabel* m_season;
   QTableWidget* m_table;
+  WatchArt* m_art;
+  // The table's rows, in its order; the "Most Used" cells are drawn from them.
+  std::vector<Orca::UX::LadderList::Player> m_players;
   QLabel* m_status;
   QPushButton* m_refresh;
   QPushButton* m_browser;

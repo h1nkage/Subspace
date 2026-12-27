@@ -1381,7 +1381,7 @@ void Prune(int frame)
 
 std::filesystem::path ReplayDir()
 {
-  return std::filesystem::path(File::GetExeDirectory()) / "Replays";
+  return StringToPath(File::GetExeDirectory()) / "Replays";
 }
 
 std::filesystem::path KindFolder()
@@ -2031,7 +2031,7 @@ void UploadRemember(const std::filesystem::path& replay, const Upload& u, const 
                     const std::string& announced_id, bool unfinished = false,
                     bool replaced = false)
 {
-  const std::string path = replay.string() + ".server";
+  const std::string path = PathToString(replay) + ".server";
   // link= is empty when the server sent none (an older server); saved= is 1 or 0; uploaded= is
   // the reply's upload time (empty when not sent), which a later save sends back so that an id
   // given to another game since is noticed; announced= is the id the room named (may be empty).
@@ -2063,7 +2063,7 @@ void UploadRemember(const std::filesystem::path& replay, const Upload& u, const 
 // On the file writer's thread, after the .sse is on disk. `file` is the image that was written.
 void UploadFile(const Upload& u, const std::vector<u8>& file, const std::filesystem::path& path)
 {
-  const std::string name = path.filename().string();
+  const std::string name = PathToString(path.filename());
   const char* const kind = u.partial ? "partial" : "decided at game set";
   UiUploadOutcome outcome{u};
   if (file.empty() || file.size() > UPLOAD_MAX_RAW)
@@ -2413,7 +2413,7 @@ void UploadWorkerLoop()
         {
           NOTICE_LOG_FMT(ROLLBACK, "Replay upload: abandoned at shutdown on attempt 1: {} (still "
                                    "queued), match '{}', game '{}'; the file is on this PC only",
-                         left.path.filename().string(), left.upload.match, left.upload.game);
+                         PathToString(left.path.filename()), left.upload.match, left.upload.game);
         }
         w.pending = std::max(0, w.pending - static_cast<int>(w.queue.size()));
         const std::deque<UploadJob> dropped = std::exchange(w.queue, {});
@@ -2435,7 +2435,7 @@ void UploadWorkerLoop()
 void UploadQueue(Upload upload, std::vector<u8> file, std::filesystem::path path)
 {
   UploadWorker& w = TheUploads();
-  const std::string name = path.filename().string();
+  const std::string name = PathToString(path.filename());
   std::size_t waiting = 0;
   bool started = false;
   bool too_late = false;
@@ -2529,11 +2529,11 @@ std::filesystem::path FirstVersionPath(DecidedFile& first)
     return {};
   }
   std::error_code ec;
-  if (!std::filesystem::exists(StringToPath(first.path.string()), ec))
+  if (!std::filesystem::exists(first.path, ec))
   {
     NOTICE_LOG_FMT(ROLLBACK, "Replay: WARNING: the first version is no longer at {} (moved, renamed "
                              "or deleted); the full file gets its own name",
-                   first.path.string());
+                   PathToString(first.path));
     return {};
   }
   return first.path;
@@ -2545,8 +2545,8 @@ bool WriteOver(const std::filesystem::path& path, const std::vector<u8>& file)
 {
   constexpr int TRIES = 10;
   constexpr std::chrono::milliseconds PAUSE{100};
-  const std::filesystem::path target = StringToPath(path.string());
-  const std::string temp = path.string() + ".tmp";
+  const std::filesystem::path target = path;
+  const std::string temp = PathToString(path) + ".tmp";
   std::error_code ec;
   {
     File::IOFile out(temp, "wb");
@@ -2567,7 +2567,7 @@ bool WriteOver(const std::filesystem::path& path, const std::vector<u8>& file)
     if (i < TRIES)
       std::this_thread::sleep_for(PAUSE);
   }
-  NOTICE_LOG_FMT(ROLLBACK, "Replay: WARNING: couldn't replace {} ({})", path.string(), ec.message());
+  NOTICE_LOG_FMT(ROLLBACK, "Replay: WARNING: couldn't replace {} ({})", PathToString(path), ec.message());
   std::filesystem::remove(StringToPath(temp), ec);
   return false;
 }
@@ -2624,7 +2624,7 @@ void WriteAsync(std::vector<u8> body, std::vector<std::string> names, std::vecto
       NOTICE_LOG_FMT(ROLLBACK,
                      "Replay: full file replaces the first version: records {} -> {}, result bytes "
                      "{}, {}{}",
-                     first->records, records, TraceHex(result.data(), result.size()), over.string(),
+                     first->records, records, TraceHex(result.data(), result.size()), PathToString(over),
                      replaced ? "" :
                                 ": NOT replaced on this PC, the first version stays there; the "
                                 "upload is the full file");
@@ -2640,13 +2640,13 @@ void WriteAsync(std::vector<u8> body, std::vector<std::string> names, std::vecto
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const std::string base = FileName(names, ports, body, t);
-    std::filesystem::path path = dir / (base + EXTENSION);
+    std::filesystem::path path = dir / StringToPath(base + EXTENSION);
     for (int n = 2; std::filesystem::exists(path, ec) && n < 1000; ++n)
-      path = dir / fmt::format("{}-{}{}", base, n, EXTENSION);
-    File::IOFile out(path.string(), "wb");
+      path = dir / StringToPath(fmt::format("{}-{}{}", base, n, EXTENSION));
+    File::IOFile out(PathToString(path), "wb");
     if (!out || !out.WriteBytes(file.data(), file.size()))
     {
-      ERROR_LOG_FMT(ROLLBACK, "Replay: couldn't write {}", path.string());
+      ERROR_LOG_FMT(ROLLBACK, "Replay: couldn't write {}", PathToString(path));
       if (upload.wanted)
       {
         NOTICE_LOG_FMT(ROLLBACK, "Replay upload: the game at frame {} not uploaded: its file was "
@@ -2658,7 +2658,7 @@ void WriteAsync(std::vector<u8> body, std::vector<std::string> names, std::vecto
       return;
     }
     NOTICE_LOG_FMT(ROLLBACK, "Replay: saved {} ({} frames, {} bytes, {} gameplay checks){}",
-                   path.filename().string(), records, file.size(), sums.size(),
+                   PathToString(path.filename()), records, file.size(), sums.size(),
                    upload.partial ? " (game cut short)" :
                    version == 1   ? " (first version, up to game set)" :
                                     "");
@@ -2668,7 +2668,7 @@ void WriteAsync(std::vector<u8> body, std::vector<std::string> names, std::vecto
       NOTICE_LOG_FMT(ROLLBACK, "Replay: first version written in {} ms: {}",
                      std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::steady_clock::now() - began).count(),
-                     path.string());
+                     PathToString(path));
       first_done.path = path;
     }
     if (upload.held_back && first)
@@ -4165,7 +4165,7 @@ std::vector<u8> BuildFile(const std::vector<u8>& body, u64 os_time)
 
 std::string ReplayFolder()
 {
-  return ReplayDir().string();
+  return PathToString(ReplayDir());
 }
 
 namespace
@@ -4206,7 +4206,7 @@ void MoveOldReplays()
   std::vector<std::filesystem::path> years;
   for (const auto& entry : std::filesystem::directory_iterator(root, ec))
   {
-    const std::string name = entry.path().filename().string();
+    const std::string name = PathToString(entry.path().filename());
     if (entry.is_directory(ec) && name.size() == 4 &&
         std::all_of(name.begin(), name.end(), [](char c) { return c >= '0' && c <= '9'; }))
     {

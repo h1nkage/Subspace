@@ -267,7 +267,7 @@ void HiresTexture::Update()
     }
   }
 
-  if (!mod_session)
+  if (!mod_session && player_textures != "off")
   {
     for (Orca::Pf::Texture& pf : Orca::Pf::Build())
     {

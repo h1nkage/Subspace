@@ -3,6 +3,8 @@
 
 #include "DolphinQt/Account/SignInDialog.h"
 
+#include <algorithm>
+
 #include <QAction>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -32,9 +34,18 @@ SignInDialog::SignInDialog(QWidget* parent) : AccountLook::Window(parent)
   setWindowTitle(tr("Profile"));
 
   m_words = AccountLook::NewLine(QStringLiteral("signin_words"));
+  m_taken = AccountLook::NewLine(QStringLiteral("signin_taken"));
+  m_taken->setStyleSheet(QStringLiteral("#signin_taken { background: transparent; "
+                                        "color: rgb(214, 57, 57); font-weight: bold; }"));
+  m_taken->setText(tr("The username you chose is registered."));
+  m_taken_hint = AccountLook::NewLine(QStringLiteral("signin_taken_hint"));
+  m_taken_hint->setText(tr("If this is your account:"));
+  m_taken_name = AccountLook::NewLine(QStringLiteral("signin_taken_name"));
+  m_taken_name->setStyleSheet(
+      QStringLiteral("#signin_taken_name { background: transparent; font-weight: bold; }"));
   m_name = new QLineEdit;
   m_name->setMaxLength(NAME_FIELD_MOST);
-  m_name->setAccessibleName(tr("Name"));
+  m_name->setAccessibleName(tr("Username"));
   m_password = new QLineEdit;
   m_password->setEchoMode(QLineEdit::Password);
   m_password->setMaxLength(AccountSettings::PASSWORD_MOST);
@@ -49,7 +60,8 @@ SignInDialog::SignInDialog(QWidget* parent) : AccountLook::Window(parent)
 
   // The labels of the form lose the dark style's strip with the panel's own rule.
   auto* const panel = new HomeLook::Panel(true);
-  auto* const form = new QFormLayout;
+  m_form = new QFormLayout;
+  QFormLayout* const form = m_form;
   form->setVerticalSpacing(8);
   // The boxes keep their own height whatever else wants room, and are as wide as the panel.
   form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -58,13 +70,16 @@ SignInDialog::SignInDialog(QWidget* parent) : AccountLook::Window(parent)
     box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     box->setMinimumHeight(box->sizeHint().height());
   }
-  form->addRow(tr("Name:"), m_name);
+  form->addRow(tr("Username:"), m_name);
   form->addRow(m_password_label, m_password);
   form->addRow(m_repeat_label, m_repeat);
   auto* const panel_layout = new QVBoxLayout(panel);
   panel_layout->setContentsMargins(12, 10, 12, 10);
   panel_layout->setSpacing(8);
   panel_layout->addWidget(m_words);
+  panel_layout->addWidget(m_taken);
+  panel_layout->addWidget(m_taken_hint);
+  panel_layout->addWidget(m_taken_name);
   panel_layout->addLayout(form);
   panel_layout->addWidget(m_status);
 
@@ -75,7 +90,7 @@ SignInDialog::SignInDialog(QWidget* parent) : AccountLook::Window(parent)
   buttons->addStretch();
   m_ok = AccountLook::AddButton(buttons, this, tr("OK"));
   // A check mark in front of "OK" (the owner, 2026-12-25); Open takes it away where the button
-  // has another name ("Change name", "Register").
+  // has another name ("Choose name", "Register").
   m_ok->setIcon(HomeLook::CheckIcon());
   HomeLook::MarkOwnWindow(this);
   m_close = AccountLook::AddButton(buttons, this, tr("Close"));
@@ -84,6 +99,7 @@ SignInDialog::SignInDialog(QWidget* parent) : AccountLook::Window(parent)
   connect(m_ok, &QAction::triggered, this, [this] { Try(); });
   connect(m_close, &QAction::triggered, this, &QDialog::reject);
   connect(m_name, &QLineEdit::returnPressed, this, [this] { Try(); });
+  connect(m_name, &QLineEdit::textChanged, this, [this] { NameEdited(); });
   connect(m_password, &QLineEdit::returnPressed, this, [this] { Try(); });
   connect(m_repeat, &QLineEdit::returnPressed, this, [this] { Try(); });
 
@@ -110,12 +126,11 @@ void SignInDialog::Open(Mode mode)
   m_repeat->clear();
   m_status->clear();
   m_status->hide();
-  // The first time asks for a name only (owner's rule). The password row comes when the server
-  // says the typed name has one.
-  // To change the name the row is there at once, for a name that has a password.
-  m_ask_password = mode == Mode::Register || (mode == Mode::Name && hooks->Available());
-  m_password->setPlaceholderText(mode == Mode::Register ? QString() :
-                                                          tr("only if the name has one"));
+  // A name only (the owner, 2026-12-26: "only show password field if user is trying to sign in to
+  // an account that is already registered"). The row comes when the server says the name has one.
+  m_ask_password = mode == Mode::Register;
+  m_taken_here = false;
+  m_password_name.clear();
   if (mode == Mode::First)
     m_name->clear();
   else
@@ -136,7 +151,7 @@ void SignInDialog::Open(Mode mode)
                "name and its password stay yours.")
                 .arg(hooks->Name()) :
             tr("Type the name you want to play under. A name that has a password asks for it."));
-    m_ok->setText(tr("Change name"));
+    m_ok->setText(tr("Choose name"));
     m_ok->setIcon(QIcon());
     break;
   case Mode::Register:
@@ -197,6 +212,10 @@ void SignInDialog::Update()
   // sign-out there is none, and it is typed here.
   m_name->setEnabled(!m_waiting);
   m_name->setReadOnly(to_register && AccountHooks::HasName());
+  m_taken->setVisible(m_taken_here);
+  m_taken_hint->setVisible(m_taken_here);
+  m_taken_name->setVisible(m_taken_here);
+  m_form->setRowVisible(m_name, !m_taken_here);
   m_password_label->setVisible(m_ask_password);
   m_password->setVisible(m_ask_password);
   m_password->setEnabled(!m_waiting && accounts);
@@ -207,6 +226,29 @@ void SignInDialog::Update()
     Say(tr("Register: %1").arg(hooks->WhyNoFriends()));
   else
     Fit();
+}
+
+// The password row belongs to the name the server spoke of: it goes with that name.
+void SignInDialog::NameEdited()
+{
+  if (m_mode == Mode::Register || !m_ask_password ||
+      m_name->text().trimmed().compare(m_password_name, Qt::CaseInsensitive) == 0)
+  {
+    return;
+  }
+  // As high as it had to be, not made higher by the player: it gets lower again.
+  const bool snug = height() <= minimumHeight();
+  m_ask_password = false;
+  m_password_name.clear();
+  m_password->clear();
+  m_status->clear();
+  m_status->hide();
+  Update();
+  if (snug)
+  {
+    // After the rows that were hidden just now are laid out (Fit).
+    QTimer::singleShot(0, this, [this] { resize(width(), minimumHeight()); });
+  }
 }
 
 void SignInDialog::Try()
@@ -240,17 +282,36 @@ void SignInDialog::Try()
     AccountHooks::Instance()->Enter(name, password);
 }
 
-void SignInDialog::Done(bool ok, const QString& error)
+void SignInDialog::Done(bool ok, const QString& error, bool has_password, bool taken)
 {
   // Also the answer to a sign-out made elsewhere: nothing of this window's then.
   if (!m_waiting)
     return;
   m_waiting = false;
-  Say(ok ? QString() : error);
-  // A refused name may be one that has a password: the row for it is shown from now on, and the
-  // sentence above says what the server answered.
-  if (!ok && m_mode != Mode::Register && AccountHooks::Instance()->Available())
+  if (!ok && taken && m_mode == Mode::Register && m_name->isReadOnly())
+  {
+    m_mode = Mode::Name;
+    m_taken_here = true;
     m_ask_password = true;
+    m_password_name = m_name->text().trimmed();
+    m_taken_name->setText(m_password_name);
+    m_words->hide();
+    m_ok->setText(tr("Choose name"));
+    m_ok->setIcon(QIcon());
+    Say(QString());
+    Update();
+    m_password->setFocus(Qt::OtherFocusReason);
+    NOTICE_LOG_FMT(COMMON, "Account: register refused, the name has a password: asking for it");
+    return;
+  }
+  Say(ok ? QString() : error);
+  // The name is registered: the row for its password is shown from now on, and the sentence above
+  // says what the server answered. No other refusal shows it.
+  if (!ok && has_password && m_mode != Mode::Register)
+  {
+    m_ask_password = true;
+    m_password_name = m_name->text().trimmed();
+  }
   Update();
   if (ok)
     accept();
