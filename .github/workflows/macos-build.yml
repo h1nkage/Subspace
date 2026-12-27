@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 name: macOS build
 
-run-name: "macOS ${{ inputs.ref }}"
+run-name: "macOS ${{ inputs.ref || github.ref_name }}"
 
 on:
+  # Branch mac only: every push builds, so a fix needs no click. Not for main.
+  push:
+    branches: [mac]
   workflow_dispatch:
     inputs:
       ref:
@@ -16,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-${{ inputs.ref }}
+  group: macos-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
