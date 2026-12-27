@@ -61,6 +61,9 @@
 #include <ctime>
 #include <filesystem>
 #include <unistd.h>
+// The process's environment, declared here at file level: inside the namespace below the name
+// would mean a variable of our own, which nothing defines.
+extern char** environ;
 #endif
 
 namespace Rollback::Diag
@@ -2614,8 +2617,7 @@ std::string SwitchesText()
     FreeEnvironmentStringsW(block);
   }
 #else
-  extern char** environ;
-  for (char** p = environ; p && *p; ++p)
+  for (char** p = ::environ; p && *p; ++p)
     take(*p);
 #endif
   std::sort(found.begin(), found.end());
