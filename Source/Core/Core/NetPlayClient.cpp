@@ -82,6 +82,74 @@ static std::mutex crit_netplay_client;
 static NetPlayClient* netplay_client = nullptr;
 static bool s_si_poll_batching = false;
 
+// ---- Rollback rooms (Orca/Local) ----
+
+// What this player's gateway sends to the lobby host's room.
+class NetPlayClient::OrcaBackend final : public Orca::Local::Gateway::Backend
+{
+public:
+  explicit OrcaBackend(NetPlayClient& client) : m_client(client) {}
+
+  void Open(u32 conn, const std::string& room, const std::string& ticket) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Open << conn << room << ticket;
+    m_client.SendAsync(std::move(packet));
+  }
+
+  void Text(u32 conn, const std::string& text) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Text << conn << text;
+    m_client.SendAsync(std::move(packet));
+  }
+
+  void Close(u32 conn) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::Close << conn;
+    m_client.SendAsync(std::move(packet));
+  }
+
+  void KfPut(u32 req, const std::string& room, const std::string& id,
+             std::vector<u8> data) override
+  {
+    // In parts on the chunked-data channel, so a big keyframe never delays room messages.
+    const u64 total = data.size();
+    u64 offset = 0;
+    do
+    {
+      const u64 size = std::min<u64>(Orca::Local::KF_PART_BYTES, total - offset);
+      sf::Packet packet;
+      packet << MessageID::OrcaRoom << Orca::Local::Op::KfPut << req << room << id << total
+             << offset;
+      if (size != 0)
+        packet.append(data.data() + offset, static_cast<size_t>(size));
+      m_client.SendAsync(std::move(packet), CHUNKED_DATA_CHANNEL);
+      offset += size;
+    } while (offset < total);
+  }
+
+  void KfGet(u32 req, const std::string& room, const std::string& id) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::KfGet << req << room << id;
+    m_client.SendAsync(std::move(packet), CHUNKED_DATA_CHANNEL);
+  }
+
+  void KfDelete(u32 req, const std::string& room, const std::string& id) override
+  {
+    sf::Packet packet;
+    packet << MessageID::OrcaRoom << Orca::Local::Op::KfDelete << req << room << id;
+    m_client.SendAsync(std::move(packet), CHUNKED_DATA_CHANNEL);
+  }
+
+  int PongDelayMs() override { return m_client.OrcaPongDelayMs(); }
+
+private:
+  NetPlayClient& m_client;
+};
+
 // called from ---GUI--- thread
 NetPlayClient::~NetPlayClient()
 {
@@ -2752,74 +2820,6 @@ int NumLocalWiimotes()
     return netplay_client->NumLocalWiimotes();
   return 0;
 }
-
-// ---- Rollback rooms (Orca/Local) ----
-
-// What this player's gateway sends to the lobby host's room.
-class NetPlayClient::OrcaBackend final : public Orca::Local::Gateway::Backend
-{
-public:
-  explicit OrcaBackend(NetPlayClient& client) : m_client(client) {}
-
-  void Open(u32 conn, const std::string& room, const std::string& ticket) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Open << conn << room << ticket;
-    m_client.SendAsync(std::move(packet));
-  }
-
-  void Text(u32 conn, const std::string& text) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Text << conn << text;
-    m_client.SendAsync(std::move(packet));
-  }
-
-  void Close(u32 conn) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::Close << conn;
-    m_client.SendAsync(std::move(packet));
-  }
-
-  void KfPut(u32 req, const std::string& room, const std::string& id,
-             std::vector<u8> data) override
-  {
-    // In parts on the chunked-data channel, so a big keyframe never delays room messages.
-    const u64 total = data.size();
-    u64 offset = 0;
-    do
-    {
-      const u64 size = std::min<u64>(Orca::Local::KF_PART_BYTES, total - offset);
-      sf::Packet packet;
-      packet << MessageID::OrcaRoom << Orca::Local::Op::KfPut << req << room << id << total
-             << offset;
-      if (size != 0)
-        packet.append(data.data() + offset, static_cast<size_t>(size));
-      m_client.SendAsync(std::move(packet), CHUNKED_DATA_CHANNEL);
-      offset += size;
-    } while (offset < total);
-  }
-
-  void KfGet(u32 req, const std::string& room, const std::string& id) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::KfGet << req << room << id;
-    m_client.SendAsync(std::move(packet), CHUNKED_DATA_CHANNEL);
-  }
-
-  void KfDelete(u32 req, const std::string& room, const std::string& id) override
-  {
-    sf::Packet packet;
-    packet << MessageID::OrcaRoom << Orca::Local::Op::KfDelete << req << room << id;
-    m_client.SendAsync(std::move(packet), CHUNKED_DATA_CHANNEL);
-  }
-
-  int PongDelayMs() override { return m_client.OrcaPongDelayMs(); }
-
-private:
-  NetPlayClient& m_client;
-};
 
 void NetPlayClient::RequestOrcaWatch()
 {

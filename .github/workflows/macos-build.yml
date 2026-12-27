@@ -69,7 +69,8 @@ jobs:
             -DENABLE_CLI_TOOL=OFF -DENABLE_TESTS=OFF
 
       - name: Build
-        run: cmake --build build --target dolphin-emu --parallel
+        # -k 0: keep going past a failing file, so one run lists every error.
+        run: cmake --build build --target dolphin-emu --parallel -- -k 0
 
       - name: Sign and package
         run: |
