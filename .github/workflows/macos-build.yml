@@ -28,11 +28,13 @@ concurrency:
 
 jobs:
   build:
-    # Two machine types: macos-26 is often short on GitHub, so whichever gets a machine reports.
+    # One machine type (owner, 2026-12-28: "only do macos-26 from now on"). Every build that passed
+    # came from it; macos-15 never got a machine long enough to finish. When GitHub has no macos-26
+    # machine the job ends after 15 minutes ("not acquired"): re-run it.
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-15]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     defaults:
