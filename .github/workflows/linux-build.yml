@@ -158,13 +158,15 @@ jobs:
           for f in "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui"; do
             echo "$f needs glibc $(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
           done
-          # The version text the release script (Subspace-Updates, make-release-linux.py) reads
-          # out of the launcher: it wants exactly one.
-          echo "version text in the launcher: $(strings -a "$STAGE/Subspace" | grep -oE 'Subspace-[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}[A-Za-z0-9._+-]*' | sort -u | tr '\n' ' ')"
           # Do they start at all? (No window and no disc here, so only the version line.)
           mv "$RUNNER_TEMP/Qt" "$RUNNER_TEMP/Qt-hidden"
           ( cd "$STAGE" && timeout 60 ./dolphin-emu-nogui --version ) || echo "::warning::the game program did not print its version"
-          ( cd "$STAGE" && QT_QPA_PLATFORM=offscreen timeout 60 ./Subspace --version ) || echo "::warning::the launcher did not print its version"
+          # What the launcher calls itself goes into VERSION.txt: the release script for the update
+          # site (Subspace-Updates, make-release-linux.py) reads it there. It cannot look for the
+          # text inside the program as on Mac: GCC cuts it into pieces.
+          ( cd "$STAGE" && QT_QPA_PLATFORM=offscreen timeout 60 ./Subspace --version ) | tee "$RUNNER_TEMP/version-line"
+          grep -oE 'Subspace-[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._+-]*$' "$RUNNER_TEMP/version-line" > "$STAGE/VERSION.txt"
+          [ "$(cat "$STAGE/VERSION.txt")" = "$VERSION" ] || { echo "the launcher is $(cat "$STAGE/VERSION.txt"), the build is $VERSION"; exit 1; }
           mv "$RUNNER_TEMP/Qt-hidden" "$RUNNER_TEMP/Qt"
           rm -rf "$STAGE/User"
 
