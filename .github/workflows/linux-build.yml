@@ -5,9 +5,12 @@
 # Not the base's linux-x64-build.yml (game program alone, for the base's own desktop app).
 name: Linux build
 
-run-name: "Linux ${{ inputs.ref || github.ref_name }}"
+run-name: "Linux ${{ inputs.ref || github.event.release.tag_name || github.ref_name }}"
 
 on:
+  # A published release builds its own tag and gets the tar.gz attached, with nobody doing anything.
+  release:
+    types: [published]
   # Branch linux only: every push builds, so a fix needs no click. Not for main.
   push:
     branches: [linux]
@@ -23,7 +26,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: linux-${{ inputs.ref || github.ref_name }}
+  group: linux-${{ inputs.ref || github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -42,7 +45,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.event.release.tag_name }}
           fetch-depth: 0
           submodules: false
           persist-credentials: false
@@ -166,14 +169,14 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-      # A run started by hand for a tag that has a release puts the tar.gz on that release. One
-      # that is already there is left alone. Branch builds only keep the artifact.
+      # A published release, or a run started by hand for a tag that has a release, puts the tar.gz
+      # on that release. One that is already there is left alone. Branch builds only keep the artifact.
       - name: Attach to the release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          REF: ${{ inputs.ref }}
+          REF: ${{ inputs.ref || github.event.release.tag_name }}
         run: |
           if ! gh release view "$REF" >/dev/null 2>&1; then
             echo "::notice::no release named $REF: the tar.gz is an artifact only"; exit 0

@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 name: macOS build
 
-run-name: "macOS ${{ inputs.ref || github.ref_name }}"
+run-name: "macOS ${{ inputs.ref || github.event.release.tag_name || github.ref_name }}"
 
 on:
+  # A published release builds its own tag and gets the zip attached, with nobody doing anything.
+  release:
+    types: [published]
   # Branch mac only: every push builds, so a fix needs no click. Not for main.
   push:
     branches: [mac]
@@ -15,11 +18,12 @@ on:
         required: true
         default: main
 
+# write: the last step attaches the zip to the release of the tag that was built.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: macos-${{ inputs.ref || github.ref_name }}
+  group: macos-${{ inputs.ref || github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -42,7 +46,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.event.release.tag_name }}
           fetch-depth: 0
           submodules: false
           persist-credentials: false
@@ -122,3 +126,23 @@ jobs:
             ${{ runner.temp }}/SHA256SUMS
           retention-days: 14
           if-no-files-found: error
+
+      # A run started by hand for a tag that has a release puts the zip on that release, so nobody
+      # has to download and upload it. The first machine type to finish wins; a zip that is
+      # already there is left alone. Branch builds and tags without a release only keep the artifact.
+      - name: Attach to the release
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref || github.event.release.tag_name }}
+        run: |
+          if ! gh release view "$REF" >/dev/null 2>&1; then
+            echo "::notice::no release named $REF: the zip is an artifact only"; exit 0
+          fi
+          NAME=$(basename "$ZIP")
+          if gh release view "$REF" --json assets --jq '.assets[].name' | grep -qxF "$NAME"; then
+            echo "::notice::$NAME is already on release $REF: left as it is"; exit 0
+          fi
+          gh release upload "$REF" "$ZIP"
+          echo "::notice::$NAME attached to release $REF"
