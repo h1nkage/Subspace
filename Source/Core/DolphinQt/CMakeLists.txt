@@ -821,6 +821,21 @@ if(APPLE)
     )
   endif()
 
+  # The updater program goes inside the bundle (UICommon/AutoUpdate.cpp UpdaterPath), before the
+  # bundle is signed: its own folder (MacUpdater) has signed it already.
+  if(ENABLE_AUTOUPDATE)
+    add_dependencies(dolphin-emu MacUpdater)
+    add_custom_command(TARGET dolphin-emu
+      POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E remove_directory
+              "$<TARGET_BUNDLE_DIR:dolphin-emu>/Contents/Helpers/Subspace Updater.app"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:dolphin-emu>/Contents/Helpers"
+      COMMAND cp -R "$<TARGET_BUNDLE_DIR:MacUpdater>"
+              "$<TARGET_BUNDLE_DIR:dolphin-emu>/Contents/Helpers/Subspace Updater.app"
+      VERBATIM
+    )
+  endif()
+
   if(MACOS_CODE_SIGNING)
     add_custom_command(TARGET dolphin-emu
       POST_BUILD

@@ -48,7 +48,7 @@ std::atomic_bool s_check_in_progress = false;
 bool s_update_triggered = false;
 
 #ifdef __APPLE__
-const char UPDATER_CONTENT_PATH[] = "/Contents/MacOS/Dolphin Updater";
+const char UPDATER_CONTENT_PATH[] = "/Contents/MacOS/Subspace Updater";
 #endif
 
 #ifdef OS_SUPPORTS_UPDATER
@@ -59,9 +59,9 @@ std::string UpdaterPath(bool relocated = false)
 {
 #ifdef __APPLE__
   if (relocated)
-    return File::GetExeDirectory() + DIR_SEP + ".Dolphin Updater.2.app";
+    return File::GetExeDirectory() + DIR_SEP + ".Subspace Updater.2.app";
   else
-    return File::GetBundleDirectory() + DIR_SEP + "Contents/Helpers/Dolphin Updater.app";
+    return File::GetBundleDirectory() + DIR_SEP + "Contents/Helpers/Subspace Updater.app";
 #else
   return File::GetExeDirectory() + DIR_SEP + "Updater.exe";
 #endif
@@ -90,14 +90,10 @@ std::string MakeUpdaterCommandLine(const std::map<std::string, std::string>& fla
 void CleanupFromPreviousUpdate()
 {
 #ifdef __APPLE__
-  // Remove the relocated updater file.
+  // Remove the relocated updater file. (Dolphin also removed a "Dolphin Updater.app" beside the
+  // app here, from its versions before the updater moved inside the bundle. Subspace never had
+  // one, and a folder of that name beside Subspace would be somebody else's.)
   File::DeleteDirRecursively(UpdaterPath(true));
-
-  // Remove the old (non-embedded) updater app bundle.
-  // While the update process will delete the files within the old bundle after updating to a
-  // version with an embedded updater, it won't delete the folder structure of the bundle, so
-  // we should clean those leftovers up.
-  File::DeleteDirRecursively(File::GetExeDirectory() + DIR_SEP + "Dolphin Updater.app");
 #endif
 
   // Updater.log was moved from GetExeDirectory() to GetUserPath(D_LOGS_IDX) in 5.0-14529.
@@ -107,6 +103,15 @@ void CleanupFromPreviousUpdate()
 #endif
 
 constexpr std::string_view UPDATE_BASE_URL = "https://h1nkage.github.io/Subspace-Updates/";
+// One set of files per system on the update site, so no system is handed another's file list.
+// Windows has the names it always had. The content store is shared: it is addressed by hash.
+#ifdef __APPLE__
+constexpr std::string_view LATEST_FILE = "latest-macos.json";
+constexpr std::string_view MANIFEST_FOLDER = "manifests/macos/";
+#else
+constexpr std::string_view LATEST_FILE = "latest.json";
+constexpr std::string_view MANIFEST_FOLDER = "manifests/";
+#endif
 constexpr std::string_view RELEASE_PREFIX = "Subspace-";
 
 bool ReleaseNumber(std::string_view part, u32* out)
@@ -232,7 +237,7 @@ void AutoUpdateChecker::CheckForUpdate(std::string_view update_track,
   }
 
   Common::HttpRequest req{std::chrono::seconds{10}};
-  auto resp = req.Get(std::string(UPDATE_BASE_URL) + "latest.json");
+  auto resp = req.Get(std::string(UPDATE_BASE_URL) + std::string(LATEST_FILE));
   if (!resp)
   {
     if (is_manual_check)
@@ -277,7 +282,7 @@ void AutoUpdateChecker::CheckForUpdate(std::string_view update_track,
   }
 
   const std::string this_manifest =
-      std::string(UPDATE_BASE_URL) + "manifests/" + own_version + ".manifest";
+      std::string(UPDATE_BASE_URL) + std::string(MANIFEST_FOLDER) + own_version + ".manifest";
   if (!req.Get(this_manifest))
   {
     if (is_manual_check)
@@ -319,7 +324,13 @@ void AutoUpdateChecker::TriggerUpdate(const AutoUpdateChecker::NewVersionInforma
   updater_flags["next-manifest-url"] = info.next_manifest_url;
   updater_flags["content-store-url"] = info.content_store_url;
   updater_flags["parent-pid"] = std::to_string(GetOwnProcessId());
+#ifdef __APPLE__
+  // The bundle itself, not the folder it sits in: the update then touches nothing outside
+  // Subspace.app, and works when the bundle was renamed or moved away from Games and User.
+  updater_flags["install-base-path"] = File::GetBundleDirectory();
+#else
   updater_flags["install-base-path"] = File::GetExeDirectory();
+#endif
   updater_flags["log-file"] = File::GetUserPath(D_LOGS_IDX) + UPDATER_LOG_FILE;
 
   if (restart_mode == RestartMode::RESTART_AFTER_UPDATE)
