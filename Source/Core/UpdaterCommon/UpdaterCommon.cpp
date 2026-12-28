@@ -529,6 +529,15 @@ static bool UpdateFiles(std::span<const TodoList::UpdateOp> to_update,
     }
 
     if (!File::Rename(temporary_file, path))
+#elif defined(__linux__)
+    // Writing into a program that runs fails ("text file busy"), and writing into a library that
+    // is loaded breaks whoever loaded it: this updater itself and the Qt it uses are among the
+    // files. So the new file is written beside the old one and renamed over it; a program that
+    // still runs keeps the old file until it ends. Beside it, not in the temporary folder: a
+    // rename cannot cross from one disk to another, and /tmp usually is another.
+    const std::string beside = path + ".subspace-new";
+    if (!File::CopyRegularFile(temp_path + DIR_SEP + content_filename, beside) ||
+        !File::Rename(beside, path))
 #else
     if (!File::CopyRegularFile(temp_path + DIR_SEP + content_filename, path))
 #endif

@@ -33,8 +33,10 @@
 #include <sys/stat.h>
 #endif
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
 #define OS_SUPPORTS_UPDATER
+#include <map>
+#include <vector>
 #include "Common/CommonFuncs.h"
 #include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
@@ -62,6 +64,8 @@ std::string UpdaterPath(bool relocated = false)
     return File::GetExeDirectory() + DIR_SEP + ".Subspace Updater.2.app";
   else
     return File::GetBundleDirectory() + DIR_SEP + "Contents/Helpers/Subspace Updater.app";
+#elif defined(__linux__)
+  return File::GetExeDirectory() + DIR_SEP + "Subspace-Updater";
 #else
   return File::GetExeDirectory() + DIR_SEP + "Updater.exe";
 #endif
@@ -108,6 +112,9 @@ constexpr std::string_view UPDATE_BASE_URL = "https://h1nkage.github.io/Subspace
 #ifdef __APPLE__
 constexpr std::string_view LATEST_FILE = "latest-macos.json";
 constexpr std::string_view MANIFEST_FOLDER = "manifests/macos/";
+#elif defined(__linux__)
+constexpr std::string_view LATEST_FILE = "latest-linux.json";
+constexpr std::string_view MANIFEST_FOLDER = "manifests/linux/";
 #else
 constexpr std::string_view LATEST_FILE = "latest.json";
 constexpr std::string_view MANIFEST_FOLDER = "manifests/";
@@ -370,6 +377,37 @@ void AutoUpdateChecker::TriggerUpdate(const AutoUpdateChecker::NewVersionInforma
   {
     const std::string error = Common::GetLastErrorString();
     CriticalAlertFmtT("Could not start updater process: {0}", error);
+  }
+#elif defined(__linux__)
+  // Started directly with its arguments as they are, not through a shell: a folder name with a
+  // space, a quote or a dollar sign in it then needs no escaping.
+  if (!File::Exists(UpdaterPath()))
+  {
+    const std::string error = UpdaterPath() + " is missing";
+    CriticalAlertFmtT("Could not start updater process: {0}", error);
+    return;
+  }
+  std::vector<std::string> updater_args{UpdaterPath()};
+  for (const auto& [name, value] : updater_flags)
+    updater_args.push_back("--" + name + "=" + value);
+  std::vector<char*> updater_argv;
+  for (std::string& arg : updater_args)
+    updater_argv.push_back(arg.data());
+  updater_argv.push_back(nullptr);
+  const pid_t updater_pid = fork();
+  if (updater_pid == 0)
+  {
+    execv(updater_argv[0], updater_argv.data());
+    _exit(127);
+  }
+  if (updater_pid < 0)
+  {
+    const std::string error = Common::LastStrerrorString();
+    CriticalAlertFmtT("Could not start updater process: {0}", error);
+  }
+  else
+  {
+    s_update_triggered = true;
   }
 #else
   if (popen(command_line.c_str(), "r") == nullptr)

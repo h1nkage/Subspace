@@ -43,6 +43,12 @@ if (WIN32 AND ENABLE_AUTOUPDATE)
   add_subdirectory(WinUpdater)
 endif()
 
+# Linux: the updater has a Qt window, so it is only built with the launcher.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_AUTOUPDATE AND ENABLE_QT)
+  add_subdirectory(UpdaterCommon)
+  add_subdirectory(LinuxUpdater)
+endif()
+
 if (APPLE AND ENABLE_QT)
   set(DOLPHIN_MAC_BUNDLE "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/Dolphin.app")
 

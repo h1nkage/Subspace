@@ -83,25 +83,27 @@ jobs:
             -DENABLE_QT=ON -DENABLE_NOGUI=ON \
             -DUSE_SYSTEM_LIBS=OFF \
             -DENABLE_VULKAN=ON -DENCODE_FRAMEDUMPS=OFF -DENABLE_LLVM=OFF \
-            -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF -DUSE_DISCORD_PRESENCE=OFF \
+            -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=ON -DUSE_DISCORD_PRESENCE=OFF \
             -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF -DUSE_UPNP=OFF \
             -DENABLE_BLUEZ=OFF \
             -DENABLE_CLI_TOOL=OFF -DENABLE_TESTS=OFF
 
       - name: Build
         # -k 0: keep going past a failing file, so one run lists every error.
-        run: cmake --build build --target dolphin-emu dolphin-nogui --parallel -- -k 0
+        run: cmake --build build --target dolphin-emu dolphin-nogui linuxupdater --parallel -- -k 0
 
       - name: Package
         run: |
           BIN=build/Binaries
           [ -x "$BIN/dolphin-emu" ] || { echo "no launcher"; ls "$BIN"; exit 1; }
           [ -x "$BIN/dolphin-emu-nogui" ] || { echo "no game program"; ls "$BIN"; exit 1; }
+          [ -x "$BIN/Subspace-Updater" ] || { echo "no updater"; ls "$BIN"; exit 1; }
           STAGE="$RUNNER_TEMP/stage/Subspace"
           mkdir -p "$STAGE/lib" "$STAGE/plugins"
           install -m 755 "$BIN/dolphin-emu" "$STAGE/Subspace"
           install -m 755 "$BIN/dolphin-emu-nogui" "$STAGE/dolphin-emu-nogui"
-          strip --strip-unneeded "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui"
+          install -m 755 "$BIN/Subspace-Updater" "$STAGE/Subspace-Updater"
+          strip --strip-unneeded "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui" "$STAGE/Subspace-Updater"
           # Real files, no links: the build links Sys and the licences to the source tree.
           cp -RL Data/Sys "$STAGE/Sys"
           cp -R Games "$STAGE/Games"
@@ -119,7 +121,7 @@ jobs:
           # The GTK theme plugin needs GTK 3; without it Qt falls back by itself.
           rm -f "$STAGE/plugins/platformthemes/libqgtk3.so"
           export LD_LIBRARY_PATH="$QT_DIR/lib"
-          { ldd "$BIN/dolphin-emu" "$BIN/dolphin-emu-nogui"; find "$STAGE/plugins" -name '*.so' -exec ldd {} + ; } |
+          { ldd "$BIN/dolphin-emu" "$BIN/dolphin-emu-nogui" "$BIN/Subspace-Updater"; find "$STAGE/plugins" -name '*.so' -exec ldd {} + ; } |
             awk -v q="$QT_DIR/lib/" 'index($3, q) == 1 {print $3}' | sort -u > "$RUNNER_TEMP/qtlibs"
           # A second pass: what those libraries load themselves.
           xargs -r ldd < "$RUNNER_TEMP/qtlibs" |
@@ -134,11 +136,12 @@ jobs:
           printf '[Paths]\nPrefix = .\nPlugins = plugins\n' > "$STAGE/qt.conf"
           patchelf --set-rpath '$ORIGIN/lib' "$STAGE/Subspace"
           patchelf --set-rpath '$ORIGIN/lib' "$STAGE/dolphin-emu-nogui"
+          patchelf --set-rpath '$ORIGIN/lib' "$STAGE/Subspace-Updater"
           [ -z "$(find "$STAGE" -type l)" ] || { echo "a link is left in the package"; find "$STAGE" -type l; exit 1; }
 
           # Checks. Nothing may be missing for the two programs or the X11 plugin, and nothing may
           # still point into the build machine's Qt.
-          for f in "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui" "$STAGE/plugins/platforms/libqxcb.so"; do
+          for f in "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui" "$STAGE/Subspace-Updater" "$STAGE/plugins/platforms/libqxcb.so"; do
             echo "== $f"; ldd "$f" | tee "$RUNNER_TEMP/ldd.txt" | grep -v -E '/lib/x86_64-linux-gnu/|/lib64/|linux-vdso' || true
             ! grep -q 'not found' "$RUNNER_TEMP/ldd.txt" || { echo "$f misses a library"; exit 1; }
             ! grep -qF "$QT_DIR" "$RUNNER_TEMP/ldd.txt" || { echo "$f loads Qt from the build machine"; exit 1; }
@@ -168,6 +171,19 @@ jobs:
             ${{ runner.temp }}/SHA256SUMS
           retention-days: 14
           if-no-files-found: error
+
+      # A real update on this machine, before anything goes to a release page. The shipped updater
+      # only believes lists signed with the real key, which is not here: so a second updater that
+      # trusts a TEST key is built now, after packing (it is never shipped), and updates a copy of
+      # the packed folder from a local web server. Tools/subspace-linux-updater-test.py has the rest.
+      - name: Update test
+        run: |
+          pip install --quiet cryptography
+          python3 Tools/subspace-linux-updater-test.py check-clean "$RUNNER_TEMP/stage/Subspace/Subspace-Updater"
+          python3 Tools/subspace-linux-updater-test.py patch-source .
+          cmake --build build --target linuxupdater --parallel
+          python3 Tools/subspace-linux-updater-test.py run "$RUNNER_TEMP/stage/Subspace" \
+            build/Binaries/Subspace-Updater "$RUNNER_TEMP/update-test"
 
       # A published release, or a run started by hand for a tag that has a release, puts the tar.gz
       # on that release. One that is already there is left alone. Branch builds only keep the artifact.
