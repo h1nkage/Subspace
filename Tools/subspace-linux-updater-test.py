@@ -144,12 +144,17 @@ def run(packed, test_updater, work):
             f"--parent-pid={waited_for.pid}",
             f"--log-file={log}"]
     problems = []
+    updater = subprocess.Popen(args, env=env, cwd="/")
     try:
-        done = subprocess.run(args, env=env, timeout=300, cwd="/")
-        if done.returncode != 0:
-            problems.append(f"the updater ended with {done.returncode}")
+        if updater.wait(timeout=120) != 0:
+            problems.append(f"the updater ended with {updater.returncode}")
     except subprocess.TimeoutExpired:
-        problems.append("the updater did not end in 5 minutes (an error box waits for a click?)")
+        problems.append("the updater did not end in 2 minutes (an error box waits for a click?)")
+        # Where every thread stands, for whoever reads the build log.
+        subprocess.run(["sudo", "gdb", "-p", str(updater.pid), "-batch", "-ex",
+                        "thread apply all bt 12"], timeout=120, check=False)
+        updater.kill()
+        updater.wait()
     print("---- Updater.log")
     print(log.read_text(errors="replace")[-6000:] if log.exists() else "(no log)")
     print("----")

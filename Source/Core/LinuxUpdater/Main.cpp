@@ -142,7 +142,8 @@ void UI::SetVisible(bool visible)
 
 void UI::Stop()
 {
-  OnMain([] { QApplication::quit(); });
+  // The window goes; the program itself is ended by main()'s update thread.
+  OnMain([] { s_window->hide(); });
 }
 
 void UI::Init()
@@ -205,14 +206,14 @@ int main(int argc, char** argv)
   Window window;
   s_window = &window;
 
-  bool ok = false;
-  std::thread worker([&ok, args] {
-    ok = RunUpdater(args);
-    // RunUpdater stops the window itself once it got past its arguments; this covers the rest.
-    UI::Stop();
+  std::thread worker([args] {
+    const bool ok = RunUpdater(args);
+    // The work is done and Subspace has been started again, so the program ends here, at once.
+    // Not by leaving main(): in the first build test (2026-12-28) the update was complete and the
+    // program still never ended that way. Everything written is flushed first.
+    std::fflush(nullptr);
+    _exit(ok ? 0 : 1);
   });
-  QApplication::exec();
-  worker.join();
-  s_window = nullptr;
-  return ok ? 0 : 1;
+  worker.detach();
+  return QApplication::exec();
 }

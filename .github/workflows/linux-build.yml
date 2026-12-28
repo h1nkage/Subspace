@@ -63,7 +63,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            ninja-build pkg-config patchelf gettext gcc-12 g++-12 \
+            ninja-build pkg-config patchelf gettext ccache gcc-12 g++-12 \
             libx11-dev libxi-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxss-dev \
             libegl-dev libgl-dev libvulkan-dev libwayland-dev libxkbcommon-dev libdbus-1-dev \
             libpulse-dev libasound2-dev libudev-dev libevdev-dev libfontconfig1-dev libfreetype-dev \
@@ -74,11 +74,20 @@ jobs:
           aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$RUNNER_TEMP/Qt"
           echo "QT_DIR=$RUNNER_TEMP/Qt/$QT_VERSION/gcc_64" >> "$GITHUB_ENV"
 
+      # Compiled files of earlier builds: a build after a small change then takes minutes.
+      - name: Compiler cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ github.sha }}
+          restore-keys: ccache-linux-
+
       - name: Configure
         run: |
           # No BlueZ: libbluetooth is not on every desktop. Controllers come through SDL and evdev.
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_PREFIX_PATH="$QT_DIR" \
             -DENABLE_QT=ON -DENABLE_NOGUI=ON \
             -DUSE_SYSTEM_LIBS=OFF \
@@ -149,6 +158,9 @@ jobs:
           for f in "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui"; do
             echo "$f needs glibc $(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
           done
+          # The version text the release script (Subspace-Updates, make-release-linux.py) reads
+          # out of the launcher: it wants exactly one.
+          echo "version text in the launcher: $(strings -a "$STAGE/Subspace" | grep -oE 'Subspace-[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}[A-Za-z0-9._+-]*' | sort -u | tr '\n' ' ')"
           # Do they start at all? (No window and no disc here, so only the version line.)
           mv "$RUNNER_TEMP/Qt" "$RUNNER_TEMP/Qt-hidden"
           ( cd "$STAGE" && timeout 60 ./dolphin-emu-nogui --version ) || echo "::warning::the game program did not print its version"
@@ -179,6 +191,7 @@ jobs:
       - name: Update test
         run: |
           pip install --quiet cryptography
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gdb >/dev/null
           python3 Tools/subspace-linux-updater-test.py check-clean "$RUNNER_TEMP/stage/Subspace/Subspace-Updater"
           python3 Tools/subspace-linux-updater-test.py patch-source .
           cmake --build build --target linuxupdater --parallel
