@@ -82,12 +82,13 @@ jobs:
             -DPOSTPROCESS_BUNDLE=ON \
             -DUSE_SYSTEM_LIBS=OFF -DUSE_SYSTEM_ICONV=ON \
             -DENABLE_VULKAN=OFF -DENCODE_FRAMEDUMPS=OFF -DENABLE_LLVM=OFF \
-            -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF -DUSE_DISCORD_PRESENCE=OFF \
+            -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=ON -DUSE_DISCORD_PRESENCE=OFF \
             -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF -DUSE_UPNP=OFF \
             -DENABLE_CLI_TOOL=OFF -DENABLE_TESTS=OFF
 
       - name: Build
         # -k 0: keep going past a failing file, so one run lists every error.
+        # dolphin-emu also builds the updater (MacUpdater) and puts it inside Subspace.app.
         run: cmake --build build --target dolphin-emu --parallel -- -k 0
 
       - name: Sign and package
@@ -96,15 +97,24 @@ jobs:
           [ -n "$APP" ] || { echo "no Subspace.app"; ls build/Binaries; exit 1; }
           ENGINE="$APP/Contents/MacOS/dolphin-emu-nogui"
           [ -x "$ENGINE" ] || { echo "no match engine inside Subspace.app"; exit 1; }
-          for exe in "$APP/Contents/MacOS/Subspace" "$ENGINE"; do
+          UPDATER="$APP/Contents/Helpers/Subspace Updater.app"
+          [ -x "$UPDATER/Contents/MacOS/Subspace Updater" ] || { echo "no updater inside Subspace.app"; exit 1; }
+          for exe in "$APP/Contents/MacOS/Subspace" "$ENGINE" "$UPDATER/Contents/MacOS/Subspace Updater"; do
             if otool -L "$exe" | grep -E '/opt/homebrew|/usr/local/'; then
               echo "$exe links a library outside the bundle"; exit 1
             fi
           done
           ENT=Source/Core/DolphinQt/DolphinEmu.entitlements
+          Tools/mac-codesign.sh - "$UPDATER"
           Tools/mac-codesign.sh -e "$ENT" - "$ENGINE"
           Tools/mac-codesign.sh -e "$ENT" - "$APP"
           codesign --verify --deep --strict "$APP"
+          # The updater swaps plain files only: it can neither make a link nor an empty folder.
+          # An update is the bundle of the next version file for file, so its signature stays good
+          # with no signing on the player's Mac, as long as the bundle is nothing but plain files.
+          LINKS=$(find "$APP" -type l | wc -l | tr -d ' ')
+          echo "::notice::Subspace.app: $(find "$APP" -type f | wc -l | tr -d ' ') files, $LINKS links"
+          [ "$LINKS" = 0 ] || find "$APP" -type l | head -40
           STAGE="$RUNNER_TEMP/stage/Subspace"
           mkdir -p "$STAGE"
           ditto "$APP" "$STAGE/Subspace.app"

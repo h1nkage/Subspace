@@ -124,9 +124,11 @@ void UI::WaitForPID(u32 pid)
 
 void UI::LaunchApplication(std::string path)
 {
-  [[NSWorkspace sharedWorkspace]
-      launchApplication:[NSString stringWithCString:path.c_str()
-                                           encoding:[NSString defaultCStringEncoding]]];
+  // The path is the app bundle (Subspace.app). openURL: is in every SDK; launchApplication: has
+  // been deprecated since macOS 11.
+  NSString* app = [NSString stringWithUTF8String:path.c_str()];
+  if (!app || ![[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:app]])
+    LogToFile("Could not start %s again.\n", path.c_str());
 }
 
 void UI::Stop()
@@ -142,15 +144,17 @@ void UI::Init()
 bool Platform::VersionCheck(const std::vector<TodoList::UpdateOp>& to_update,
                             const std::string& install_base_path, const std::string& temp_dir)
 {
-  const auto op_it = std::ranges::find(to_update, "Dolphin.app/Contents/Info.plist",
-                                       &TodoList::UpdateOp::filename);
+  // Names in a Mac manifest start inside the app bundle (UICommon/AutoUpdate.cpp gives the bundle
+  // as the install path), so the bundle may have any name and sit anywhere.
+  const auto op_it =
+      std::ranges::find(to_update, "Contents/Info.plist", &TodoList::UpdateOp::filename);
   if (op_it == to_update.cend())
     return true;
 
   const auto op = *op_it;
   std::string plist_path = temp_dir + "/" + HexEncode(op.new_hash.data(), op.new_hash.size());
 
-  NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithCString:plist_path.c_str()]];
+  NSData* data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:plist_path.c_str()]];
   if (!data)
   {
     LogToFile("Failed to read %s, skipping platform version check.\n", plist_path.c_str());
@@ -184,7 +188,7 @@ bool Platform::VersionCheck(const std::vector<TodoList::UpdateOp>& to_update,
 
   if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:next_version])
   {
-    UI::Error("Please update macOS in order to update Dolphin.");
+    UI::Error("Please update macOS in order to update Subspace.");
     return false;
   }
   return true;

@@ -17,7 +17,7 @@ add_dependencies(MacUpdater dolphin_scmrev)
 set_target_properties(MacUpdater PROPERTIES
   MACOSX_BUNDLE true
   MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
-  OUTPUT_NAME "Dolphin Updater")
+  OUTPUT_NAME "Subspace Updater")
 
 # Copy icon into the bundle
 target_sources(MacUpdater PRIVATE "${CMAKE_SOURCE_DIR}/Data/Dolphin.icns")

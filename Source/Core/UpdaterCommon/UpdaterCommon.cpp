@@ -417,6 +417,25 @@ static bool FileInUse(const std::string& path)
 }
 #endif
 
+#ifndef _WIN32
+// A manifest has no file modes, and a file that was already there keeps its own. A file that is
+// new gets the default mode, with which a program cannot start: so a new file that begins like a
+// program (Mach-O, ELF or a script) is made executable.
+static bool LooksLikeProgram(const std::string& path)
+{
+  File::IOFile file(path, "rb");
+  std::array<u8, 4> magic{};
+  if (!file.ReadBytes(magic.data(), magic.size()))
+    return false;
+  constexpr std::array<std::array<u8, 4>, 4> MAGICS{{{0xCF, 0xFA, 0xED, 0xFE},
+                                                     {0xCA, 0xFE, 0xBA, 0xBE},
+                                                     {0xCA, 0xFE, 0xBA, 0xBF},
+                                                     {0x7F, 'E', 'L', 'F'}}};
+  return (magic[0] == '#' && magic[1] == '!') ||
+         std::ranges::find(MAGICS, magic) != MAGICS.end();
+}
+#endif
+
 static bool UpdateFiles(std::span<const TodoList::UpdateOp> to_update,
                         const std::string& install_base_path, const std::string& temp_path)
 {
@@ -519,8 +538,16 @@ static bool UpdateFiles(std::span<const TodoList::UpdateOp> to_update,
     }
 
 #ifndef _WIN32
-    if (permission.has_value() && chmod(path.c_str(), permission.value()) != 0)
+    if (permission.has_value())
+    {
+      if (chmod(path.c_str(), permission.value()) != 0)
+        return false;
+    }
+    else if (LooksLikeProgram(path) && chmod(path.c_str(), 0755) != 0)
+    {
+      LogToFile("Could not make %s executable.\n", op.filename.c_str());
       return false;
+    }
 #endif
   }
   return true;
