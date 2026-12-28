@@ -56,6 +56,24 @@ constexpr std::array<std::pair<u8, std::string_view>, 39> CHARACTER_NAMES{{
     {33, "Ike"},         {34, "ROB"},        {36, "Jigglypuff"},    {40, "ToonLink"},
     {43, "Wolf"},        {45, "Snake"},      {46, "Sonic"},
 }};
+// The match server's REPLAY_CHARACTER_NAMES (Tools/subspace-server/subspace-server.py), where they
+// differ from CHARACTER_NAMES.
+constexpr std::array<std::pair<u8, std::string_view>, 13> SHOWN_NAMES{{
+    {1, "Donkey Kong"},      {9, "Captain Falcon"},   {15, "Ice Climbers"},
+    {17, "Mr. Game & Watch"}, {21, "Meta Knight"},    {23, "Zero Suit Samus"},
+    {26, "Diddy Kong"},      {28, "Pokemon Trainer"}, {29, "Pokemon Trainer"},
+    {30, "Pokemon Trainer"}, {31, "King Dedede"},     {34, "R.O.B."},
+    {40, "Toon Link"},
+}};
+// The game's own table of colours (0x80455458 of Rev 2): six for every other fighter. It is what
+// decides, not the disc's pictures: Jigglypuff has five colours and six pictures.
+constexpr int COSTUMES = 6;
+constexpr std::array<std::pair<int, int>, 9> OTHER_COSTUMES{{
+    {7, 4},                                // Pikachu
+    {27, 5}, {28, 5}, {29, 5}, {30, 5},    // the trainer and his three Pokemon
+    {32, 5}, {36, 5}, {46, 5},             // Lucario, Jigglypuff, Sonic
+    {37, 12},                              // Wario
+}};
 constexpr std::array<StageEntry, 41> STAGES{{
     {0x01, 1}, {0x02, 2}, {0x03, 3}, {0x04, 4}, {0x05, 5}, {0x06, 6},
     {0x07, 7}, {0x08, 8}, {0x09, 9}, {0x33, 10}, {0x0B, 11}, {0x0C, 12},
@@ -255,6 +273,30 @@ std::string CharacterName(int character)
     }
   }
   return {};
+}
+
+std::string FighterName(int character)
+{
+  std::string name = CharacterName(character);
+  if (name.empty())
+    return name;
+  const int icon = IconNumber(character);
+  for (const auto& [number, shown] : SHOWN_NAMES)
+  {
+    if (number == icon)
+      return std::string(shown);
+  }
+  return name;
+}
+
+int CostumeCount(int icon)
+{
+  for (const auto& [number, costumes] : OTHER_COSTUMES)
+  {
+    if (number == icon)
+      return costumes;
+  }
+  return COSTUMES;
 }
 
 int BodyCharacter(const std::vector<u8>& body, int port)

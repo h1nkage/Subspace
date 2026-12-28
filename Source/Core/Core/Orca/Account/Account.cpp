@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -13,6 +14,7 @@
 
 #include "Common/HttpRequest.h"
 #include "Common/Logging/Log.h"
+#include "Common/StringUtil.h"
 #include "Core/Orca/Account/SessionStore.h"
 #include "Core/Orca/Account/Social.h"
 #include "Core/Orca/SafeJson.h"
@@ -26,8 +28,6 @@ namespace Orca::Account
 {
 namespace
 {
-constexpr size_t NAME_MIN = 2;
-constexpr size_t NAME_MAX = 20;
 // A guest's name that exists already may have 24 (the rule until 2026-12-25); a new one has 20, as
 // a registered one.
 constexpr size_t GUEST_NAME_MAX = 24;
@@ -46,8 +46,14 @@ constexpr s64 UNSUPPORTED_RECHECK_MS = 60'000;
 // ... and one with accounts is asked again after this long (review C3).
 constexpr s64 SUPPORTED_RECHECK_MS = 60'000;
 
-constexpr std::string_view RESERVED[] = {"admin",  "mod",      "moderator", "server",
-                                         "system", "subspace", "guest",     "player"};
+// The letters with accents a new name may have, from and to (the server's ACCOUNT_NAME_PATTERN).
+constexpr std::pair<char16_t, char16_t> ACCENTED[] = {
+    {0xC0, 0xC5},     {0xC7, 0xCF},     {0xD1, 0xD6},     {0xD8, 0xDD},     {0xE0, 0xE5},
+    {0xE7, 0xEF},     {0xF1, 0xF6},     {0xF8, 0xFD},     {0xFF, 0x130},    {0x134, 0x137},
+    {0x139, 0x13E},   {0x141, 0x148},   {0x14C, 0x151},   {0x154, 0x17E},   {0x1A0, 0x1A1},
+    {0x1AF, 0x1B0},   {0x1CD, 0x1DC},   {0x1DE, 0x1E1},   {0x1E6, 0x1ED},
+    {0x1F0, 0x1F0},   {0x1F4, 0x1F5},   {0x1F8, 0x1FB},   {0x1FE, 0x21B},   {0x21E, 0x21F},
+    {0x226, 0x233},   {0x1E00, 0x1E99}, {0x1EA0, 0x1EF9}};
 
 bool IsDigit(char c)
 {
@@ -292,46 +298,16 @@ bool ContainsNoCase(std::string_view text, std::string_view part)
 
 // ---------------------------------------------------------------------------------------------
 
-std::string IdKey(std::string_view name)
-{
-  // The server's rule (review C1): a name with a letter or digit that is not ASCII has no key,
-  // so it is never taken for the ASCII letters it also holds ("Ünal" is not "Nal"). Here every
-  // byte that is not ASCII counts as such a letter; the server decides in the end.
-  if (std::any_of(name.begin(), name.end(), [](char c) { return static_cast<u8>(c) >= 0x80; }))
-    return {};
-  std::string key;
-  key.reserve(name.size());
-  for (const char c : name)
-  {
-    if (IsLetter(c) || IsDigit(c))
-      key.push_back(Detail::LowerAscii(c));
-  }
-  return key;
-}
-
 bool ValidName(std::string_view name)
 {
-  if (name.size() < NAME_MIN || name.size() > NAME_MAX)
+  if (!ValidNewGuestName(name))
     return false;
-  const auto allowed = [](char c) {
-    return IsLetter(c) || IsDigit(c) || c == ' ' || c == '_' || c == '-' || c == '.';
-  };
-  if (!std::all_of(name.begin(), name.end(), allowed))
-    return false;
-  const auto edge = [](char c) { return IsLetter(c) || IsDigit(c); };
-  if (!edge(name.front()) || !edge(name.back()))
-    return false;
-  const std::string key = IdKey(name);
-  if (key.size() < NAME_MIN)
-    return false;
-  // Not a reserved word (the server's rule). A look-alike of one ("adm1n") is a name like any
-  // other: the owner allows look-alike names.
-  for (const std::string_view word : RESERVED)
-  {
-    if (key == word)
-      return false;
-  }
-  return true;
+  const std::u16string text = UTF8ToUTF16(name);
+  return std::all_of(text.begin(), text.end(), [](char16_t c) {
+    return (c < 0x80 && (IsLetter(static_cast<char>(c)) || IsDigit(static_cast<char>(c)))) ||
+           std::any_of(std::begin(ACCENTED), std::end(ACCENTED),
+                       [c](const auto& range) { return c >= range.first && c <= range.second; });
+  });
 }
 
 bool ValidGuestName(std::string_view name)
@@ -630,13 +606,9 @@ Result Client::SignIn(const char* path, const std::string& name, const std::stri
     return UnsafeSite();
   // Entering is choosing a name: a new one, of 20 at most. (A name of 21 to 24 kept from before
   // is not entered again; it goes on playing as it is.)
-  if (registering ? !ValidName(name) : !ValidNewGuestName(name))
-  {
-    return MadeHere("bad-name",
-                 registering ? "A name with a password has 2 to 20 letters, digits, spaces or "
-                               "_ - . and starts and ends with a letter or a digit." :
-                               "A name has 1 to 20 characters.");
-  }
+  // Which letters it may have is the server's to say: a name of before may have others.
+  if (!ValidNewGuestName(name))
+    return MadeHere("bad-name", "A name has 1 to 20 characters.");
   if ((registering || !password.empty()) && !ValidPassword(password))
     return MadeHere("bad-password", "A password has 5 to 128 characters.");
 
@@ -651,10 +623,6 @@ Result Client::SignIn(const char* path, const std::string& name, const std::stri
     Detail::AppendQuoted(&body, password);
   }
   body += '}';
-
-  // Another session of this launcher ends first: no token is left alive on the server.
-  if (SignedIn())
-    SignOut();
 
   std::string answer;
   Result result = Call("POST", path, std::move(body), false, &answer);
@@ -682,6 +650,10 @@ Result Client::SignIn(const char* path, const std::string& name, const std::stri
                    path);
     return BadAnswer(result.status);
   }
+  // Another session of this launcher ends now: no token is left alive on the server. After a
+  // refusal above it goes on as it was.
+  if (SignedIn())
+    SignOut();
   Keep(said, registered ? token : std::string());
   Wipe(&token);
   {

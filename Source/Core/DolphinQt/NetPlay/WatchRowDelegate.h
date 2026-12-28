@@ -30,12 +30,18 @@ public:
   // Does nothing while it reads or after it has them, so it may be called at every opening.
   void Load();
   bool Ready() const { return m_ready; }
+  // Being read, and not looked for in vain before: what stands in for them can wait a moment.
+  bool FirstLoading() const { return m_loading && !m_said; }
   // `character`, `stage`: a replay header's numbers, as the list has them. Empty when there is none.
   QPixmap Face(int character);
   QPixmap Stage(int stage);
+  // The small face, 32x32, in one of the fighter's colours (the Ladder window).
+  QPixmap Stock(int character, int colour);
 
 signals:
   void Loaded();
+  // There are none for now (a later Load looks again).
+  void NotLoaded();
 
 private:
   void Done(bool found, bool loaded);
@@ -45,6 +51,8 @@ private:
   bool m_said = false;
   std::map<int, QPixmap> m_faces;
   std::map<int, QPixmap> m_stages;
+  // By the picture's number.
+  std::map<int, QPixmap> m_stocks;
 };
 
 // One game of the Spectate window's list: a panel with the stage's picture, each player's portrait

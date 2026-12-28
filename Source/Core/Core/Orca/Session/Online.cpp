@@ -346,8 +346,19 @@ void StartLocked(Net::RoomOptions options)
     Common::ToLower(&game);
     options.mode = "orca-" + game;
   }
-  if (!Env("ORCA_NAME").empty())
-    options.player_name = Env("ORCA_NAME").substr(0, 32);
+  if (std::string name = Env("ORCA_NAME"); !name.empty())
+  {
+    // 24 characters of up to 4 bytes; never cut inside of one.
+    constexpr size_t MOST_BYTES = 96;
+    if (name.size() > MOST_BYTES)
+    {
+      size_t end = MOST_BYTES;
+      while (end > 0 && (static_cast<u8>(name[end]) & 0xC0) == 0x80)
+        --end;
+      name.resize(end);
+    }
+    options.player_name = std::move(name);
+  }
   if (options.joining || options.join_if_taken)
   {
     options.controls = Events::OwnControls();

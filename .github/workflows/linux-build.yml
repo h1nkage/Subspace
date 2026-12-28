@@ -1,0 +1,189 @@
+# Copyright 2026 Hinkage
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Subspace for Linux (x86-64): launcher and game program in one folder, as a tar.gz.
+# Not the base's linux-x64-build.yml (game program alone, for the base's own desktop app).
+name: Linux build
+
+run-name: "Linux ${{ inputs.ref || github.event.release.tag_name || github.ref_name }}"
+
+on:
+  # A published release builds its own tag and gets the tar.gz attached, with nobody doing anything.
+  release:
+    types: [published]
+  # Branch linux only: every push builds, so a fix needs no click. Not for main.
+  push:
+    branches: [linux]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag, branch or commit to build (for a release: Subspace-X.Y.Z)"
+        required: true
+        default: main
+
+# write: the last step attaches the tar.gz to the release of the tag that was built.
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-${{ inputs.ref || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # 22.04: glibc 2.35, so the result runs on Ubuntu 22.04, Debian 12, SteamOS 3 and newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_VERSION: 6.8.3 # the Windows build's version
+      CC: gcc-12
+      CXX: g++-12
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.ref || github.event.release.tag_name }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Submodules
+        run: |
+          for m in $(git config -f .gitmodules --get-regexp '\.path$' | awk '{print $2}'); do
+            case "$m" in Externals/Qt|Externals/FFmpeg-bin) continue ;; esac
+            git submodule update --init --recursive --depth 1 -- "$m" || git submodule update --init --recursive -- "$m"
+          done
+          test -z "$(git status --porcelain --untracked-files=no)" || { git status --short | head; exit 1; }
+          echo "VERSION=$(git describe --tags --always | sed -E 's/-g[0-9a-f]+$//; s/-0$//')" >> "$GITHUB_ENV"
+
+      - name: Packages and Qt
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            ninja-build pkg-config patchelf gettext gcc-12 g++-12 \
+            libx11-dev libxi-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxss-dev \
+            libegl-dev libgl-dev libvulkan-dev libwayland-dev libxkbcommon-dev libdbus-1-dev \
+            libpulse-dev libasound2-dev libudev-dev libevdev-dev libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-util1 libxcb-xinerama0 libxcb-shape0 libxcb-xkb1
+          cmake --version | head -1
+          pipx install aqtinstall
+          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$RUNNER_TEMP/Qt"
+          echo "QT_DIR=$RUNNER_TEMP/Qt/$QT_VERSION/gcc_64" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          # No BlueZ: libbluetooth is not on every desktop. Controllers come through SDL and evdev.
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$QT_DIR" \
+            -DENABLE_QT=ON -DENABLE_NOGUI=ON \
+            -DUSE_SYSTEM_LIBS=OFF \
+            -DENABLE_VULKAN=ON -DENCODE_FRAMEDUMPS=OFF -DENABLE_LLVM=OFF \
+            -DENABLE_ANALYTICS=OFF -DENABLE_AUTOUPDATE=OFF -DUSE_DISCORD_PRESENCE=OFF \
+            -DUSE_RETRO_ACHIEVEMENTS=OFF -DUSE_MGBA=OFF -DUSE_UPNP=OFF \
+            -DENABLE_BLUEZ=OFF \
+            -DENABLE_CLI_TOOL=OFF -DENABLE_TESTS=OFF
+
+      - name: Build
+        # -k 0: keep going past a failing file, so one run lists every error.
+        run: cmake --build build --target dolphin-emu dolphin-nogui --parallel -- -k 0
+
+      - name: Package
+        run: |
+          BIN=build/Binaries
+          [ -x "$BIN/dolphin-emu" ] || { echo "no launcher"; ls "$BIN"; exit 1; }
+          [ -x "$BIN/dolphin-emu-nogui" ] || { echo "no game program"; ls "$BIN"; exit 1; }
+          STAGE="$RUNNER_TEMP/stage/Subspace"
+          mkdir -p "$STAGE/lib" "$STAGE/plugins"
+          install -m 755 "$BIN/dolphin-emu" "$STAGE/Subspace"
+          install -m 755 "$BIN/dolphin-emu-nogui" "$STAGE/dolphin-emu-nogui"
+          strip --strip-unneeded "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui"
+          # Real files, no links: the build links Sys and the licences to the source tree.
+          cp -RL Data/Sys "$STAGE/Sys"
+          cp -R Games "$STAGE/Games"
+          cp -R LICENSES "$STAGE/Licenses"
+          cp COPYING "$STAGE/COPYING"
+          touch "$STAGE/portable.txt"
+
+          # Qt travels with the program: its plugins, then every Qt library (ICU included) that
+          # the two programs or a plugin load.
+          for d in platforms xcbglintegrations imageformats iconengines platforminputcontexts \
+                   platformthemes wayland-decoration-client wayland-graphics-integration-client \
+                   wayland-shell-integration; do
+            [ -d "$QT_DIR/plugins/$d" ] && cp -R "$QT_DIR/plugins/$d" "$STAGE/plugins/$d"
+          done
+          # The GTK theme plugin needs GTK 3; without it Qt falls back by itself.
+          rm -f "$STAGE/plugins/platformthemes/libqgtk3.so"
+          export LD_LIBRARY_PATH="$QT_DIR/lib"
+          { ldd "$BIN/dolphin-emu" "$BIN/dolphin-emu-nogui"; find "$STAGE/plugins" -name '*.so' -exec ldd {} + ; } |
+            awk -v q="$QT_DIR/lib/" 'index($3, q) == 1 {print $3}' | sort -u > "$RUNNER_TEMP/qtlibs"
+          # A second pass: what those libraries load themselves.
+          xargs -r ldd < "$RUNNER_TEMP/qtlibs" |
+            awk -v q="$QT_DIR/lib/" 'index($3, q) == 1 {print $3}' | sort -u >> "$RUNNER_TEMP/qtlibs"
+          sort -u "$RUNNER_TEMP/qtlibs" | while read -r lib; do cp -L "$lib" "$STAGE/lib/"; done
+          unset LD_LIBRARY_PATH
+          # Small X11 helper libraries Qt's xcb plugin needs and many desktops lack.
+          for lib in libxcb-cursor.so.0 libxcb-icccm.so.4 libxcb-image.so.0 libxcb-keysyms.so.1 \
+                     libxcb-render-util.so.0 libxcb-util.so.1 libxkbcommon-x11.so.0; do
+            cp -L "/usr/lib/x86_64-linux-gnu/$lib" "$STAGE/lib/"
+          done
+          printf '[Paths]\nPrefix = .\nPlugins = plugins\n' > "$STAGE/qt.conf"
+          patchelf --set-rpath '$ORIGIN/lib' "$STAGE/Subspace"
+          patchelf --set-rpath '$ORIGIN/lib' "$STAGE/dolphin-emu-nogui"
+          [ -z "$(find "$STAGE" -type l)" ] || { echo "a link is left in the package"; find "$STAGE" -type l; exit 1; }
+
+          # Checks. Nothing may be missing for the two programs or the X11 plugin, and nothing may
+          # still point into the build machine's Qt.
+          for f in "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui" "$STAGE/plugins/platforms/libqxcb.so"; do
+            echo "== $f"; ldd "$f" | tee "$RUNNER_TEMP/ldd.txt" | grep -v -E '/lib/x86_64-linux-gnu/|/lib64/|linux-vdso' || true
+            ! grep -q 'not found' "$RUNNER_TEMP/ldd.txt" || { echo "$f misses a library"; exit 1; }
+            ! grep -qF "$QT_DIR" "$RUNNER_TEMP/ldd.txt" || { echo "$f loads Qt from the build machine"; exit 1; }
+          done
+          for f in "$STAGE/Subspace" "$STAGE/dolphin-emu-nogui"; do
+            echo "$f needs glibc $(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
+          done
+          # Do they start at all? (No window and no disc here, so only the version line.)
+          mv "$RUNNER_TEMP/Qt" "$RUNNER_TEMP/Qt-hidden"
+          ( cd "$STAGE" && timeout 60 ./dolphin-emu-nogui --version ) || echo "::warning::the game program did not print its version"
+          ( cd "$STAGE" && QT_QPA_PLATFORM=offscreen timeout 60 ./Subspace --version ) || echo "::warning::the launcher did not print its version"
+          mv "$RUNNER_TEMP/Qt-hidden" "$RUNNER_TEMP/Qt"
+          rm -rf "$STAGE/User"
+
+          TAR="$RUNNER_TEMP/$VERSION-linux-x64.tar.gz"
+          tar -C "$RUNNER_TEMP/stage" --owner=0 --group=0 -czf "$TAR" Subspace
+          ( cd "$RUNNER_TEMP" && sha256sum "$(basename "$TAR")" | tee SHA256SUMS )
+          stat -c '%s bytes' "$TAR"
+          echo "TAR=$TAR" >> "$GITHUB_ENV"
+
+      - name: Upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.VERSION }}-linux-x64
+          path: |
+            ${{ env.TAR }}
+            ${{ runner.temp }}/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+      # A published release, or a run started by hand for a tag that has a release, puts the tar.gz
+      # on that release. One that is already there is left alone. Branch builds only keep the artifact.
+      - name: Attach to the release
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ inputs.ref || github.event.release.tag_name }}
+        run: |
+          if ! gh release view "$REF" >/dev/null 2>&1; then
+            echo "::notice::no release named $REF: the tar.gz is an artifact only"; exit 0
+          fi
+          NAME=$(basename "$TAR")
+          if gh release view "$REF" --json assets --jq '.assets[].name' | grep -qxF "$NAME"; then
+            echo "::notice::$NAME is already on release $REF: left as it is"; exit 0
+          fi
+          gh release upload "$REF" "$TAR"
+          echo "::notice::$NAME attached to release $REF"

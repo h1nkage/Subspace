@@ -87,7 +87,7 @@ int PadMappingDialog::exec()
   for (const auto& player : m_players)
   {
     players.append(
-        QStringLiteral("%1 (%2)").arg(QString::fromStdString(player.name)).arg(player.pid));
+        QStringLiteral("%1 (%2)").arg(QString::fromStdString(player.name), QString::number(player.pid)));
   }
 
   for (auto& combo_group : {m_gc_boxes, m_wii_boxes})

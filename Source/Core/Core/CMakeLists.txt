@@ -688,6 +688,8 @@ add_library(core
   Orca/UX/RankedSteps.h
   Orca/Games/Brawl/Relabel.cpp
   Orca/Games/Brawl/Relabel.h
+  Orca/Games/Brawl/LadderList.cpp
+  Orca/Games/Brawl/LadderList.h
   Orca/Games/Brawl/ReplayArt.cpp
   Orca/Games/Brawl/ReplayArt.h
   Orca/Games/Brawl/ReplayCapture.cpp

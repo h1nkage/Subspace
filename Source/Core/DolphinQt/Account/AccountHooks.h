@@ -111,8 +111,11 @@ public:
   void SignOut();
   // A name that can be registered (the server decides in the end).
   static bool ValidName(const QString& name);
-  // A name as it may be shown: the letters a registered name can have, at most NAME_MOST.
+  // A name as the server gave it, to show and to ask the server about: whole, whatever letters and
+  // signs it has. It is plain text: where a text may be read as HTML, escape it.
   static QString Shown(const QString& name);
+  // The first `most` characters. An emoji is one character, and is never cut in half.
+  static QString FirstCharacters(const QString& text, int most);
 
   // ---- The avatar (the owner, 2026-12-25).
   // This player's own: the account's as the server keeps it, when signed in to a server that
@@ -198,7 +201,8 @@ signals:
   void FriendsChanged();
   void FriendWatchIdsChanged(const QSet<QString>& ids);
   // The answer to Enter, Register and SignOut. `error` is a sentence for the player.
-  void EnterDone(bool ok, const QString& error);
+  // `has_password`: refused because the name is registered and its password was missing or wrong.
+  void EnterDone(bool ok, const QString& error, bool has_password = false, bool taken = false);
   void SocialDone(const QString& what, const QString& name, bool ok, const QString& error);
   void SearchDone(const QString& text, const QStringList& names, bool more, const QString& error);
   // A line about the friends list or an invitation, for the windows that show the list.

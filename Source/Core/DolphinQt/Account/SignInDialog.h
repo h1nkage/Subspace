@@ -8,13 +8,15 @@
 #include "DolphinQt/Account/AccountLook.h"
 
 class QAction;
+class QFormLayout;
 class QLabel;
 class QLineEdit;
 
 // The window with the name field (owner's layout, review F6). Three uses:
 //   First:    the first press of With Anyone or With Friends (AccountHooks::AskName). A name only;
 //             no password is asked for.
-//   Name:     "Change name". A name; the password row is for a name that has one (that signs in).
+//   Name:     "Change name". A name; the password row comes for a name that has one (that signs
+//             in), and goes when another name is typed.
 //   Register: adds a password to the name (typed twice).
 // A password is typed here and nowhere else; it is never stored and never logged.
 class SignInDialog final : public AccountLook::Window
@@ -36,12 +38,17 @@ public:
 
 private:
   void Try();
-  void Done(bool ok, const QString& error);
+  void Done(bool ok, const QString& error, bool has_password, bool taken);
+  void NameEdited();
   void Update();
   void Say(const QString& text);
   void Fit();
 
   QLabel* m_words;
+  QLabel* m_taken;
+  QLabel* m_taken_hint;
+  QLabel* m_taken_name;
+  QFormLayout* m_form;
   QLineEdit* m_name;
   QLineEdit* m_password;
   QLineEdit* m_repeat;
@@ -51,8 +58,10 @@ private:
   QAction* m_ok;
   QAction* m_close;
   Mode m_mode = Mode::Name;
-  // The password row is shown: always to register; for a name once the server said it has one,
-  // or at once when the player is changing the name.
+  // The password row is shown: always to register; for a name once the server said it has one.
   bool m_ask_password = false;
+  // The name it said that of.
+  QString m_password_name;
   bool m_waiting = false;
+  bool m_taken_here = false;
 };

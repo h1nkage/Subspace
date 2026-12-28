@@ -28,6 +28,7 @@
 #include "Common/StringUtil.h"
 
 #include "Core/Boot/Boot.h"
+#include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/DolphinAnalytics.h"
@@ -235,6 +236,13 @@ int main(int argc, char* argv[])
   {
     NOTICE_LOG_FMT(COMMON, "Replay file from Windows: the folders' lock is {}",
                    replay_lock->Held() ? "held" : "not held");
+  }
+  if (!opens_replay && !Config::Get(Config::GFX_SUBSPACE_HIRES_TEXTURES_TURNED_ON))
+  {
+    Config::SetBase(Config::GFX_HIRES_TEXTURES, true);
+    Config::SetBase(Config::GFX_SUBSPACE_HIRES_TEXTURES_TURNED_ON, true);
+    Config::Save();
+    NOTICE_LOG_FMT(COMMON, "Load Custom Textures turned on once for this update");
   }
   ReplayLaunch::LinkReplayFiles();
   Resources::Init();

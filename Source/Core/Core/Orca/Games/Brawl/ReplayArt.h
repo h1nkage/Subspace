@@ -32,7 +32,12 @@ constexpr int STAGE_ART_H = STAGE_ART_PREVIEWS ? 176 : 88;
 bool Load(const std::string& disc_path);
 // The picture of a stage by its number in the replay list (ReplayInfo::StageFrame).
 std::optional<Image> Stage(int frame);
+// A fighter's small face in one of his colours. A colour he does not have (ReplayInfo::CostumeCount),
+// or one the disc has no picture for, gives his first one.
 std::optional<Image> Stock(int number, int colour);
+// The NNN of that picture's name, InfStc.NNN. The numbers of two fighters can follow each other, so a
+// colour too many would be another fighter's picture.
+int StockPictureNumber(int number, int colour);
 std::optional<Image> PortStock(int index);
 // The wide face Brawl's own replay list shows; one per character, no colours. A number below zero,
 // or one the disc has no face for, gives the disc's "no entry" plate.

@@ -4465,7 +4465,7 @@ bool SetPending(const std::string& path, std::string* error)
   }
   else
   {
-    s_name = std::filesystem::path(path).filename().string();
+    s_name = PathToString(StringToPath(path).filename());
     s_clip_stem = PathToString(StringToPath(path).stem());
   }
   s_video_info = std::move(video_info);

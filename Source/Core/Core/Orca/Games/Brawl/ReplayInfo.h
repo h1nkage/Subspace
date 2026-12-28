@@ -60,6 +60,11 @@ Info FromBody(const std::vector<u8>& body);
 s64 SecondsSince2000(u64 os_time);
 int IconNumber(int character);
 std::string CharacterName(int character);
+// The name to show to people ("Mr. Game & Watch"), as on the match server's pages; empty for a
+// number that is no fighter. The trainer's three Pokemon are all "Pokemon Trainer".
+std::string FighterName(int character);
+// How many costumes the fighter with this icon number has: a colour is from 0 to one less.
+int CostumeCount(int icon);
 int BodyCharacter(const std::vector<u8>& body, int port);
 // A stage made in the Stage Builder: Brawl has one stage id for all of them (STGEDIT), and its
 // replay list one picture, MenCollReplaySt.60 (owner, 2026-12-25).
