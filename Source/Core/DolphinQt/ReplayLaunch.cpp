@@ -220,6 +220,69 @@ void LinkReplayFiles()
 #endif
 }
 
+void LinkWatchLinks(bool usual_start)
+{
+#ifdef _WIN32
+  const std::wstring classes = L"Software\\Classes\\";
+  const std::wstring scheme_key = classes + L"subspace";
+  const std::wstring command_key = scheme_key + L"\\shell\\open\\command";
+  const std::wstring exe = UTF8ToWString(File::GetExePath());
+  if (exe.empty())
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links: this build's exe path is unknown; left alone");
+    return;
+  }
+  const auto same_file = [](const std::wstring& a, const std::wstring& b) {
+    std::error_code ec;
+    return !a.empty() && !b.empty() &&
+           std::filesystem::equivalent(std::filesystem::path(a), std::filesystem::path(b), ec) &&
+           !ec;
+  };
+  const std::wstring wanted = L"\"" + exe + L"\" \"%1\"";
+  const std::optional<std::wstring> command = ReadDefault(command_key);
+  const std::wstring owner = command ? CommandExe(*command) : std::wstring();
+  if (command && *command == wanted)
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links already open with this build, {}", File::GetExePath());
+    return;
+  }
+  // A launcher that was given a user folder of its own is a test or a special start: it takes
+  // no links.
+  if (!usual_start)
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links left alone ({}): started with a user folder of its own",
+                   owner.empty() ? std::string("no program set") : WStringToUTF8(owner));
+    return;
+  }
+  // Another build that is still there keeps the links, unless replay files open with this one:
+  // LinkReplayFiles has settled which build is the newest.
+  std::error_code ec;
+  const bool owner_there =
+      !owner.empty() && std::filesystem::exists(std::filesystem::path(owner), ec);
+  const std::optional<std::wstring> replay_command =
+      ReadDefault(classes + PROG_ID + L"\\shell\\open\\command");
+  const bool replays_are_ours = replay_command && same_file(CommandExe(*replay_command), exe);
+  if (owner_there && !same_file(owner, exe) && !replays_are_ours)
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links stay with {}; replay files do not open with this build, {}",
+                   WStringToUTF8(owner), File::GetExePath());
+    return;
+  }
+  // The empty "URL Protocol" value is what makes the key a link type.
+  const wchar_t empty[] = L"";
+  const bool ok = WriteDefault(scheme_key, L"URL:Subspace") &&
+                  RegSetKeyValueW(HKEY_CURRENT_USER, scheme_key.c_str(), L"URL Protocol", REG_SZ,
+                                  empty, sizeof(empty)) == ERROR_SUCCESS &&
+                  WriteDefault(scheme_key + L"\\DefaultIcon", L"\"" + exe + L"\",0") &&
+                  WriteDefault(command_key, wanted);
+  NOTICE_LOG_FMT(COMMON, "Watch links (subspace://) {} {}; before: {}",
+                 ok ? "now open with" : "could NOT be set to open with", File::GetExePath(),
+                 owner.empty() ? std::string("nothing") : WStringToUTF8(owner));
+#else
+  static_cast<void>(usual_start);
+#endif
+}
+
 bool IsReplayPath(const std::string& path)
 {
   std::string ext = PathToString(StringToPath(path).extension());

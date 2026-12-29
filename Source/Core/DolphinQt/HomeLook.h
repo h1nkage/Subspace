@@ -19,6 +19,7 @@
 #include <QWidget>
 
 #include "Core/Orca/Games/Brawl/ReplayArt.h"
+#include "Core/Orca/NameFit.h"
 
 class QEvent;
 class QImage;
@@ -250,7 +251,7 @@ struct CellPlayer
   bool bold = true;
   // "vs." stands before this player (never before the first); otherwise a gap: a team mate.
   bool versus = true;
-  // Written after the stocks (a replay's percent and edge grabs), and its short form.
+  // Written after the stocks (a replay's percent and ledge grabs), and its short form.
   QString note;
   QString note_short;
 };
@@ -267,6 +268,23 @@ QFont CellNameFont(const QFont& font);
 // three dots ("verylong..."), as few letters as needed but never fewer than one.
 QString CutName(const QString& name, const QFontMetrics& metrics, int room);
 
+// The room every column of a list keeps for what stands under a name, whether a player has it or
+// not: three stocks (the width of the widest), and the longest usual note and its short form.
+struct CellReserve
+{
+  int stock_width = CELL_STOCK;
+  QString note;
+  QString note_short;
+};
+
+// The columns of a list whose rows have a line of stocks: player i of every row stands in column
+// i. The widths are those of the widest name (or reserve) in `rows`, the gaps are all alike, and
+// `room` is the width the rows have for their players. For PaintCellPlayers.
+Orca::NameFit::Columns CellPlayersColumns(const QFont& font,
+                                          const std::vector<std::vector<CellPlayer>>& rows,
+                                          const QString& versus, const CellReserve& reserve,
+                                          int room);
+
 // The players between `left` and `right`, always in ONE line: each one's portrait over the name,
 // `versus` between them on the names' line. With `stock_row` the stocks left stand under the
 // names, each at its picture's own size, their bottoms on one line, in a row `stock_line` high.
@@ -277,9 +295,12 @@ QString CutName(const QString& name, const QFontMetrics& metrics, int room);
 // Orca::NameFit::GAP_MOST, and are at their smallest when a name is cut (Orca::NameFit::Gaps).
 // With `stock_row` each player's note stands beside the stocks: every note whole, or every one in
 // its short form, or none, so that no name is ever cut for them.
+// `columns`: the list's (CellPlayersColumns), so that the players of all its rows stand under each
+// other; without it the row is laid out for itself alone.
 void PaintCellPlayers(QPainter* painter, const Cell& cell, const QFont& font, double left,
                       double right, const std::vector<CellPlayer>& players, const QString& versus,
-                      bool stock_row = false, int stock_line = CELL_STOCK);
+                      bool stock_row = false, int stock_line = CELL_STOCK,
+                      const Orca::NameFit::Columns* columns = nullptr);
 
 // The least height of a row whose cell holds the stage's picture, `fact_lines` lines of facts and
 // the players. `metrics`: of the cell's font (the facts').

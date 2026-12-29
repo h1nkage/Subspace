@@ -97,6 +97,12 @@ public:
   bool eventFilter(QObject* object, QEvent* event) override;
   QMenu* createPopupMenu() override;
 
+  // A clicked subspace://watch/<id> link (DolphinQt/WatchLink.h): the Spectate window opens and
+  // watches that game of the server's list.
+  void WatchLinked(const std::string& id);
+
+protected:
+  bool nativeEvent(const QByteArray& event_type, void* message, qintptr* result) override;
 
 signals:
   void ReadOnlyModeChanged(bool read_only);
