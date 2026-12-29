@@ -10,6 +10,12 @@
 #include <windows.h>
 #endif
 
+#ifndef _WIN32
+#include <optional>
+#include <string>
+#include <vector>
+#endif
+
 #ifdef __linux__
 #include <cstdlib>
 #endif
@@ -19,6 +25,7 @@
 #include <QApplication>
 #include <QObject>
 #include <QPushButton>
+#include <QTimer>
 #include <QWidget>
 
 #include "Common/Config/Config.h"
@@ -50,6 +57,10 @@
 #include "DolphinQt/QtUtils/SetWindowDecorations.h"
 #endif
 #include "DolphinQt/Resources.h"
+#include "DolphinQt/WatchLink.h"
+#ifndef _WIN32
+#include "DolphinQt/WatchLinkReceiver.h"
+#endif
 #include "DolphinQt/Settings.h"
 #include "DolphinQt/Translation.h"
 #include "DolphinQt/Updater.h"
@@ -210,6 +221,26 @@ int main(int argc, char* argv[])
   if (const std::optional<int> save_name_result = SaveNameDialog::Run(app.arguments()))
     return *save_name_result;
 
+#ifndef _WIN32
+  // From here on: on Mac a clicked link can come before there is a main window.
+  WatchLinkReceiver watch_link_receiver(&app);
+#endif
+
+  // A clicked subspace:// link (DolphinQt/WatchLink.h). The link came from a web page: it is
+  // never read as an option or as a file, and neither is anything behind it on the command line
+  // (what stands before it is the registered command's own). A launcher that runs already gets
+  // the game; otherwise this one starts as usual and opens its Spectate window with it.
+  std::optional<std::string> linked_watch;
+  for (int i = 1; i < argc; ++i)
+  {
+    if (!WatchLink::IsLink(argv[i]))
+      continue;
+    linked_watch = WatchLink::Parse(argv[i]);
+    argc = i;
+  }
+  if (linked_watch && WatchLink::GiveToRunningLauncher(*linked_watch))
+    return 0;
+
   auto parser = CommandLineParse::CreateParser(CommandLineParse::ParserOptions::IncludeGUIOptions);
   const optparse::Values& options = CommandLineParse::ParseArguments(parser.get(), argc, argv);
   const std::vector<std::string> args = parser->args();
@@ -245,6 +276,7 @@ int main(int argc, char* argv[])
     NOTICE_LOG_FMT(COMMON, "Load Custom Textures turned on once for this update");
   }
   ReplayLaunch::LinkReplayFiles();
+  ReplayLaunch::LinkWatchLinks(!options.is_set("user"));
   Resources::Init();
   Settings::Instance().SetBatchModeEnabled(options.is_set("batch"));
 
@@ -407,7 +439,17 @@ int main(int argc, char* argv[])
       updater->start();
     }
 
+    if (linked_watch)
+      QTimer::singleShot(0, &win, [&win, id = *linked_watch] { win.WatchLinked(id); });
+#ifndef _WIN32
+    watch_link_receiver.SetHandler([&win](const std::string& id) { win.WatchLinked(id); });
+#endif
+
     retval = app.exec();
+
+#ifndef _WIN32
+    watch_link_receiver.SetHandler({});
+#endif
   }
 
   // Its end writes the settings: again by one at a time.

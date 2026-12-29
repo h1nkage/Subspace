@@ -149,6 +149,7 @@
 #include "DolphinQt/ReplayLaunch.h"
 #include "DolphinQt/ResourcePackManager.h"
 #include "DolphinQt/Resources.h"
+#include "DolphinQt/WatchLink.h"
 #include "DolphinQt/RiivolutionBootWidget.h"
 #include "DolphinQt/SearchBar.h"
 #include "DolphinQt/Settings.h"
@@ -1709,6 +1710,30 @@ void MainWindow::ShowWatchDialog()
   m_watch_dialog->show();
   m_watch_dialog->raise();
   m_watch_dialog->activateWindow();
+}
+
+void MainWindow::WatchLinked(const std::string& id)
+{
+  NOTICE_LOG_FMT(COMMON, "Watch link: {}", id);
+  // The Spectate window is hidden with a minimized main window.
+  if (isMinimized())
+    showNormal();
+  ShowWatchDialog();
+  m_watch_dialog->WatchLinked(id);
+}
+
+bool MainWindow::nativeEvent(const QByteArray& event_type, void* message, qintptr* result)
+{
+  long long answer = 0;
+  if (const std::optional<std::string> id = WatchLink::FromNativeMessage(message, &answer))
+  {
+    if (result)
+      *result = static_cast<qintptr>(answer);
+    // After the sender has its answer: a box that waits for the user must not keep it waiting.
+    QTimer::singleShot(0, this, [this, id = *id] { WatchLinked(id); });
+    return true;
+  }
+  return QMainWindow::nativeEvent(event_type, message, result);
 }
 
 void MainWindow::ShowNetPlayBrowser()

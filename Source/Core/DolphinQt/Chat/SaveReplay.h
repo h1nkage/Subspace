@@ -190,9 +190,12 @@ public:
   // The newest ended game.
   SaveReplay* Current() const { return m_current; }
   int CurrentNumber() const { return m_current_number; }
+  // The replay id the engine named last for a game of this room; empty before the first game.
+  QString NewestId() const { return m_newest_id; }
 
 signals:
   void CurrentChanged();
+  void NewestIdChanged();
 
 private:
   struct Row
@@ -207,6 +210,7 @@ private:
   QPointer<SaveReplay> m_current;
   int m_current_number = 0;
   int m_count = 0;
+  QString m_newest_id;
 };
 
 // The games of one watched room. Nothing here changes on screen before the end of a game was
@@ -266,4 +270,27 @@ private:
   QPointer<SaveReplay> m_replay;
   int m_game = 0;
   QString m_shown;
+};
+
+// "Copy spectate link": for a player, the web link of their own match (<match server>/live/<id>),
+// which opens the match in a viewer's Subspace. The server is asked at the click, by the replay id
+// of the room's newest game; the link is put on the clipboard. Grey until a game has begun.
+class SpectateLinkButton final : public QPushButton
+{
+  Q_OBJECT
+public:
+  explicit SpectateLinkButton(PlayedGames* games, QWidget* parent = nullptr);
+
+private:
+  void Press();
+  void Answer(int status, const QString& watch);
+  void Update();
+  void Say(const QString& text);
+
+  PlayedGames* const m_games;
+  // The room's public id, once the server gave it: the same for all games of the room.
+  QString m_watch;
+  QString m_said;
+  bool m_asking = false;
+  QTimer* m_said_timer;
 };

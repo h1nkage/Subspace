@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <QDate>
+#include <QFont>
 #include <QImage>
 #include <QPixmap>
 #include <QString>
@@ -21,6 +22,7 @@
 
 #include "Common/CommonTypes.h"
 #include "Core/Orca/Games/Brawl/ReplayInfo.h"
+#include "Core/Orca/NameFit.h"
 #include "DolphinQt/Chat/SaveReplay.h"
 
 class QAbstractItemModel;
@@ -173,6 +175,8 @@ private:
   // The height of a row's line of stocks: the tallest of their pictures, each drawn at its own
   // size.
   int StockLine();
+  // Where the players of the shown page's rows stand, the same in every row `room` wide.
+  const Orca::NameFit::Columns& PlayersColumns(const QFont& font, int room);
   QPixmap NumberPixmap(int number, int colour);
   QPixmap GroupPixmap(int group);
 
@@ -243,5 +247,9 @@ private:
   int m_generation = 0;
   bool m_art_ready = false;
   int m_stock_line = 0;  // 0: not measured yet
+  // PlayersColumns for the page's rows as they are; empty: not measured yet.
+  std::optional<Orca::NameFit::Columns> m_columns;
+  QFont m_columns_font;
+  int m_columns_room = 0;
   bool m_dirty = true;
 };

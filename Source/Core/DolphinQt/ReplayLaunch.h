@@ -15,6 +15,11 @@ class QProcessEnvironment;
 namespace ReplayLaunch
 {
 void LinkReplayFiles();
+// Makes Windows open subspace:// links (DolphinQt/WatchLink.h) with this build, for this user.
+// Call it after LinkReplayFiles: where another build has the links, the one that opens replay
+// files gets them. usual_start: false for a launcher that was given a user folder of its own (a
+// test or a special start), which takes no links.
+void LinkWatchLinks(bool usual_start);
 bool IsReplayPath(const std::string& path);
 std::optional<std::string> FindBrawlDisc(int least_revision = 1);
 // Refused: *error is the whole sentence to show (OrcaEngine::Refusal). Failed: *error is the reason.

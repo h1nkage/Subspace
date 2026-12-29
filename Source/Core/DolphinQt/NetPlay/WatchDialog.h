@@ -55,6 +55,9 @@ public:
   ~WatchDialog() override;
 
   void Refresh();
+  // A clicked subspace://watch/<id> link: the list is asked for, and that game of it is watched as
+  // if it had been picked. The window says so when the list does not have it.
+  void WatchLinked(const std::string& id);
 
 protected:
   void showEvent(QShowEvent* event) override;
@@ -177,6 +180,11 @@ private:
   std::string m_current;
   // The server the shown list came from: a watch id means nothing to another one.
   std::string m_site;
+  // The id of a clicked link, until the list that was asked for after the click has come.
+  std::string m_linked;
+  // A list was on its way when the link was clicked: it may be older than the link's game, so
+  // the next one is waited for when it does not have the game.
+  bool m_linked_ask_again = false;
   bool m_selecting = false;
   // A list has come from m_site and is shown; and the sentence it put into the status line.
   bool m_listed = false;

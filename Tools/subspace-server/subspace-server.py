@@ -1415,6 +1415,7 @@ class FeedRooms:
         self.watchers_max = WATCHERS_DEFAULT
         self.watch_ids = {}         # watch id -> room
         self.watch_names = {}       # room -> its watch id
+        self.live_replays = {}      # a replay id the room held for a game -> the room (GET /v1/live)
         self.watch_listed = set()   # rooms the list showed when it was last built
         self.watch_cache = None     # (when, the list's reply)
         self.watch_asks = {}        # address -> the times of its lists of the last minute
@@ -3091,6 +3092,8 @@ class FeedRooms:
         self.feed_shown.discard(room)
         self.watch_listed.discard(room)
         self.watch_ids.pop(self.watch_names.pop(room, None), None)
+        for replay_id in [replay_id for replay_id, held_by in self.live_replays.items() if held_by == room]:
+            del self.live_replays[replay_id]
         self.feed_ignored = {key for key in self.feed_ignored if key[0] != room}
         return feed
 
@@ -3172,6 +3175,15 @@ class FeedRooms:
         """The room of a public id that may be watched now, or None."""
         room = self.watch_ids.get(name) if isinstance(name, str) else None
         return room if room is not None and self.watch_listable(room, time.monotonic()) else None
+
+    def live_of(self, replay_id):
+        """GET /v1/live: the public id of the room that held this replay id for one of its games, when
+        the room may be watched now, else None. A player's launcher knows its game's replay id and
+        nothing else of the room that may be passed on; the public id is what the list shows anyway."""
+        room = self.live_replays.get(replay_id) if isinstance(replay_id, str) else None
+        if room is None or not self.watch_listable(room, time.monotonic()):
+            return None
+        return self.watch_name(room)
 
     def watch_listable(self, room, now):
         if not self.feed_accept or not self.watch_allowed(room) or not self.feed_ready(room, now):
@@ -3408,7 +3420,10 @@ class Rooms(FeedRooms):
         if not library:
             return None
         try:
-            return library.reserve_id(room, why, bool(self.matches.get(room, {}).get("link_only")))
+            replay_id = library.reserve_id(room, why, bool(self.matches.get(room, {}).get("link_only")))
+            if replay_id:
+                self.live_replays[replay_id] = room
+            return replay_id
         except Exception as error:
             log_limited("replay_reserve_fault", room=room, why=why, error=repr(error))
             return None
@@ -6733,7 +6748,8 @@ def watch_page_html(listed, replays):
             game["mode"], "Casual")
         status = (f'Game {game["game"]}, {game["seconds"] // 60}:{game["seconds"] % 60:02d}'
                   if game["state"] == "live" else "Between games") + (" &middot; Disputed" if game["disputed"] else "")
-        return (f'<tr><td class="name">{e(" vs ".join(game["players"]) or "?")}</td><td>{mode}</td>'
+        return (f'<tr><td class="name"><a href="/live/{e(game["id"])}">{e(" vs ".join(game["players"]) or "?")}</a>'
+                f'</td><td>{mode}</td>'
                 f'<td class="when">{status}</td><td class="when">{game["watchers"]} watching</td></tr>\n')
 
     if listed is None:
@@ -6755,8 +6771,93 @@ def watch_page_html(listed, replays):
             '<p class="sub">Matches being played now. This page updates every 15 seconds.</p>\n'
             '<p class="nav"><a class="button" href="/ladder">Ranked ladder</a>'
             + (' <a class="button" href="/replays">Replays</a>' if replays else "") + '</p>\n' + body +
-            '<p class="note">To watch a match, open Subspace, click Spectate in the toolbar and pick it from the list. '
-            'Subspace 1.2.0 and older cannot watch.</p>\n</main>\n</body>\n</html>\n')
+            '<p class="note">To watch a match, click its players, or open Subspace, click '
+            'Spectate in the toolbar and pick it from the list. Subspace 1.2.0 and older cannot watch.</p>\n'
+            '</main>\n</body>\n</html>\n')
+
+
+WATCH_LINK_SCHEME = "subspace"   # the app's own link type: subspace://watch/<public id> (DolphinQt/WatchLink.cpp)
+WATCH_DOWNLOAD = "https://github.com/h1nkage/Subspace/releases/latest"   # as in WinUpdater/WinUI.cpp
+# The page of one game opens the app's link by itself, once for a tab (a reload does not open it again).
+WATCH_GAME_SCRIPT = """
+(function () {
+  var open = document.getElementById("open");
+  if (!open) return;
+  var agent = navigator.userAgent, mac = /Macintosh/.test(agent);
+  // An iPad says it is a Mac; no Mac has a touch screen.
+  if (/Android|iPhone|iPad|iPod|Mobile/.test(agent) || (mac && navigator.maxTouchPoints > 1)) {
+    document.getElementById("computer").hidden = true;
+    document.getElementById("phone").hidden = false;
+    return;
+  }
+  var system = /Windows/.test(agent) ? "Windows" : mac ? "Mac" :
+      /Linux/.test(agent) && !/CrOS/.test(agent) ? "Linux" : "";
+  if (system) document.getElementById("system").textContent = system;
+  var key = "opened " + open.getAttribute("href");
+  try {
+    if (sessionStorage.getItem(key)) return;
+    sessionStorage.setItem(key, "1");
+  } catch (error) {}
+  location.href = open.getAttribute("href");
+})();
+"""
+WATCH_GAME_POLICY = ("default-src 'none'; style-src " + replay_page_hash(REPLAY_PAGE_STYLE) + "; script-src " +
+                     replay_page_hash(WATCH_GAME_SCRIPT) + "; base-uri 'none'; frame-ancestors 'none'")
+
+
+def watch_game_html(name, game, replays, limited=False):
+    """GET /live/<public id>: one game of the public list, for a link that is passed on (a league's
+    Discord, a friend). game: its row of GET /v1/watch; {} when the room may be watched but is beyond the
+    list's rows; None when no room that may be watched has this id (over, hidden, never made). The
+    page opens a link of the app's own type by itself (WATCH_GAME_SCRIPT; the button is the same link,
+    for a browser that did not): the browser asks before it opens Subspace, which then watches the
+    game as from its Spectate window. The script also names the visitor's system in the help, and on a
+    phone or tablet opens nothing and says so; without it the page names all three systems. Nothing is
+    watched in the browser. A page with the link does not load itself again. Every value is escaped."""
+    def e(value):
+        return html.escape(str(value), quote=True)
+
+    refresh = 60 if limited else 0
+    if limited:
+        title, described = "Spectate Subspace", "A Subspace match."
+        body = '<p class="notice" id="notice" role="status">Too many requests, try again in a minute.</p>\n'
+    elif game is None:
+        title, described = "This match is over", "This Subspace match is over or can't be watched."
+        body = ('<p class="note" id="over">This match is over or can\'t be watched.</p>\n'
+                + ('<p class="note">If a player or a spectator saved it, it is among the '
+                   '<a href="/replays">replays</a>.</p>\n' if replays else ""))
+    else:
+        players = " vs ".join(game.get("players") or []) or "A match"
+        mode = "Tournament" if game.get("tournament") else {"ranked": "Ranked", "friends": "With Friends"}.get(
+            game.get("mode"), "Casual")
+        status = "" if not game else (
+            f'Game {game["game"]}, {game["seconds"] // 60}:{game["seconds"] % 60:02d}' if game["state"] == "live"
+            else "Between games")
+        title = players
+        described = " \u00b7 ".join(part for part in (mode if game else "", status, "Watch it live in Subspace") if part)
+        body = ((f'<p class="sub" id="status">{e(mode)} &middot; {e(status)} &middot; {game["watchers"]} watching</p>\n'
+                 if game else "") +
+                '<div id="computer">\n'
+                f'<p class="actions"><a class="button" id="open" href="{WATCH_LINK_SCHEME}://watch/{e(name)}">'
+                'Open in Subspace</a></p>\n'
+                '<p class="note">Subspace should open by itself: allow it when your browser asks. The match opens in '
+                'its own window, played by Subspace on your computer with your own copy of the game. Nothing is shown in '
+                'the browser.</p>\n'
+                '<p class="note">Nothing happens? You need the newest Subspace for <span id="system">Windows, Mac or '
+                f'Linux</span>, started once: <a id="download" href="{e(WATCH_DOWNLOAD)}">get Subspace</a>. Or open '
+                'Subspace, click Spectate in the toolbar and pick the match from the list.</p>\n</div>\n'
+                '<p class="note" id="phone" hidden>Matches can\'t be watched on a phone or tablet. Open this page on a '
+                'computer that has Subspace (Windows, Mac or Linux).</p>\n')
+    return ('<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            '<meta name="robots" content="noindex">\n'
+            + (f'<meta http-equiv="refresh" content="{refresh}">\n' if refresh else "") +
+            f'<meta property="og:site_name" content="Subspace">\n<meta property="og:title" content="{e(title)}">\n'
+            f'<meta property="og:description" content="{e(described)}">\n'
+            f'<title>{e(title)} - Spectate Subspace</title>\n<style>' + REPLAY_PAGE_STYLE +
+            f'</style>\n</head>\n<body>\n<main>\n<h1>{e(title)}</h1>\n' + body +
+            '<p class="nav"><a href="/spectate">All matches being played now</a></p>\n</main>\n'
+            + ("<script>" + WATCH_GAME_SCRIPT + "</script>\n" if 'id="open"' in body else "") + '</body>\n</html>\n')
 
 
 def replay_list_page(handler, library, query):
@@ -8815,11 +8916,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def reply_html(self, text, status=200):
+    def reply_html(self, text, status=200, policy=None):
         data = text.encode()
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        if policy:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", policy)
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
@@ -8938,6 +9044,29 @@ class Handler(BaseHTTPRequestHandler):
                 listed = (rooms.watch_list(now) if rooms.watch_asked(replay_address_key(replay_address(self)), now)
                           else None)
             return self.reply_html(watch_page_html(listed, self.server.replays is not None), 200 if listed else 429)
+        if path.path == "/v1/live":
+            # A player's launcher asks for its own match's public id ("Copy spectate link"), by the replay
+            # id it was told for one of the room's games. Counts as one asking of the list.
+            replay_id = urllib.parse.parse_qs(path.query).get("replay", [""])[0]
+            rooms = self.server.rooms
+            with rooms.lock:
+                asked = rooms.watch_asked(replay_address_key(replay_address(self)), time.monotonic())
+                name = rooms.live_of(replay_id) if asked and REPLAY_ID_PATTERN.fullmatch(replay_id) else None
+            log_limited("live_asked", found=name is not None, limited=not asked)
+            if not asked:
+                return self.reply({"error": "Too many requests, try again in a minute"}, 429)
+            return self.reply({"id": name}) if name else self.reply({"error": "This match can't be spectated"}, 404)
+        if path.path.startswith("/live/"):
+            # One game's page. It counts as one asking of the list, which it is made from.
+            name, rooms, now = path.path[len("/live/"):], self.server.rooms, time.monotonic()
+            game = None
+            with rooms.lock:
+                asked = rooms.watch_asked(replay_address_key(replay_address(self)), now)
+                if asked and WATCH_ROOM_PATTERN.fullmatch(name) and rooms.watch_room(name) is not None:
+                    game = next((row for row in rooms.watch_list(now)["games"] if row["id"] == name), {})
+            log_limited("watch_game_page", id=log_text(name), found=game is not None, limited=not asked)
+            return self.reply_html(watch_game_html(name, game, self.server.replays is not None, not asked),
+                                   429 if not asked else 200 if game is not None else 404, WATCH_GAME_POLICY)
         if path.path.startswith("/friends/"):
             return self.friends(path.path[len("/friends/"):],
                                 urllib.parse.parse_qs(path.query).get("token", [""])[0])
@@ -9875,7 +10004,35 @@ def ranked_self_test(server, site):
                             "full": True, "more": True}, True)
     assert "&lt;b&gt;Al&lt;/b&gt; vs Bo" in page and "<b>" not in page and "Game 2, 1:05" in page and "Ranked<" in page
     assert "Between games &middot; Disputed" in page and "Tournament" in page and 'id="full"' in page
-    assert "3 watching" in page and "More games" in page and "watchid234" not in page and 'href="/replays"' in page
+    assert "3 watching" in page and "More games" in page and 'href="/replays"' in page
+    assert page.count('href="/live/watchid234"') == 2 and "subspace://" not in page
+    page = watch_game_html("watchid234", game, True)
+    assert 'href="subspace://watch/watchid234"' in page and "<h1>&lt;b&gt;Al&lt;/b&gt; vs Bo</h1>" in page
+    assert "<b>" not in page and "Ranked &middot; Game 2, 1:05 &middot; 3 watching" in page
+    assert page.count("<script>") == 1 and "<script>" + WATCH_GAME_SCRIPT + "</script>" in page
+    assert 'og:title" content="&lt;b&gt;Al&lt;/b&gt; vs Bo"' in page and 'http-equiv="refresh"' not in page
+    for part in ("open", "computer", "phone", "system"):
+        assert page.count(f'id="{part}"') == 1 and f'getElementById("{part}")' in WATCH_GAME_SCRIPT, part
+    assert '<p class="note" id="phone" hidden>' in page and '>Windows, Mac or Linux</span>' in page
+    page = watch_game_html("watchid234", {}, False)
+    assert 'href="subspace://watch/watchid234"' in page and "<h1>A match</h1>" in page and 'id="status"' not in page
+    page = watch_game_html("watchid234", None, True)
+    assert "subspace://" not in page and 'id="over"' in page and 'href="/replays"' in page and "<script" not in page
+    page = watch_game_html("watchid234", None, False, True)
+    assert "subspace://" not in page and "<script" not in page and 'http-equiv="refresh" content="60"' in page
+    for wrong, status in (("nosuchgame", 404), ("bad%20id", 404), ("x" * 40, 404)):
+        try:
+            urllib.request.urlopen(site + "/live/" + wrong, timeout=3)
+            assert False, wrong
+        except urllib.error.HTTPError as error:
+            assert error.code == status and b'id="over"' in error.read(), wrong
+            assert error.headers["Content-Security-Policy"] == WATCH_GAME_POLICY
+    for wrong in ("", "nosuchgame", "bad%20id"):
+        try:
+            urllib.request.urlopen(site + "/v1/live?replay=" + wrong, timeout=3)
+            assert False, wrong
+        except urllib.error.HTTPError as error:
+            assert error.code == 404 and b"watchid" not in error.read(), wrong
     assert "Nobody is playing" in watch_page_html({"games": [], "full": False}, False)
     assert "Too many requests" in watch_page_html(None, False)
     clock = server.ladder.clock
@@ -11835,6 +11992,25 @@ def feed_protocol_scenarios(env, wanted):
               rows[0]["id"] == name and not code_seen and room.encode() not in answer[2] and
               replay_id.encode() not in answer[2] and room not in json.dumps(state.log) and live.get("compat") == 3 and
               live.get("watching") == 7 and live.get("tournament") is False, f"{rows} {live}")
+        asker = f"10.{secrets.randbelow(250)}.{secrets.randbelow(250)}.{secrets.randbelow(250)}"
+        page = ask("GET", "/live/" + name, address=asker)
+        over = ask("GET", "/live/" + ("A" if name[0] != "A" else "B") + name[1:], address=asker)
+        by_code = ask("GET", "/live/" + room, address=asker)
+        whole = ask("GET", "/spectate", address=asker)
+        mine = ask("GET", "/v1/live?replay=" + replay_id, address=asker)
+        not_mine = [ask("GET", "/v1/live?replay=" + other, address=asker)[0] for other in (room, name, replay_id[:-1])]
+        check("feed P17: GET /v1/live gives a player's launcher the room's public id for the replay id it was told, "
+              "and 404 for the room's code, the public id itself and a shortened replay id",
+              mine[0] == 200 and mine[1] == {"id": name} and not_mine == [404, 404, 404], f"{mine[:2]} {not_mine}")
+        check("feed P17: GET /live/<id> is the live game's page with the app's link and no room code or replay id; "
+              "another id and the room's code get the 'over' page; the list page links to the game's page",
+              page[0] == 200 and f'href="subspace://watch/{name}"'.encode() in page[2] and b"Game 1, " in page[2] and
+              b"7 watching" in page[2] and room.encode() not in page[2] and replay_id.encode() not in page[2] and
+              page[2].count(b"<script>") == 1 and b"<script" not in over[2] and
+              over[0] == 404 and b'id="over"' in over[2] and b"subspace://" not in over[2] and
+              by_code[0] == 404 and b"subspace://" not in by_code[2] and
+              whole[0] == 200 and f'href="/live/{name}"'.encode() in whole[2] and room.encode() not in whole[2],
+              f"{page[0]} {over[0]} {by_code[0]} {whole[0]} {page[2][:600]}")
         status, reply, _ = ask("POST", "/api/multiplayer/ticket", {"watch_id": name})
         path = f"{reply.get('watch')}?ticket={urllib.parse.quote(reply.get('ticket', ''))}&v=2" if reply else "/"
         by_id = FeedTestSocket(port, path)

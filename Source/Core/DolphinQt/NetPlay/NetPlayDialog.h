@@ -41,6 +41,7 @@ class QSplitter;
 class QTableWidget;
 class QTimer;
 class SaveReplayButton;
+class SpectateLinkButton;
 
 class NetPlayDialog : public QDialog, public NetPlay::NetPlayUI
 {
@@ -172,6 +173,7 @@ private:
   std::unique_ptr<GameChatWindow> m_game_chat;
   PlayedGames* m_games;
   SaveReplayButton* m_save_button;
+  SpectateLinkButton* m_link_button;
   // Id and name of everybody seen in this lobby, also those who left: their last lines come late.
   std::set<std::pair<int, QString>> m_seen_players;
 

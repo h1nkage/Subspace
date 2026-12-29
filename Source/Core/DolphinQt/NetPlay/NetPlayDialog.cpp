@@ -345,8 +345,9 @@ void NetPlayDialog::CreateMainLayout()
   options_widget->addWidget(m_watch_button, 0, 0, Qt::AlignVCenter);
   options_widget->addWidget(m_overrides_button, 0, 1, Qt::AlignVCenter);
   options_widget->addWidget(m_save_button, 0, 2, Qt::AlignVCenter);
-  options_widget->addWidget(m_quit_button, 0, 3, Qt::AlignVCenter | Qt::AlignRight);
-  options_widget->setColumnStretch(3, 1000);
+  options_widget->addWidget(m_link_button, 0, 3, Qt::AlignVCenter);
+  options_widget->addWidget(m_quit_button, 0, 4, Qt::AlignVCenter | Qt::AlignRight);
+  options_widget->setColumnStretch(4, 1000);
 
   m_main_layout->addLayout(options_widget, 2, 0, 1, -1, Qt::AlignRight);
   m_main_layout->setRowStretch(1, 1000);
@@ -376,6 +377,7 @@ void NetPlayDialog::CreateChatLayout()
   m_chat_panel = new ChatPanel(m_chat);
   m_games = new PlayedGames(m_chat, this);
   m_save_button = new SaveReplayButton;
+  m_link_button = new SpectateLinkButton(m_games);
   connect(m_games, &PlayedGames::CurrentChanged, this,
           [this] { m_save_button->SetReplay(m_games->Current(), m_games->CurrentNumber()); });
 }
@@ -759,6 +761,7 @@ void NetPlayDialog::show(std::string nickname, bool use_traversal)
   m_chat_panel->Input()->clear();
   m_save_button->SetReplay(nullptr, 0);
   m_save_button->show();
+  m_link_button->show();
 
   const bool is_hosting = Settings::Instance().GetNetPlayServer() != nullptr;
 
@@ -2066,6 +2069,7 @@ void NetPlayDialog::StartOrcaEngine(const NetPlay::OrcaLaunch& launch)
   m_games->Start();
   // A game that is only watched is not uploaded from here.
   m_save_button->setVisible(!launch.watching);
+  m_link_button->setVisible(!launch.watching);
   m_chat->SetGameRunning(true);
   m_orca_error.clear();
   m_orca_error_passed = false;

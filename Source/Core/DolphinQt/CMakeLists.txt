@@ -323,6 +323,8 @@ add_executable(dolphin-emu
   SaveNameDialog.h
   ReplayLaunch.cpp
   ReplayLaunch.h
+  WatchLink.cpp
+  WatchLink.h
   MainWindow.h
   MenuBar.cpp
   MenuBar.h
@@ -519,6 +521,8 @@ if (NOT WIN32)
   target_sources(dolphin-emu PRIVATE
     QtUtils/SignalDaemon.cpp
     QtUtils/SignalDaemon.h
+    WatchLinkReceiver.cpp
+    WatchLinkReceiver.h
   )
 endif()
 

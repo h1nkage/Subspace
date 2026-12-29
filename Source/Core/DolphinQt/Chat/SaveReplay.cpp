@@ -13,9 +13,11 @@
 #include <thread>
 #include <utility>
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QFile>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLocale>
@@ -1110,6 +1112,8 @@ void PlayedGames::Start()
 {
   m_rows.clear();
   m_count = 0;
+  if (!std::exchange(m_newest_id, QString()).isEmpty())
+    emit NewestIdChanged();
 }
 
 void PlayedGames::Message(const QJsonObject& message)
@@ -1135,6 +1139,11 @@ void PlayedGames::Message(const QJsonObject& message)
     row = m_rows.end() - 1;
   }
   SaveReplay* const save = row->save;
+  if (!id.isEmpty() && id.size() <= 64 && id != m_newest_id)
+  {
+    m_newest_id = id;
+    emit NewestIdChanged();
+  }
   const auto supersede = [&](bool all, const char* why) {
     for (auto older = m_rows.begin(); older != row; ++older)
     {
@@ -1498,4 +1507,127 @@ void SaveReplayButton::Update()
                         {QStringLiteral("enabled"), enabled},
                         {QStringLiteral("game"), m_game},
                         {QStringLiteral("text"), text}});
+}
+
+// ---------------------------------------------------------------------------------------------
+
+SpectateLinkButton::SpectateLinkButton(PlayedGames* games, QWidget* parent)
+    : QPushButton(parent), m_games(games), m_said_timer(new QTimer(this))
+{
+  setAutoDefault(false);
+  setDefault(false);
+  m_said_timer->setSingleShot(true);
+  connect(m_said_timer, &QTimer::timeout, this, [this] {
+    m_said.clear();
+    Update();
+  });
+  connect(this, &QPushButton::clicked, this, &SpectateLinkButton::Press);
+  connect(games, &PlayedGames::NewestIdChanged, this, [this] {
+    // A new engine: another room, so another link.
+    if (m_games->NewestId().isEmpty())
+      m_watch.clear();
+    Update();
+  });
+  Update();
+}
+
+void SpectateLinkButton::Update()
+{
+  setText(m_asking ? tr("Getting the link...") : !m_said.isEmpty() ? m_said : tr("Copy spectate link"));
+  setEnabled(!m_asking && (!m_watch.isEmpty() || !m_games->NewestId().isEmpty()));
+  setToolTip(isEnabled() || m_asking ?
+                 tr("Copies a link that opens this match in a spectator's Subspace.") :
+                 tr("Available once a game has started."));
+}
+
+void SpectateLinkButton::Say(const QString& text)
+{
+  m_said = text;
+  m_said_timer->start(4000);
+  Update();
+}
+
+void SpectateLinkButton::Press()
+{
+  if (m_asking)
+    return;
+  if (!m_watch.isEmpty())
+  {
+    Answer(200, m_watch);
+    return;
+  }
+  const QString id = m_games->NewestId();
+  static const QRegularExpression s_id(QStringLiteral("^[A-Za-z0-9_-]{1,64}$"));
+  if (!s_id.match(id).hasMatch() || s_down)
+    return;
+  m_asking = true;
+  Update();
+  NOTICE_LOG_FMT(COMMON, "Spectate link: asked");
+  const std::string url = Chat::KnownSite().toStdString() + "/v1/live?replay=" + id.toStdString();
+  auto& requests = Requests();
+  for (auto it = requests.begin(); it != requests.end();)
+  {
+    if ((*it)->done)
+    {
+      (*it)->thread.join();
+      it = requests.erase(it);
+    }
+    else
+    {
+      ++it;
+    }
+  }
+  Request* const request = requests.emplace_back(std::make_unique<Request>()).get();
+  // The button may be gone when the answer comes; the program's own object takes it.
+  request->thread = std::thread([button = QPointer<SpectateLinkButton>(this), request, url] {
+    Common::HttpRequest http(8s, [](s64, s64 received, s64, s64) {
+      return !s_down && received <= MAX_ANSWER;
+    });
+    const Common::HttpRequest::Response response =
+        http.Get(url, {}, Common::HttpRequest::AllowedReturnCodes::All);
+    const int status = response ? http.GetLastResponseCode() : 0;
+    QString watch;
+    if (status == 200)
+    {
+      watch = QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char*>(response->data()),
+                                                 static_cast<qsizetype>(response->size())))
+                  .object()
+                  .value(QStringLiteral("id"))
+                  .toString();
+    }
+    if (!s_down)
+    {
+      QueueOnObject(QCoreApplication::instance(), [button, status, watch] {
+        if (button)
+        {
+          button->m_asking = false;
+          button->Answer(status, watch);
+        }
+      });
+    }
+    request->done = true;
+  });
+}
+
+void SpectateLinkButton::Answer(int status, const QString& watch)
+{
+  // As WatchLink::IsId: nothing else may become part of a link.
+  static const QRegularExpression s_watch(QStringLiteral("^[A-Za-z0-9_-]{1,32}$"));
+  const bool good = status == 200 && s_watch.match(watch).hasMatch();
+  NOTICE_LOG_FMT(COMMON, "Spectate link: status {}, {}", status,
+                 good ? "copied" : status == 200 ? "an answer that is no id" : "no link");
+  if (good)
+  {
+    m_watch = watch;
+    QGuiApplication::clipboard()->setText(Chat::KnownSite() + QStringLiteral("/live/") + watch);
+    Say(tr("Spectate link copied"));
+  }
+  else if (status == 404)
+  {
+    Say(tr("This match can't be spectated"));
+  }
+  else
+  {
+    Say(tr("Couldn't get the link"));
+  }
 }
