@@ -136,45 +136,32 @@ bool SamePathText(const std::wstring& a, const std::wstring& b)
 #endif
 
 #ifdef __linux__
-// The desktop entry that opens subspace:// links with this program. Empty when the path can't be
-// written into one.
-QByteArray WatchLinkEntry(const std::string& exe)
+// Whether a desktop entry can hold the path as it is. xdg-open on the smaller desktops does not
+// read quotes, and GNOME's opener refuses some characters even inside them.
+bool PlainPath(const std::string& path)
 {
-  if (exe.empty() || std::any_of(exe.begin(), exe.end(),
-                                 [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
-  {
-    return {};
-  }
-  // Inside quotes, " ` $ and \ stand behind a \, and the file's own rule doubles every \.
-  // A % is written twice.
-  std::string command;
-  for (const char c : exe)
-  {
-    if (c == '\\')
-      command += "\\\\\\\\";
-    else if (c == '"' || c == '`' || c == '$')
-      command += std::string("\\\\") + c;
-    else if (c == '%')
-      command += "%%";
-    else
-      command += c;
-  }
-  std::string icon;
-  for (const char c : File::GetSysDirectory() + "Resources/subspace_logo@2x.png")
-    icon += c == '\\' ? std::string("\\\\") : std::string(1, c);
-  return QByteArray::fromStdString("[Desktop Entry]\n"
-                                   "Type=Application\n"
-                                   "Name=Subspace\n"
-                                   "Comment=Opens the link of a match to spectate\n"
-                                   "Exec=\"" +
-                                   command +
-                                   "\" %u\n"
-                                   "Icon=" +
-                                   icon +
-                                   "\n"
-                                   "Terminal=false\n"
-                                   "NoDisplay=true\n"
-                                   "MimeType=x-scheme-handler/subspace;\n");
+  return !path.empty() && std::all_of(path.begin(), path.end(), [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           std::string_view("/._-+").find(c) != std::string_view::npos;
+  });
+}
+
+// The desktop entry that opens subspace:// links with `program`.
+QByteArray WatchLinkEntry(const std::string& program)
+{
+  std::string entry = "[Desktop Entry]\n"
+                      "Type=Application\n"
+                      "Name=Subspace\n"
+                      "Comment=Opens the link of a match to spectate\n"
+                      "Exec=" +
+                      program + " %u\n";
+  const std::string icon = File::GetSysDirectory() + "Resources/subspace_logo@2x.png";
+  if (icon.find_first_of("\\\n\r") == std::string::npos)
+    entry += "Icon=" + icon + "\n";
+  entry += "Terminal=false\n"
+           "NoDisplay=true\n"
+           "MimeType=x-scheme-handler/subspace;\n";
+  return QByteArray::fromStdString(entry);
 }
 #endif
 
@@ -332,18 +319,35 @@ void LinkWatchLinks(bool usual_start)
   if (!usual_start)
     return;
   const std::string exe = File::GetExePath();
-  const QByteArray wanted = WatchLinkEntry(exe);
-  if (wanted.isEmpty())
-  {
-    NOTICE_LOG_FMT(COMMON, "Watch links: this program's path can't be registered: {}", exe);
+  if (exe.empty())
     return;
-  }
   // The entry is this user's own, one for every Subspace: the one started last has the links.
-  const QString folder =
-      QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
-      QStringLiteral("/applications");
+  const QString data = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+  const QString folder = data + QStringLiteral("/applications");
   const QString entry = QStringLiteral("subspace-watch.desktop");
   const QString path = folder + QLatin1Char('/') + entry;
+  // A program in a folder with a space or the like in its name is reached through a symbolic link.
+  // It finds its own files all the same: they are looked for beside the program itself.
+  const std::string link = data.toStdString() + "/subspace-watch";
+  const bool plain = PlainPath(exe);
+  if (!plain && !PlainPath(link))
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links: no plain path to this program: {}, {}", exe, link);
+    return;
+  }
+  std::error_code ec;
+  if (!plain && std::filesystem::read_symlink(link, ec) != std::filesystem::path(exe))
+  {
+    std::filesystem::create_directories(data.toStdString(), ec);
+    std::filesystem::remove(link + ".new", ec);
+    std::filesystem::create_symlink(exe, link + ".new", ec);
+    if (!ec)
+      std::filesystem::rename(link + ".new", link, ec);
+    NOTICE_LOG_FMT(COMMON, "Watch links: {} -> {}: {}", link, exe, ec ? ec.message() : "made");
+    if (ec)
+      return;
+  }
+  const QByteArray wanted = WatchLinkEntry(plain ? exe : link);
   QFile now(path);
   if (now.open(QIODevice::ReadOnly) && now.readAll() == wanted)
   {
