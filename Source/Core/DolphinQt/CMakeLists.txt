@@ -521,6 +521,8 @@ if (NOT WIN32)
   target_sources(dolphin-emu PRIVATE
     QtUtils/SignalDaemon.cpp
     QtUtils/SignalDaemon.h
+    WatchLinkReceiver.cpp
+    WatchLinkReceiver.h
   )
 endif()
 

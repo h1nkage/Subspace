@@ -33,6 +33,11 @@
 #include <QByteArray>
 #include <QCryptographicHash>
 #include <QDir>
+#ifdef __linux__
+#include <QFile>
+#include <QSaveFile>
+#include <QStandardPaths>
+#endif
 #include <QObject>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -127,6 +132,49 @@ bool SamePathText(const std::wstring& a, const std::wstring& b)
 {
   return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(),
                               static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+#endif
+
+#ifdef __linux__
+// The desktop entry that opens subspace:// links with this program. Empty when the path can't be
+// written into one.
+QByteArray WatchLinkEntry(const std::string& exe)
+{
+  if (exe.empty() || std::any_of(exe.begin(), exe.end(),
+                                 [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
+  {
+    return {};
+  }
+  // Inside quotes, " ` $ and \ stand behind a \, and the file's own rule doubles every \.
+  // A % is written twice.
+  std::string command;
+  for (const char c : exe)
+  {
+    if (c == '\\')
+      command += "\\\\\\\\";
+    else if (c == '"' || c == '`' || c == '$')
+      command += std::string("\\\\") + c;
+    else if (c == '%')
+      command += "%%";
+    else
+      command += c;
+  }
+  std::string icon;
+  for (const char c : File::GetSysDirectory() + "Resources/subspace_logo@2x.png")
+    icon += c == '\\' ? std::string("\\\\") : std::string(1, c);
+  return QByteArray::fromStdString("[Desktop Entry]\n"
+                                   "Type=Application\n"
+                                   "Name=Subspace\n"
+                                   "Comment=Opens the link of a match to spectate\n"
+                                   "Exec=\"" +
+                                   command +
+                                   "\" %u\n"
+                                   "Icon=" +
+                                   icon +
+                                   "\n"
+                                   "Terminal=false\n"
+                                   "NoDisplay=true\n"
+                                   "MimeType=x-scheme-handler/subspace;\n");
 }
 #endif
 
@@ -278,7 +326,58 @@ void LinkWatchLinks(bool usual_start)
   NOTICE_LOG_FMT(COMMON, "Watch links (subspace://) {} {}; before: {}",
                  ok ? "now open with" : "could NOT be set to open with", File::GetExePath(),
                  owner.empty() ? std::string("nothing") : WStringToUTF8(owner));
+#elif defined(__linux__)
+  // A launcher that was given a user folder of its own is a test or a special start: it takes no
+  // links.
+  if (!usual_start)
+    return;
+  const std::string exe = File::GetExePath();
+  const QByteArray wanted = WatchLinkEntry(exe);
+  if (wanted.isEmpty())
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links: this program's path can't be registered: {}", exe);
+    return;
+  }
+  // The entry is this user's own, one for every Subspace: the one started last has the links.
+  const QString folder =
+      QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
+      QStringLiteral("/applications");
+  const QString entry = QStringLiteral("subspace-watch.desktop");
+  const QString path = folder + QLatin1Char('/') + entry;
+  QFile now(path);
+  if (now.open(QIODevice::ReadOnly) && now.readAll() == wanted)
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links already open with this build, {}", exe);
+    return;
+  }
+  now.close();
+  QSaveFile file(path);
+  if (!QDir().mkpath(folder) || !file.open(QIODevice::WriteOnly) ||
+      file.write(wanted) != wanted.size() || !file.commit())
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch links: {} could NOT be written", path.toStdString());
+    return;
+  }
+  const auto run = [](const QString& program, const QStringList& arguments) {
+    QProcess process;
+    process.setStandardOutputFile(QProcess::nullDevice());
+    process.setStandardErrorFile(QProcess::nullDevice());
+    process.start(program, arguments);
+    return process.waitForFinished(START_MS) && process.exitStatus() == QProcess::NormalExit &&
+           process.exitCode() == 0;
+  };
+  // Either is enough on most desktops; neither is on every one.
+  const bool listed = run(QStringLiteral("update-desktop-database"), {folder});
+  const bool chosen = run(QStringLiteral("xdg-mime"), {QStringLiteral("default"), entry,
+                                                       QStringLiteral("x-scheme-handler/subspace")});
+  // Tried again at the next start.
+  if (!listed && !chosen)
+    QFile::remove(path);
+  NOTICE_LOG_FMT(COMMON, "Watch links (subspace://) {} {}; list {}, default {}",
+                 listed || chosen ? "now open with" : "could NOT be set to open with", exe,
+                 listed ? "written" : "not written", chosen ? "set" : "not set");
 #else
+  // Mac: the app's Info.plist names the link type.
   static_cast<void>(usual_start);
 #endif
 }

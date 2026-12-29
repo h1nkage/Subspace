@@ -129,6 +129,8 @@ std::optional<std::string> Parse(std::string_view link)
   return std::string(link);
 }
 
+// Linux: in WatchLinkReceiver.cpp.
+#ifndef __linux__
 bool GiveToRunningLauncher(const std::string& id)
 {
 #ifdef _WIN32
@@ -149,6 +151,7 @@ bool GiveToRunningLauncher(const std::string& id)
   return false;
 #endif
 }
+#endif
 
 std::optional<std::string> FromNativeMessage(void* message, long long* answer)
 {

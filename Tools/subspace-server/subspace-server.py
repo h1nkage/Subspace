@@ -6783,6 +6783,16 @@ WATCH_GAME_SCRIPT = """
 (function () {
   var open = document.getElementById("open");
   if (!open) return;
+  var agent = navigator.userAgent, mac = /Macintosh/.test(agent);
+  // An iPad says it is a Mac; no Mac has a touch screen.
+  if (/Android|iPhone|iPad|iPod|Mobile/.test(agent) || (mac && navigator.maxTouchPoints > 1)) {
+    document.getElementById("computer").hidden = true;
+    document.getElementById("phone").hidden = false;
+    return;
+  }
+  var system = /Windows/.test(agent) ? "Windows" : mac ? "Mac" :
+      /Linux/.test(agent) && !/CrOS/.test(agent) ? "Linux" : "";
+  if (system) document.getElementById("system").textContent = system;
   var key = "opened " + open.getAttribute("href");
   try {
     if (sessionStorage.getItem(key)) return;
@@ -6801,8 +6811,9 @@ def watch_game_html(name, game, replays, limited=False):
     list's rows; None when no room that may be watched has this id (over, hidden, never made). The
     page opens a link of the app's own type by itself (WATCH_GAME_SCRIPT; the button is the same link,
     for a browser that did not): the browser asks before it opens Subspace, which then watches the
-    game as from its Spectate window. Nothing is watched in the browser. A page with the link does not
-    load itself again. Every value is escaped."""
+    game as from its Spectate window. The script also names the visitor's system in the help, and on a
+    phone or tablet opens nothing and says so; without it the page names all three systems. Nothing is
+    watched in the browser. A page with the link does not load itself again. Every value is escaped."""
     def e(value):
         return html.escape(str(value), quote=True)
 
@@ -6826,14 +6837,17 @@ def watch_game_html(name, game, replays, limited=False):
         described = " \u00b7 ".join(part for part in (mode if game else "", status, "Watch it live in Subspace") if part)
         body = ((f'<p class="sub" id="status">{e(mode)} &middot; {e(status)} &middot; {game["watchers"]} watching</p>\n'
                  if game else "") +
+                '<div id="computer">\n'
                 f'<p class="actions"><a class="button" id="open" href="{WATCH_LINK_SCHEME}://watch/{e(name)}">'
                 'Open in Subspace</a></p>\n'
                 '<p class="note">Subspace should open by itself: allow it when your browser asks. The match opens in '
-                'its own window, played by Subspace on your PC with your own copy of the game. Nothing is shown in '
+                'its own window, played by Subspace on your computer with your own copy of the game. Nothing is shown in '
                 'the browser.</p>\n'
-                f'<p class="note">Nothing happens? You need Subspace on Windows, started once after its newest '
-                f'update: <a id="download" href="{e(WATCH_DOWNLOAD)}">get Subspace</a>. Or open Subspace, click '
-                'Spectate in the toolbar and pick the match from the list.</p>\n')
+                '<p class="note">Nothing happens? You need the newest Subspace for <span id="system">Windows, Mac or '
+                f'Linux</span>, started once: <a id="download" href="{e(WATCH_DOWNLOAD)}">get Subspace</a>. Or open '
+                'Subspace, click Spectate in the toolbar and pick the match from the list.</p>\n</div>\n'
+                '<p class="note" id="phone" hidden>Matches can\'t be watched on a phone or tablet. Open this page on a '
+                'computer that has Subspace (Windows, Mac or Linux).</p>\n')
     return ('<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             '<meta name="robots" content="noindex">\n'
@@ -9997,6 +10011,9 @@ def ranked_self_test(server, site):
     assert "<b>" not in page and "Ranked &middot; Game 2, 1:05 &middot; 3 watching" in page
     assert page.count("<script>") == 1 and "<script>" + WATCH_GAME_SCRIPT + "</script>" in page
     assert 'og:title" content="&lt;b&gt;Al&lt;/b&gt; vs Bo"' in page and 'http-equiv="refresh"' not in page
+    for part in ("open", "computer", "phone", "system"):
+        assert page.count(f'id="{part}"') == 1 and f'getElementById("{part}")' in WATCH_GAME_SCRIPT, part
+    assert '<p class="note" id="phone" hidden>' in page and '>Windows, Mac or Linux</span>' in page
     page = watch_game_html("watchid234", {}, False)
     assert 'href="subspace://watch/watchid234"' in page and "<h1>A match</h1>" in page and 'id="status"' not in page
     page = watch_game_html("watchid234", None, True)

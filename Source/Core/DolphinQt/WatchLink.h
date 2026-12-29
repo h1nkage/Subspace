@@ -8,7 +8,7 @@
 #include <string_view>
 
 // Links of the app's own type: subspace://watch/<public id>. The match server's page of a game
-// (GET /spectate/<id>) has one as its "Open in Subspace" button. Windows starts the launcher with
+// (GET /live/<id>) has one as its "Open in Subspace" button. Windows starts the launcher with
 // the clicked link as its argument (ReplayLaunch::LinkWatchLinks sets that up). A launcher that
 // runs already is given the id; otherwise the started one opens its Spectate window with it. The
 // game is then watched as if it had been picked from the list.
@@ -28,7 +28,8 @@ std::optional<std::string> Parse(std::string_view link);
 bool IsId(std::string_view id);
 
 // Gives the id to a running launcher of this same exe. True when one took it; it then shows its
-// Spectate window. Windows only: elsewhere false.
+// Spectate window. Windows and Linux. False on Mac, where the system hands the link to the running
+// app itself (WatchLinkReceiver.h).
 bool GiveToRunningLauncher(const std::string& id);
 // For the main window's nativeEvent: the id, when the message is GiveToRunningLauncher's.
 // *answer is then what the sender waits for.

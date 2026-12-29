@@ -10,6 +10,12 @@
 #include <windows.h>
 #endif
 
+#ifndef _WIN32
+#include <optional>
+#include <string>
+#include <vector>
+#endif
+
 #ifdef __linux__
 #include <cstdlib>
 #endif
@@ -52,6 +58,9 @@
 #endif
 #include "DolphinQt/Resources.h"
 #include "DolphinQt/WatchLink.h"
+#ifndef _WIN32
+#include "DolphinQt/WatchLinkReceiver.h"
+#endif
 #include "DolphinQt/Settings.h"
 #include "DolphinQt/Translation.h"
 #include "DolphinQt/Updater.h"
@@ -211,6 +220,11 @@ int main(int argc, char* argv[])
 
   if (const std::optional<int> save_name_result = SaveNameDialog::Run(app.arguments()))
     return *save_name_result;
+
+#ifndef _WIN32
+  // From here on: on Mac a clicked link can come before there is a main window.
+  WatchLinkReceiver watch_link_receiver(&app);
+#endif
 
   // A clicked subspace:// link (DolphinQt/WatchLink.h). The link came from a web page: it is
   // never read as an option or as a file, and neither is anything behind it on the command line
@@ -427,8 +441,15 @@ int main(int argc, char* argv[])
 
     if (linked_watch)
       QTimer::singleShot(0, &win, [&win, id = *linked_watch] { win.WatchLinked(id); });
+#ifndef _WIN32
+    watch_link_receiver.SetHandler([&win](const std::string& id) { win.WatchLinked(id); });
+#endif
 
     retval = app.exec();
+
+#ifndef _WIN32
+    watch_link_receiver.SetHandler({});
+#endif
   }
 
   // Its end writes the settings: again by one at a time.
