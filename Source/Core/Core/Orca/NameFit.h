@@ -146,6 +146,64 @@ inline std::vector<int> Gaps(const std::vector<int>& least, int spare, int most 
   return gaps;
 }
 
+// One set of columns for all the rows of a list: player i of every row stands in column i.
+struct Columns
+{
+  std::vector<int> widths;
+  // The gap before each column but the first.
+  std::vector<int> gaps;
+  // Which of the `forms` of the text under the names is shown, in every row the same; -1: none.
+  int form = -1;
+};
+
+// `wanted` and `least`: of each row's players, as for Share. `forms[f]`: of each row's players, the
+// width of the text of form f (the longest form first). `reserved[f]`: the room every column has for
+// form f, whatever the players of a row need. `least_gap`: the smallest gap, between all columns
+// alike. `room`: the width of the rows. A form is shown only where every name stays whole beside it.
+inline Columns Together(const std::vector<std::vector<int>>& wanted,
+                        const std::vector<std::vector<int>>& least,
+                        const std::vector<std::vector<std::vector<int>>>& forms,
+                        const std::vector<int>& reserved, int least_gap, int room)
+{
+  const auto widest = [](const std::vector<std::vector<int>>& rows, std::vector<int> widths) {
+    for (const std::vector<int>& row : rows)
+    {
+      if (widths.size() < row.size())
+        widths.resize(row.size(), 0);
+      for (std::size_t i = 0; i < row.size(); ++i)
+        widths[i] = std::max(widths[i], row[i]);
+    }
+    return widths;
+  };
+  const auto sum = [](const std::vector<int>& widths) {
+    long long all = 0;
+    for (const int width : widths)
+      all += width;
+    return all;
+  };
+  Columns columns;
+  std::vector<int> want = widest(wanted, {});
+  if (want.empty())
+    return columns;
+  const std::vector<int> least_gaps(want.size() - 1, least_gap);
+  const int players_room = room - static_cast<int>(sum(least_gaps));
+  for (std::size_t f = 0; f < forms.size() && f < reserved.size(); ++f)
+  {
+    std::vector<int> with_text = widest(forms[f], want);
+    for (int& width : with_text)
+      width = std::max(width, reserved[f]);
+    if (sum(with_text) <= players_room)
+    {
+      want = with_text;
+      columns.form = static_cast<int>(f);
+      break;
+    }
+  }
+  columns.widths = Share(want, widest(least, {}), players_room);
+  columns.gaps = Gaps(least_gaps, players_room - static_cast<int>(sum(columns.widths)));
+  return columns;
+}
+
 // How many of a name's `letters` are kept before the dots when the whole name does not fit in
 // `room`: the most for which `cut_width(kept)` (the width of that many letters and the dots) fits;
 // never fewer than 1, never all of them. A name of one letter keeps it.

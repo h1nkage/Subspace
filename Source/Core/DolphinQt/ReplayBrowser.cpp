@@ -1278,6 +1278,7 @@ void ReplayBrowser::OnScanned(int generation, std::vector<Entry> entries, QStrin
     m_art_ready = true;
     m_art.clear();
     m_stock_line = 0;
+    m_columns.reset();
   }
   m_entries = std::move(entries);
   m_folders = std::move(folders);
@@ -1543,6 +1544,7 @@ const ReplayBrowser::Entry* ReplayBrowser::RowEntry(int row) const
 void ReplayBrowser::RowsChanged()
 {
   // The rows are made anew: the list stays where the user left it.
+  m_columns.reset();
   const int scrolled = m_list->verticalScrollBar()->value();
   static_cast<RowModel*>(m_model)->Reset();
   m_list->doItemsLayout();
@@ -1628,9 +1630,18 @@ static bool Won(const Info::Info& info, int port)
   return won;
 }
 
-// A winner's percent on the last stock and the player's edge grabs, each only where the replay
+// A winner's percent on the last stock and the player's ledge grabs, each only where the replay
 // has it (older ones have neither). In a team game a winner who is out has no percent; without
-// teams a winner may have no stock left (sudden death). `words`: "3 edge grabs", otherwise "3".
+// teams a winner may have no stock left (sudden death). `words`: "3 ledge grabs", otherwise "3".
+static const QString STATS_BETWEEN = QStringLiteral(" \u00B7 ");
+
+static QString GrabsText(int grabs, bool words)
+{
+  return !words     ? QString::number(grabs) :
+         grabs == 1 ? QObject::tr("1 ledge grab") :
+                      QObject::tr("%1 ledge grabs").arg(grabs);
+}
+
 static QStringList StatsOf(const Info::Info& info, int port, bool words)
 {
   QStringList parts;
@@ -1641,11 +1652,7 @@ static QStringList StatsOf(const Info::Info& info, int port, bool words)
   if (percent >= 0 && (!info.teams || info.result->stocks[port] > 0) && Won(info, port))
     parts.push_back(QStringLiteral("%1%").arg(percent));
   if (grabs >= 0)
-  {
-    parts.push_back(!words     ? QString::number(grabs) :
-                    grabs == 1 ? QObject::tr("1 edge grab") :
-                                 QObject::tr("%1 edge grabs").arg(grabs));
-  }
+    parts.push_back(GrabsText(grabs, words));
   return parts;
 }
 
@@ -1671,9 +1678,8 @@ std::vector<HomeLook::CellPlayer> ReplayBrowser::Players(const Entry& entry)
         shown.icon = StockPixmap(player.character, player.colour);
       shown.stock = PortStockPixmap(player.cpu ? CPU_STOCK_ICON : port);
       shown.stocks = result ? result->stocks[port] : 0;
-      const QString between = QStringLiteral(" \u00B7 ");
-      shown.note = StatsOf(entry.info, port, true).join(between);
-      shown.note_short = StatsOf(entry.info, port, false).join(between);
+      shown.note = StatsOf(entry.info, port, true).join(STATS_BETWEEN);
+      shown.note_short = StatsOf(entry.info, port, false).join(STATS_BETWEEN);
       // "vs." stands between the sides; team mates stand side by side.
       shown.versus = first;
       first = false;
@@ -1793,10 +1799,40 @@ void ReplayBrowser::PaintRow(QPainter* painter, const QStyleOptionViewItem& opti
                                    Facts(*entry, !stage.isNull()),
                                    HomeLook::CellPlayersLeast(option.font, tr("vs.")), column);
   // Each player's portrait over the name, the stocks left under it, "vs." between the sides.
-  HomeLook::PaintCellPlayers(painter, cell, option.font, left, right, Players(*entry), tr("vs."),
-                             true, StockLine());
+  // The same columns in every row of the page.
+  HomeLook::PaintCellPlayers(
+      painter, cell, option.font, left, right, Players(*entry), tr("vs."), true, StockLine(),
+      &PlayersColumns(option.font, static_cast<int>(std::floor(right - left))));
   painter->restore();
 }
+
+const Orca::NameFit::Columns& ReplayBrowser::PlayersColumns(const QFont& font, int room)
+{
+  if (m_columns && m_columns_room == room && m_columns_font == font)
+    return *m_columns;
+  std::vector<std::vector<HomeLook::CellPlayer>> rows;
+  for (int row = 0; row < static_cast<int>(m_page_rows.size()); ++row)
+  {
+    const Entry* const shown = RowEntry(row);
+    if (shown && shown->info.readable)
+      rows.push_back(Players(*shown));
+  }
+  // Room for three stocks, a percent and ledge grabs under every name, whoever has them.
+  HomeLook::CellReserve reserve;
+  for (int index = 0; index <= CPU_STOCK_ICON; ++index)
+  {
+    reserve.stock_width =
+        std::max(reserve.stock_width, static_cast<int>(std::ceil(
+                                          HomeLook::StockSize(PortStockPixmap(index)).width())));
+  }
+  reserve.note = QStringLiteral("999%") + STATS_BETWEEN + GrabsText(99, true);
+  reserve.note_short = QStringLiteral("999%") + STATS_BETWEEN + GrabsText(99, false);
+  m_columns = HomeLook::CellPlayersColumns(font, rows, tr("vs."), reserve, room);
+  m_columns_font = font;
+  m_columns_room = room;
+  return *m_columns;
+}
+
 QPixmap ReplayBrowser::StagePixmap(int stage)
 {
   return FramePixmap(Info::StageFrame(stage));

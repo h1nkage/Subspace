@@ -611,6 +611,7 @@ void MatchDialog::CreateLayout()
   layout->addStretch(0);
   m_save = new SaveReplayButton;
   layout->addWidget(m_save);
+  layout->addWidget(new SpectateLinkButton(m_games));
   layout->addWidget(buttons);
   setLayout(layout);
   TabChanged();

@@ -659,57 +659,74 @@ QString CutName(const QString& name, const QFontMetrics& metrics, int room)
   return cut(kept);
 }
 
-void PaintCellPlayers(QPainter* painter, const Cell& cell, const QFont& font, double left,
-                      double right, const std::vector<CellPlayer>& players, const QString& versus,
-                      bool stock_row, int stock_line)
+namespace
 {
-  if (players.empty())
-    return;
-  const QFontMetrics metrics(font);
-  // The names in larger letters than the facts; "vs." in the names' size, so that it stands on
-  // their line as one of its words.
-  const QFont name_font = CellNameFont(font);
-  QFont bold = name_font;
-  bold.setBold(true);
-  const QFontMetrics plain_metrics(name_font);
-  const QFontMetrics bold_metrics(bold);
-  const int line = std::max(plain_metrics.height(), bold_metrics.height());
-  const int versus_width = plain_metrics.horizontalAdvance(versus) + CELL_COLUMN_GAP;
+// The letters a cell's players are written in: the names larger than the facts and the notes;
+// "vs." in the names' size, so that it stands on their line as one of its words.
+struct PlayerFonts
+{
+  explicit PlayerFonts(const QFont& font)
+      : name(CellNameFont(font)), bold(Bold(name)), metrics(font), plain_metrics(name),
+        bold_metrics(bold)
+  {
+  }
+  static QFont Bold(QFont font)
+  {
+    font.setBold(true);
+    return font;
+  }
+  const QFontMetrics& Of(const CellPlayer& player) const
+  {
+    return player.bold ? bold_metrics : plain_metrics;
+  }
+  int VersusWidth(const QString& versus) const
+  {
+    return plain_metrics.horizontalAdvance(versus) + CELL_COLUMN_GAP;
+  }
 
-  // Without portraits the names stand alone, each with its small icon if there is one.
+  QFont name;
+  QFont bold;
+  QFontMetrics metrics;
+  QFontMetrics plain_metrics;
+  QFontMetrics bold_metrics;
+};
+
+// What a player needs: the stocks left (up to three of the player's dots, or one and how many).
+struct PlayerNeeds
+{
+  int dots = 0;
+  QString many;
+  QSizeF stock_size;
+  int stock_width = 0;
+  int stocks_width = 0;
+};
+
+// What the players of one row need. `wanted`: the width of each whole name; `least`: what the
+// player keeps (the portrait and the stocks, or one letter of the name and the dots).
+struct RowNeeds
+{
   bool any_face = false;
   bool any_icon = false;
+  int icon_room = 0;
+  std::vector<PlayerNeeds> players;
+  std::vector<int> wanted;
+  std::vector<int> least;
+};
+
+RowNeeds NeedsOf(const PlayerFonts& fonts, const std::vector<CellPlayer>& players, bool stock_row)
+{
+  RowNeeds row;
+  // Without portraits the names stand alone, each with its small icon if there is one.
   for (const CellPlayer& player : players)
   {
-    any_face = any_face || !player.face.isNull();
-    any_icon = any_icon || !player.icon.isNull();
+    row.any_face = row.any_face || !player.face.isNull();
+    row.any_icon = row.any_icon || !player.icon.isNull();
   }
-  any_icon = any_icon && !any_face;
-  const int icon_room = any_icon ? CELL_ICON + CELL_ICON_GAP : 0;
-  const int name_line = any_icon ? std::max(line, CELL_ICON) : line;
-
-  // What each player needs: the stocks left (up to three of the player's dots, or one and how
-  // many), the width of the whole name, and the least the player keeps (the portrait and the
-  // stocks, or one letter of the name and the dots).
-  struct Needs
+  row.any_icon = row.any_icon && !row.any_face;
+  row.icon_room = row.any_icon ? CELL_ICON + CELL_ICON_GAP : 0;
+  for (const CellPlayer& player : players)
   {
-    int dots = 0;
-    QString many;
-    QSizeF stock_size;
-    int stock_width = 0;
-    int stocks_width = 0;
-  };
-  std::vector<Needs> needs(players.size());
-  std::vector<int> wanted(players.size());
-  std::vector<int> least(players.size());
-  // The gaps before each player but the first, at their smallest: "vs." and the room around it,
-  // or the room between team mates.
-  std::vector<int> least_gaps;
-  int between = 0;
-  for (size_t i = 0; i < players.size(); ++i)
-  {
-    const CellPlayer& player = players[i];
-    Needs& need = needs[i];
+    PlayerNeeds need;
     need.dots = !stock_row || player.stocks <= 0 ? 0 :
                 player.stocks > CELL_MOST_STOCKS ? 1 :
                                                    player.stocks;
@@ -721,59 +738,140 @@ void PaintCellPlayers(QPainter* painter, const Cell& cell, const QFont& font, do
     need.stock_width = static_cast<int>(std::ceil(need.stock_size.width()));
     need.stocks_width =
         need.dots * need.stock_width + std::max(0, need.dots - 1) * STOCK_GAP +
-        (need.many.isEmpty() ? 0 : STOCK_GAP + metrics.horizontalAdvance(need.many));
-    const QFontMetrics& name_metrics = player.bold ? bold_metrics : plain_metrics;
+        (need.many.isEmpty() ? 0 : STOCK_GAP + fonts.metrics.horizontalAdvance(need.many));
+    const QFontMetrics& name_metrics = fonts.Of(player);
     const int whole_name = name_metrics.horizontalAdvance(player.name) + 2;
-    const int cut_name =
-        std::min(whole_name, name_metrics.horizontalAdvance(CutName(player.name, name_metrics, 0)) + 2);
-    const int kept = std::max(player.face.isNull() ? 0 : FACE_W, icon_room + need.stocks_width);
-    wanted[i] = std::max(kept, icon_room + whole_name);
-    least[i] = std::max(kept, icon_room + cut_name);
-    // Before each player but the first: "vs.", or a gap between team mates.
-    if (i > 0)
+    const int cut_name = std::min(
+        whole_name, name_metrics.horizontalAdvance(CutName(player.name, name_metrics, 0)) + 2);
+    const int kept =
+        std::max(player.face.isNull() ? 0 : FACE_W, row.icon_room + need.stocks_width);
+    row.wanted.push_back(std::max(kept, row.icon_room + whole_name));
+    row.least.push_back(std::max(kept, row.icon_room + cut_name));
+    row.players.push_back(std::move(need));
+  }
+  return row;
+}
+
+// The line under a name: the stocks, and the note beside them.
+int StockLineWidth(const QFontMetrics& metrics, int stocks_width, const QString& note)
+{
+  return note.isEmpty() ? stocks_width :
+                          stocks_width + (stocks_width > 0 ? CELL_ICON_GAP : 0) +
+                              metrics.horizontalAdvance(note) + 2;
+}
+
+// A player's note in form 0 (whole), 1 (short) or -1 (none).
+QString NoteOf(const CellPlayer& player, int form)
+{
+  return form == 0 ? player.note : form == 1 ? player.note_short : QString();
+}
+constexpr int NOTE_FORMS = 2;
+}  // namespace
+
+Orca::NameFit::Columns CellPlayersColumns(const QFont& font,
+                                          const std::vector<std::vector<CellPlayer>>& rows,
+                                          const QString& versus, const CellReserve& reserve,
+                                          int room)
+{
+  const PlayerFonts fonts(font);
+  std::vector<std::vector<int>> wanted;
+  std::vector<std::vector<int>> least;
+  std::vector<std::vector<std::vector<int>>> forms(NOTE_FORMS);
+  for (const std::vector<CellPlayer>& players : rows)
+  {
+    const RowNeeds row = NeedsOf(fonts, players, true);
+    wanted.push_back(row.wanted);
+    least.push_back(row.least);
+    for (int form = 0; form < NOTE_FORMS; ++form)
     {
-      least_gaps.push_back(player.versus ? versus_width : CELL_COLUMN_GAP);
-      between += least_gaps.back();
+      std::vector<int> widths;
+      for (size_t i = 0; i < players.size(); ++i)
+      {
+        widths.push_back(row.icon_room + StockLineWidth(fonts.metrics, row.players[i].stocks_width,
+                                                        NoteOf(players[i], form)));
+      }
+      forms[form].push_back(std::move(widths));
     }
   }
+  const int stocks = CELL_MOST_STOCKS * reserve.stock_width + (CELL_MOST_STOCKS - 1) * STOCK_GAP;
+  return Orca::NameFit::Together(wanted, least, forms,
+                                 {StockLineWidth(fonts.metrics, stocks, reserve.note),
+                                  StockLineWidth(fonts.metrics, stocks, reserve.note_short)},
+                                 std::max(fonts.VersusWidth(versus), CELL_COLUMN_GAP), room);
+}
+
+void PaintCellPlayers(QPainter* painter, const Cell& cell, const QFont& font, double left,
+                      double right, const std::vector<CellPlayer>& players, const QString& versus,
+                      bool stock_row, int stock_line, const Orca::NameFit::Columns* columns)
+{
+  if (players.empty())
+    return;
+  const PlayerFonts fonts(font);
+  const QFontMetrics& metrics = fonts.metrics;
+  const RowNeeds row = NeedsOf(fonts, players, stock_row);
+  const bool any_face = row.any_face;
+  const bool any_icon = row.any_icon;
+  const int icon_room = row.icon_room;
+  const int line = std::max(fonts.plain_metrics.height(), fonts.bold_metrics.height());
+  const int name_line = any_icon ? std::max(line, CELL_ICON) : line;
+  const auto line_width = [&](size_t i, const QString& note) {
+    return StockLineWidth(metrics, row.players[i].stocks_width, note);
+  };
 
   // ONE line, at any width (owner, 2026-12-25: "theres never any wrapping"). Where it has no room
   // for every name in full the longest names are cut first, with dots, so that short ones stay
   // whole; a portrait or "vs." is never left out. The row's tool tip has the whole names.
-  const int room = static_cast<int>(std::floor(right - left));
-  // The notes only where every name stays whole beside them: all of them in the same form.
-  const auto line_width = [&](size_t i, const QString& note) {
-    return note.isEmpty() ? needs[i].stocks_width :
-                            needs[i].stocks_width + (needs[i].dots > 0 ? CELL_ICON_GAP : 0) +
-                                metrics.horizontalAdvance(note) + 2;
-  };
-  QString CellPlayer::*note_form = nullptr;
-  for (QString CellPlayer::*const form : {&CellPlayer::note, &CellPlayer::note_short})
+  std::vector<int> widths;
+  std::vector<int> gaps;
+  int note_form = -1;
+  if (columns && columns->widths.size() >= players.size())
   {
-    if (!stock_row)
-      break;
-    std::vector<int> with_notes = wanted;
-    int all = between;
-    for (size_t i = 0; i < players.size(); ++i)
-    {
-      with_notes[i] = std::max(with_notes[i], icon_room + line_width(i, players[i].*form));
-      all += with_notes[i];
-    }
-    if (all <= room)
-    {
-      wanted = with_notes;
-      note_form = form;
-      break;
-    }
+    // The list's columns: every row the same (owner, 2026-12-28: "so that way all columns always
+    // stay aligned").
+    widths = columns->widths;
+    gaps = columns->gaps;
+    note_form = columns->form;
   }
-  const std::vector<int> widths = Orca::NameFit::Share(wanted, least, room - between);
-  // The space between the players follows the row's width: what the line has left once every name
-  // is whole goes to the gaps, the same to each, up to Orca::NameFit::GAP_MOST a gap; with names
-  // cut every gap is at its smallest.
-  int names_width = 0;
-  for (const int width : widths)
-    names_width += width;
-  const std::vector<int> gaps = Orca::NameFit::Gaps(least_gaps, room - between - names_width);
+  else
+  {
+    // The gaps before each player but the first, at their smallest: "vs." and the room around it,
+    // or the room between team mates.
+    std::vector<int> least_gaps;
+    int between = 0;
+    for (size_t i = 1; i < players.size(); ++i)
+    {
+      least_gaps.push_back(players[i].versus ? fonts.VersusWidth(versus) : CELL_COLUMN_GAP);
+      between += least_gaps.back();
+    }
+    const int room = static_cast<int>(std::floor(right - left));
+    std::vector<int> wanted = row.wanted;
+    // The notes only where every name stays whole beside them: all of them in the same form.
+    for (int form = 0; stock_row && form < NOTE_FORMS; ++form)
+    {
+      std::vector<int> with_notes = wanted;
+      int all = between;
+      for (size_t i = 0; i < players.size(); ++i)
+      {
+        with_notes[i] =
+            std::max(with_notes[i], icon_room + line_width(i, NoteOf(players[i], form)));
+        all += with_notes[i];
+      }
+      if (all <= room)
+      {
+        wanted = with_notes;
+        note_form = form;
+        break;
+      }
+    }
+    widths = Orca::NameFit::Share(wanted, row.least, room - between);
+    // The space between the players follows the row's width: what the line has left once every name
+    // is whole goes to the gaps, the same to each, up to Orca::NameFit::GAP_MOST a gap; with names
+    // cut every gap is at its smallest.
+    int names_width = 0;
+    for (const int width : widths)
+      names_width += width;
+    gaps = Orca::NameFit::Gaps(least_gaps, room - between - names_width);
+  }
 
   // The block's middle on the cell's middle, beside the stage's picture. On whole pixels: the
   // portraits and the stocks are drawn at their own size and stay sharp.
@@ -784,11 +882,11 @@ void PaintCellPlayers(QPainter* painter, const Cell& cell, const QFont& font, do
   for (size_t i = 0; i < players.size(); ++i)
   {
     const CellPlayer& player = players[i];
-    const Needs& need = needs[i];
+    const PlayerNeeds& need = row.players[i];
     const int gap = i > 0 ? gaps[i - 1] : 0;
     if (i > 0 && player.versus)
     {
-      painter->setFont(name_font);
+      painter->setFont(fonts.name);
       painter->setPen(cell.quiet);
       // On the names' line, in the Replays' cells and in the Spectate rows alike (owner,
       // 2026-12-25: "lower the vs. in spectate too"), in the middle of its gap.
@@ -796,7 +894,7 @@ void PaintCellPlayers(QPainter* painter, const Cell& cell, const QFont& font, do
       painter->drawText(versus_place, Qt::AlignCenter, versus);
     }
     x += gap;
-    const QFontMetrics& name_metrics = player.bold ? bold_metrics : plain_metrics;
+    const QFontMetrics& name_metrics = fonts.Of(player);
     const double width = widths[i];
     double y = top;
     if (any_face)
@@ -817,14 +915,14 @@ void PaintCellPlayers(QPainter* painter, const Cell& cell, const QFont& font, do
           Scaled(player.icon, QRectF(x, y + (name_line - CELL_ICON) / 2.0, CELL_ICON, CELL_ICON)),
           player.icon, QRectF(player.icon.rect()));
     }
-    painter->setFont(player.bold ? bold : name_font);
+    painter->setFont(player.bold ? fonts.bold : fonts.name);
     painter->setPen(cell.letters);
     painter->drawText(QRectF(x + icon_room, y, width - icon_room, name_line),
                       (any_face ? Qt::AlignHCenter : Qt::AlignLeft) | Qt::AlignVCenter |
                           Qt::TextSingleLine,
                       CutName(player.name, name_metrics, static_cast<int>(width) - icon_room));
     y += name_line + FACE_NAME_GAP;
-    const QString note = note_form ? player.*note_form : QString();
+    const QString note = NoteOf(player, note_form);
     if (need.dots > 0 || !note.isEmpty())
     {
       // Under a portrait the dots stand in its middle, as the name does; otherwise under the

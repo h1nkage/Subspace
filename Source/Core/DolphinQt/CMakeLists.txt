@@ -323,6 +323,8 @@ add_executable(dolphin-emu
   SaveNameDialog.h
   ReplayLaunch.cpp
   ReplayLaunch.h
+  WatchLink.cpp
+  WatchLink.h
   MainWindow.h
   MenuBar.cpp
   MenuBar.h

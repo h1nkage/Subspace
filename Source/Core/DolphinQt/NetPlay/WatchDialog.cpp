@@ -780,6 +780,15 @@ void WatchDialog::Done(const std::string& site, int status, const std::string& b
   // The rows are made anew and the chosen one is selected again, which would bring it into view:
   // the list stays where the user left it.
   const int scrolled = m_list->verticalScrollBar()->value();
+  // The game of a clicked link, whatever the search and the mode show of the list.
+  std::optional<Game> linked;
+  if (!m_linked.empty())
+  {
+    const auto found = std::find_if(list.games.begin(), list.games.end(),
+                                    [this](const Game& game) { return game.id == m_linked; });
+    if (found != list.games.end())
+      linked = *found;
+  }
   m_model->SetList(std::move(list));
   m_list->doItemsLayout();
   m_list->verticalScrollBar()->setValue(scrolled);
@@ -787,11 +796,48 @@ void WatchDialog::Done(const std::string& site, int status, const std::string& b
   if (!m_hold->isActive())
     Say(m_sentence);
   m_note->start();
+  if (m_linked.empty())
+    return;
+  if (linked)
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch: link: {} is in the list", m_linked);
+    m_linked.clear();
+    m_linked_ask_again = false;
+    Watch({*linked});
+  }
+  else if (m_linked_ask_again)
+  {
+    m_linked_ask_again = false;
+    Refresh();
+  }
+  else
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch: link: {} is not in the list", m_linked);
+    m_linked.clear();
+    SayForAWhile(tr("The match of your link is over or can't be spectated."));
+  }
+}
+
+void WatchDialog::WatchLinked(const std::string& id)
+{
+  NOTICE_LOG_FMT(COMMON, "Watch: link: {} clicked, a list is {}", id,
+                 m_loading ? "on its way" : "asked for");
+  m_linked = id;
+  m_linked_ask_again = m_loading;
+  SayForAWhile(tr("Looking for the match of your link..."));
+  Refresh();
 }
 
 void WatchDialog::Failed(int status, const std::string& why)
 {
   ++m_failures;
+  if (!m_linked.empty())
+  {
+    NOTICE_LOG_FMT(COMMON, "Watch: link: {} given up, no list", m_linked);
+    m_linked.clear();
+    m_linked_ask_again = false;
+    m_hold->stop();
+  }
   const std::string line = fmt::format("{} ({})", status, why);
   if (line != m_logged)
   {

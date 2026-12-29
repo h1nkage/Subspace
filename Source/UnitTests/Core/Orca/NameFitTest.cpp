@@ -265,6 +265,70 @@ TEST(OrcaNameFit, ALineAtEveryWidthNamesFirstThenGapsNeverWiderThanItsRoom)
   }
 }
 
+// The Replays list (owner, 2026-12-28: "always leave room for the stock icons ... so that way all
+// columns always stay aligned"): one set of columns for all rows.
+TEST(OrcaNameFit, TheRowsOfAListShareTheirColumns)
+{
+  using Orca::NameFit::Columns;
+  using Orca::NameFit::Together;
+  constexpr int GAP = 30;
+  // A 2v2 row, the same with other names, and a 1v1 row.
+  const std::vector<std::vector<int>> wanted{{70, 90, 130, 80}, {64, 64, 64, 100}, {64, 84}};
+  const std::vector<std::vector<int>> least{{64, 64, 64, 64}, {64, 64, 64, 64}, {64, 64}};
+  // Whole and short notes: a winner's with a percent and stocks, or a loser's.
+  const std::vector<std::vector<std::vector<int>>> forms{
+      {{90, 90, 170, 160}, {180, 150, 80, 80}, {0, 40}},
+      {{20, 20, 100, 90}, {110, 80, 10, 10}, {0, 40}}};
+  const std::vector<int> reserved{180, 110};
+
+  // Room for everything: every column has the reserve, and the gaps are at their most.
+  Columns columns = Together(wanted, least, forms, reserved, GAP, 2000);
+  EXPECT_EQ(columns.form, 0);
+  EXPECT_EQ(columns.widths, (std::vector<int>{180, 180, 180, 180}));
+  EXPECT_EQ(columns.gaps, (std::vector<int>{128, 128, 128}));
+
+  // Who has stocks, a percent or none of them moves nothing.
+  const std::vector<std::vector<std::vector<int>>> none{{{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0}},
+                                                        {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0}}};
+  for (int room = 100; room <= 1200; ++room)
+  {
+    const Columns with = Together(wanted, least, forms, reserved, GAP, room);
+    const Columns without = Together(wanted, least, none, reserved, GAP, room);
+    ASSERT_EQ(with.widths, without.widths) << room;
+    ASSERT_EQ(with.gaps, without.gaps) << room;
+    ASSERT_EQ(with.form, without.form) << room;
+    const int used = std::accumulate(with.widths.begin(), with.widths.end(), 0) +
+                     std::accumulate(with.gaps.begin(), with.gaps.end(), 0);
+    if (room >= 4 * 64 + 3 * GAP)
+      ASSERT_LE(used, room) << room;
+    // Whole, then short, then none; a text is shown only where no name is cut.
+    ASSERT_EQ(with.form, room >= 4 * 180 + 3 * GAP      ? 0 :
+                         room >= 110 + 110 + 130 + 110 + 3 * GAP ? 1 :
+                                                                    -1)
+        << room;
+    if (with.form >= 0)
+    {
+      for (const std::vector<int>& row : wanted)
+      {
+        for (std::size_t i = 0; i < row.size(); ++i)
+          ASSERT_GE(with.widths[i], row[i]) << room;
+      }
+    }
+  }
+
+  // A name wider than the reserve widens its column, for every row.
+  columns = Together({{64, 250}, {64, 64}}, {{64, 64}, {64, 64}}, {}, {}, GAP, 2000);
+  EXPECT_EQ(columns.widths, (std::vector<int>{64, 250}));
+  EXPECT_EQ(columns.form, -1);
+  columns = Together({{64, 250}, {64, 64}}, {{64, 64}, {64, 64}}, {{{0, 0}, {0, 0}}}, {180}, GAP,
+                     2000);
+  EXPECT_EQ(columns.widths, (std::vector<int>{180, 250}));
+
+  // No rows, or rows without players: no columns.
+  EXPECT_TRUE(Together({}, {}, {}, {}, GAP, 500).widths.empty());
+  EXPECT_TRUE(Together({{}}, {{}}, {{{}}}, {180}, GAP, 500).widths.empty());
+}
+
 TEST(OrcaNameFit, ACutNameKeepsItsFirstLettersAndNeverFewerThanOne)
 {
   // The owner's example: "verylongname01234567" (20 letters) becomes "verylong..." where 8
